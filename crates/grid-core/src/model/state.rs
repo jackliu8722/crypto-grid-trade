@@ -64,6 +64,11 @@ pub enum WaitReason {
     CancelOutcome,
     FeeValuation,
     Rules,
+    OutOfRange,
+    BuyLimit,
+    PrivateStreamUnverified,
+    JournalFailure,
+    Lifecycle,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
