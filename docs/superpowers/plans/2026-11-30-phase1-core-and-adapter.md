@@ -76,7 +76,7 @@
 
 **文件：** 根工程文件；`grid-core/Cargo.toml`、`src/lib.rs`、`model/mod.rs`、`model/amount.rs`、`tests/amounts.rs`。
 
-- [ ] 创建仅包含 `crates/grid-core` 的 workspace；设置 `edition = "2024"`、`rust-version = "1.89"`、resolver 3，工具链文件使用 1.89.0、minimal profile 和 rustfmt/clippy。不替换机器全局工具链。
+- [ ] 创建仅包含 `crates/grid-core` 的 workspace；设置 `edition = "2024"`、`rust-version = "1.89"`、resolver 3，工具链文件使用 `stable`、minimal profile 和 rustfmt/clippy；`rust-version` 保留 1.89 作为 MSRV 下界，由 Task 11 的 `cargo +1.89.0 check --workspace --all-targets --locked` 显式验证。不替换机器全局工具链。
 - [ ] 添加 `Price`、`BaseQty`、`QuoteAmount`、`QuotePnl`、`RetentionRatio` newtype、`AmountError`、checked 运算和字符串 Serde；测试使用 `serde_json` dev-dependency。构造规则：价格为正、资产量非负、损益 `QuotePnl` 允许负数、留币比例在 `[0,1]`；不同单位不能隐式相加，币种一致性由所属标的校验。
 - [ ] 写并运行 `amounts` 测试：`0.1 + 0.2 = 0.3`；比例 0/0.5/1 合法，负数和大于 1 拒绝；除零和溢出返回错误；JSON 序列化保持字符串，数值 token 输入拒绝。
 - [ ] 实现向上价格对齐和向下数量对齐，测试非十次幂步长：价格 `100.01`、tick `0.05` 得 `100.05`；数量 `1.234`、step `0.005` 得 `1.230`。不以小数位数替代步长。
