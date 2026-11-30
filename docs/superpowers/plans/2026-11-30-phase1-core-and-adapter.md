@@ -96,13 +96,13 @@ cargo clippy -p grid-core --all-targets --locked -- -D warnings
 
 **文件：** `model/{ids,market,order,batch,event,state}.rs`、`model/mod.rs`、`tests/orders.rs`、`tests/support/mod.rs`。
 
-- [ ] 定义 `AccountKey`、`InstrumentId`、`StrategyId`、`RunId`、`GridId`、`RoundId`、`IntentId`、`AttemptId`、`OrderKey`、`FillKey`、`BatchId`、`SliceId`、`ReservationId`。标识由调用方注入，核心不自行读时间或生成随机数。
-- [ ] 在 `ids.rs` 定义显式时间 `TimestampMillis`；在 `market.rs` 定义 `MarketKind`、`InstrumentRules` 和带接收时间的 `BookSnapshot`；在 `model/mod.rs` 定义汇总数值、规则、状态及资产异常的 `CoreError`。`ActionKind` 区分新增买、来源卖、替换卖、查询和撤单，供权限与动作键共用。
-- [ ] 将状态分开：生命周期、限制原因集合、订单状态、提交可信度、意图状态和结算状态，取值沿用技术设计第 4.1 节。`OrderKey` 保留原生订单 ID 字符串，但核心不解析交易所专属格式。
-- [ ] 定义 `OrderRecord`、`BuyBatch`、`SellAllocation`、`SettlementSlice`、`GridRound` 和账户中的策略映射；来源必须关联账户、标的、运行及批次。保护资产、尘埃和退出管理资产单独记录。
-- [ ] 为 `orders` 写行为测试：跨标的相同成交 ID 不能碰撞；重复成交只增加一次数量与费用；重复终结事件不重复生成动作；终结后旧 `Open` 不复活订单，遗漏的真实成交仍能补录；陌生订单和仅有相似前缀的订单不认领。
-- [ ] 实现成交去重与累计状态合并。累计值倒退不覆盖已确认值；实际成交超出订单或来源上限时返回资产异常，不截断掩盖。
-- [ ] 运行聚焦测试和已有 `amounts` 测试。
+- [x] 定义 `AccountKey`、`InstrumentId`、`StrategyId`、`RunId`、`GridId`、`RoundId`、`IntentId`、`AttemptId`、`OrderKey`、`FillKey`、`BatchId`、`SliceId`、`ReservationId`。标识由调用方注入，核心不自行读时间或生成随机数。
+- [x] 在 `ids.rs` 定义显式时间 `TimestampMillis`；在 `market.rs` 定义 `MarketKind`、`InstrumentRules` 和带接收时间的 `BookSnapshot`；在 `model/mod.rs` 定义汇总数值、规则、状态及资产异常的 `CoreError`。`ActionKind` 区分新增买、来源卖、替换卖、查询和撤单，供权限与动作键共用。
+- [x] 将状态分开：生命周期、限制原因集合、订单状态、提交可信度、意图状态和结算状态，取值沿用技术设计第 4.1 节。`OrderKey` 保留原生订单 ID 字符串，但核心不解析交易所专属格式。
+- [x] 定义 `OrderRecord`、`BuyBatch`、`SellAllocation`、`SettlementSlice`、`GridRound` 和账户中的策略映射；来源必须关联账户、标的、运行及批次。保护资产、尘埃和退出管理资产单独记录。
+- [x] 为 `orders` 写行为测试：跨标的相同成交 ID 不能碰撞；重复成交只增加一次数量与费用；重复终结事件不重复生成动作；终结后旧 `Open` 不复活订单，遗漏的真实成交仍能补录；陌生订单和仅有相似前缀的订单不认领。
+- [x] 实现成交去重与累计状态合并。累计值倒退不覆盖已确认值；实际成交超出订单或来源上限时返回资产异常，不截断掩盖。
+- [x] 运行聚焦测试和已有 `amounts` 测试。
 
 ```bash
 cargo test -p grid-core --test orders --locked
