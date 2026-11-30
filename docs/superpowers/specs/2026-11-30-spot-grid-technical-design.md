@@ -1,10 +1,11 @@
 # 现货网格交易系统技术设计
 
 - 日期：2026-11-30
-- 版本：0.1
+- 版本：0.2
 - 状态：2026-11-30 已整体审阅，用户同意进入第一阶段实施计划；本文件不表示已经实现或批准实盘运行。
 - 业务依据：[现货网格需求 v0.14](2026-11-30-spot-grid-requirements.md)。
 - 本轮产物：模块、接口、状态机、账本、配置、命令及验证设计。业务需求保持不变，不创建 Rust 工程。
+- 0.2 调整：按用户建议采用官方 `binance-sdk` 封装 Binance Adapter；统一接口、业务规则及第一阶段交付范围不变。
 
 ## 1. 设计选择与边界
 
@@ -28,7 +29,7 @@
 | 异步运行时 | Tokio；有界事件队列、定时器、网络任务 |
 | 精确计算 | `rust_decimal`；资产相关运算使用 checked 方法及显式舍入 |
 | 配置与序列化 | TOML、Serde、JSON；持久化十进制值序列化为字符串 |
-| HTTP / WebSocket | `reqwest`、`tokio-tungstenite`，使用 rustls TLS |
+| Binance 通信 | 官方 `binance-sdk`，仅由 `adapter-binance` 直接依赖；启用所需现货能力及 rustls TLS，具体 feature 与版本在接入时验证 |
 | CLI / 日志 | `clap`、`tracing`；终端表格先使用普通文本 |
 | 标识与校验和 | 运行记录使用 UUID；业务记录使用 SHA-256 校验和 |
 | 本地控制 | Unix domain socket；首版面向 Linux/macOS |
@@ -45,12 +46,14 @@
 | `exchange-api` | 标准行情、规则、订单查询结果、异步 Adapter 接口 | `grid-core` |
 | `grid-store` | 事件账本、快照、校验、账户目录锁 | `grid-core` |
 | `grid-runtime` | 协调器、恢复、调度、外部动作、控制命令和状态投影 | `grid-core`、`exchange-api`、`grid-store` |
-| `adapter-binance` | Binance 公共行情、私有流、签名、REST、规则和错误转换 | `exchange-api`、`grid-core` |
+| `adapter-binance` | 封装官方 `binance-sdk`，转换标准请求、规则、盘口、订单、成交、健康及错误 | `exchange-api`、`grid-core` |
 | `grid-app` | 可执行程序 `grid`；配置、CLI、Adapter 注册、日志与终端输出 | 上述 crate |
 
 `grid-core` 不依赖 Tokio、HTTP、文件系统、Binance 或墙上时钟。状态转换接收显式时间及输入，输出领域事件、待执行动作或拒绝原因。
 
 `grid-runtime` 通过 `Arc<dyn ExchangeAdapter>` 使用交易所；具体 Adapter 在 `grid-app` 注册。新增兼容现货交易所只新增 Adapter 和注册、配置映射。核心不得按交易所名字分支。
+
+`binance-sdk` 的请求、响应、错误和连接类型只出现在 `adapter-binance` 内部；`exchange-api`、`grid-runtime` 和 `grid-core` 不依赖或重新导出 SDK 类型。SDK 负责签名、请求构造及 REST/WebSocket 通信，Adapter 负责把协议能力转换为本项目契约；资金预占、订单归属、策略闭环及恢复决策仍由核心与运行时负责。[R9]
 
 ```mermaid
 flowchart LR
@@ -91,10 +94,10 @@ crates/
     control.rs      本地控制协议
     view.rs         查询投影
   adapter-binance/src/
-    rest.rs         REST 请求
-    streams.rs      公共流及私有流
+    client.rs       SDK 客户端、凭证注入及连接配置
+    rest.rs         标准请求与 SDK REST 调用封装
+    streams.rs      SDK 公共流、私有事件及健康转换
     mapping.rs      协议、规则及错误转换
-    signing.rs      请求签名
   grid-app/src/
     main.rs         组合根
     config.rs       TOML 校验
@@ -371,6 +374,8 @@ pub trait ExchangeAdapter: Send + Sync {
 
 ### 7.2 Binance 第一版协议选择
 
+通过官方 `binance-sdk` 的现货模块调用以下能力；表中路径用于核验底层协议语义，不要求项目自行实现 HTTP 请求、WebSocket 协议或签名算法。具体 SDK 方法及参数以接入时锁定的发布版本为准。[R9]
+
 | 能力 | 映射 |
 | --- | --- |
 | 交易规则 | `GET /api/v3/exchangeInfo`，转换过滤器 |
@@ -392,6 +397,21 @@ HTTP 超时、部分服务器错误及连接丢失可能表示执行结果未知
 bookTicker 没有新价格不代表行情断线，但超过配置有效期（默认 5 秒）的旧盘口仍不可直接用于新订单；通过受限频约束的 REST 重新确认，并记录本地接收时间。无法确认则等待，不伪造新鲜时间。
 
 HTTP 禁止自动重试交易提交；签名、认证头、带签名 URL 和原始私有响应不得进入 tracing。凭证仅在 Adapter 创建时注入，持久化对象不持有凭证。
+
+### 7.3 SDK 封装与接入验收
+
+采用官方仓库 `binance/binance-connector-rust` 发布的 `binance-sdk`，不将其他同名或相似名称库视为已选依赖。只启用所需现货及 TLS 功能，锁定具体发布版本并提交 `Cargo.lock`；不以主分支源码代替发布版本的兼容性证据。[R9]
+
+Adapter 接入时须验证：
+
+1. **精度与参数：** 当前核对的 SDK 下单参数支持 Decimal；仍须对锁定版本检查价格、数量、金额及费用的请求和响应转换，不经过 `f64`。Adapter 不改变核心已校验价格、数量，强制映射原生 `LIMIT_MAKER` 并传入本地生成的客户端订单 ID。[R10]
+2. **重试与未知结果：** SDK 提供重试配置；交易客户端关闭 SDK 的 HTTP 自动重试，另核查 WebSocket 重连不会自动重放有副作用请求。重试与退避由运行时统一调度，SDK 调用超时不直接等于明确拒单；未知时先查原请求。只读查询可由运行时按统一限频与退避规则重试。[R9]
+3. **私有流与健康：** 使用 SDK 的订阅及连接能力，将订单、成交、余额和连接变化转成标准事件。SDK 重连成功本身不能解除核心未核实屏障；须核实已知订单、未知请求及余额后再恢复交易。
+4. **分页与费用：** 核验 SDK 对已知订单查单、成交分页、实际费用、费率及全部所需过滤器的覆盖，不能以 SDK 调用成功代替成交明细完整性或费用结算完成。
+5. **可验证性与日志：** 锁定版本须能连接本地 HTTP/WS 模拟端点，以验证参数、错误、断线及未知结果；检查 SDK 自身日志和错误链同样不泄露凭证或原始私有数据，不能只检查自有日志。
+6. **依赖兼容性：** 验证所选发布版本、feature 和传递依赖与 Rust 1.89 的兼容性。若能力或兼容性不满足，先记录具体缺口，优先选择满足要求的官方发布版本；确需少量补充调用时限制在 Adapter 内并说明原因，不绕过统一契约或静默调整最低工具链。
+
+SDK 减少协议开发，但不替代本项目的契约测试、资金安全及恢复验证。以上验收尚未执行，不表示已安装依赖、编译 SDK 或接通账户。
 
 `MarketKind` 保留 `Spot / Perpetual`；当前工厂拒绝永续配置。未来持仓、杠杆和保证金使用独立接口，不在现货订单中堆放无效字段。
 
@@ -592,7 +612,7 @@ max_capital_quote = "1000"
 - `exchange-api`：共用 Adapter 契约测试，模拟 Adapter 与 Binance 转换均需满足；缺能力必须明确失败。
 - `grid-store`：临时目录与真实文件 IO；逐写入边界崩溃、半行、坏校验、分段轮换、锁竞争。
 - `grid-runtime`：模拟 Adapter、确定性定时器与可注入失败的存储；完整买卖、撤改、停止、重启、多交易对资金竞争。
-- `adapter-binance`：本地 HTTP/WS 模拟端点与脱敏 fixture；不使用真实凭证，不运行 Testnet 或生产交易。
+- `adapter-binance`：使用锁定版本的真实 SDK 连接本地 HTTP/WS 模拟端点，验证标准契约、请求精度、maker 参数、重试控制、分页、健康及日志脱敏；不使用真实凭证，不运行 Testnet 或生产交易。
 - `grid-app`：配置解析、CLI 退出码、控制操作去重、JSON 字段、离线状态和日志脱敏。
 
 模拟 Adapter 放在测试支持中，不要求用户维护测试环境；不得将默认运行配置指向模拟端点。生产网络与本地测试入口分开，测试默认无法调用私有生产 API。
@@ -620,7 +640,7 @@ max_capital_quote = "1000"
 
 1. 工程与核心闭环：领域模型、精确计算、状态转换、模拟 Adapter；先证明业务不变量。
 2. 可靠运行：账户协调器、资金预占、文件提交、快照和恢复；通过故障场景后再接生产协议。
-3. Binance 接入：本地协议模拟验证，补齐规则、签名、私有流及统一错误。
+3. Binance 接入：锁定并验证官方 `binance-sdk`，封装规则、REST、私有流及统一错误；通过本地 HTTP/WS 模拟端点验证精度、maker、重试控制和恢复所需能力。
 4. 运行入口：配置、控制、退出、状态和日志；串起全部验收场景。
 
 这是阶段顺序，不替代逐任务实施计划。技术设计整体确认后，按阶段分别编写可执行计划并进入实现；不在设计阶段生成大量空模块。
@@ -641,6 +661,8 @@ max_capital_quote = "1000"
 | R6 | `https://doc.rust-lang.org/stable/std/fs/struct.File.html` | Rust 1.89 文件锁及显式同步 |
 | R7 | `https://docs.rs/rust_decimal/latest/rust_decimal/struct.Decimal.html` | 有界十进制及 checked 运算 |
 | R8 | `https://docs.rs/tokio/latest/tokio/sync/index.html` | 有界消息通道及任务同步 |
+| R9 | `https://github.com/binance/binance-connector-rust/blob/main/src/spot/README.md` | 官方 SDK 的现货 REST、WebSocket、认证及重试配置；发布版本兼容性仍待接入验证 |
+| R10 | `https://github.com/binance/binance-connector-rust/blob/main/src/spot/rest_api/apis/trade_api.rs` | 已核对主分支 `NewOrderParams` 的 Decimal 价格、数量及客户端订单 ID；不代表所选发布版本已经验证 |
 
 本设计建议整体审阅的技术选择为：六个 crate 的模块化单体、每账户串行协调器、单账户事实账本、TOML、Unix 本地控制及 CLI。业务默认值沿用需求；快照、日志上限及具体命令是本设计新增技术建议。
 

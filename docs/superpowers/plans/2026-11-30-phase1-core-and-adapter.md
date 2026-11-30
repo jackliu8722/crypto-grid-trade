@@ -13,7 +13,7 @@
 ## 1. 依据、范围与当前事实
 
 - 业务真源：[现货网格需求 v0.14](../specs/2026-11-30-spot-grid-requirements.md)。
-- 技术真源：[现货网格技术设计 v0.1](../specs/2026-11-30-spot-grid-technical-design.md)。
+- 技术真源：[现货网格技术设计 v0.2](../specs/2026-11-30-spot-grid-technical-design.md)。
 - 项目契约：[AGENTS.md](../../../AGENTS.md)。
 - 2026-11-30 用户在设计审阅后同意进入第一阶段实施计划；本计划不调整已确认的业务规则。
 - 编写时仓库只有文档，没有 `Cargo.toml`、生产代码或可执行的 Rust 测试。下面所有复选框、测试及命令都是待实施内容，不是验证结果。
@@ -26,7 +26,7 @@
 | 实际有内容的 `grid-core`、`exchange-api` 两个 crate | `grid-store`、`grid-runtime`、`adapter-binance`、`grid-app` |
 | 标准身份、金额、归属、订单、意图和份额模型 | 文件格式及磁盘提交、锁、快照、真实恢复 |
 | 网格生成、选格、数量维护、买卖及结算状态转换 | 网络任务调度、真实连接、限频与退避计时执行 |
-| 费用、留币、资产成本守恒、预算与共享预占 | Binance 协议、签名、生产凭证及账户权限 |
+| 费用、留币、资产成本守恒、预算与共享预占 | 封装官方 `binance-sdk`、协议映射、生产凭证及账户权限 |
 | 核心停止、错误屏障及新运行转换 | TOML、CLI、控制 socket、日志轮转及状态美化 |
 | 测试支持中的模拟 Adapter 和闭环驱动器 | 进程信号、退出等待、离线状态缓存 |
 
@@ -54,6 +54,8 @@
 依赖只允许 `exchange-api → grid-core`；核心没有 Tokio、HTTP、文件系统、环境变量或真实时钟。先按需引入 `rust_decimal` 和 Serde；Tokio 仅在 `exchange-api` 的 dev-dependencies 中使用。阶段内不需要 HTTP、签名、TOML、CLI、日志框架或随机测试库。
 
 金额全部按十进制字符串序列化。公开类型先满足本阶段调用方，不预先扩展为通用交易框架；Adapter 的最低能力仍完整保留技术设计第 7.1 节的接口。
+
+后续 `adapter-binance` 封装官方 `binance-sdk`；SDK 类型不进入本阶段两个 crate 的公共接口。第一阶段不增加 SDK 依赖，Task 9 的模拟实现继续验证标准契约。第三阶段按技术设计第 7.3 节验证发布版本、最低工具链、精度、maker、重试控制及本地模拟端点，不另行开发通用签名或网络协议层。
 
 ## 3. 执行约定
 
@@ -284,6 +286,7 @@ cargo test -p grid-core --test risk --locked
 
 - [ ] 将第二个 crate 加入 workspace，定义技术设计第 7.1 节完整 `ExchangeAdapter` 接口，返回装箱、Send 的 Future；保留 `Arc<dyn ExchangeAdapter>` 可用性。必要时为生命周期增加显式关联，不能以编译不过为由删除能力。
 - [ ] 为 `Capabilities`、`ValidationResult`、`SubmitObservation`、`QueryObservation`、`CancelObservation`、`FillPage`、`AdapterEventStream` 和统一错误建立类型；传输通道不向核心泄漏。NotFound 与明确拒单、查询异常分开。
+- [ ] 检查标准接口、依赖及测试支持未引用或重新导出 `binance-sdk` 类型；未来 SDK 封装和本阶段模拟实现必须满足同一套契约，不为方便 SDK 接入改变资金、费用或未知结果语义。
 - [ ] 模拟实现放在 `tests/support`，所有返回值由测试脚本显式安排：规则、盘口、余额、估费、动态校验、下单结果、查询、撤单、分页和私有事件。使用受控队列，队列为空返回明确测试错误，不创建假成功。
 - [ ] 提供调用记录用于断言：请求类型、标识、价格、数量、查询对象及撤单对象。只记录测试数据，不接受真实 URL、环境凭证或生产调用入口。
 - [ ] 写对象安全、Send 及全部接口契约测试。至少覆盖缺 maker 能力拒绝、原价原量提交、成交分页不完整、fee 缺失、私有流断开健康事件、单次 NotFound 不等于下单失败，以及统一错误分型。
