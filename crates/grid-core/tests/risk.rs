@@ -3,7 +3,8 @@ use grid_core::model::event::ActionKind;
 use grid_core::model::ids::{AccountKey, InstrumentId, RunId, StrategyId};
 use grid_core::model::market::MarketKind;
 use grid_core::model::state::{
-    AccountState, Lifecycle, ProtectedAssets, RestrictionReason, StrategyState, WaitReason,
+    AccountState, Lifecycle, ProtectedAssets, RestrictionReason, StrategyRuntime, StrategyState,
+    WaitReason,
 };
 use grid_core::risk::{Permission, check_permission};
 use rust_decimal::Decimal;
@@ -29,6 +30,7 @@ fn strategy(lifecycle: Lifecycle, reasons: &[RestrictionReason]) -> StrategyStat
         lifecycle,
         restrictions: reasons.iter().copied().collect(),
         protected: protected(),
+        runtime: StrategyRuntime::default(),
     }
 }
 

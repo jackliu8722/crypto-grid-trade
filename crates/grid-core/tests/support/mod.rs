@@ -9,9 +9,25 @@ use grid_core::model::market::MarketKind;
 use grid_core::model::order::{
     FillObservation, OrderRecord, OrderSide, Ownership, StatusObservation,
 };
-use grid_core::model::state::{OrderStatus, SubmissionTrust};
+use grid_core::model::state::{AccountState, OrderStatus, SubmissionTrust};
 use rust_decimal::Decimal;
+use std::collections::BTreeMap;
 use std::str::FromStr;
+
+pub fn gid(s: &str) -> GridId {
+    GridId::new(s)
+}
+
+pub fn rid(s: &str) -> RoundId {
+    RoundId::new(s)
+}
+
+pub fn empty_state() -> AccountState {
+    AccountState {
+        account: account(),
+        strategies: BTreeMap::new(),
+    }
+}
 
 pub fn dec(s: &str) -> Decimal {
     Decimal::from_str(s).unwrap()

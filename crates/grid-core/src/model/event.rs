@@ -1,7 +1,17 @@
-//! 动作类型与幂等动作键。
+//! 动作类型、幂等动作键、输入事件、领域事件与待执行动作。
+//!
+//! 输入事件携带显式注入的标识与时间；核心不读取时钟、不生成随机数。
 
-use crate::model::ids::{GridId, RoundId, RunId};
+use crate::model::amount::{BaseQty, Price};
+use crate::model::ids::{
+    AccountKey, FillKey, GridId, InstrumentId, OrderKey, RoundId, RunId, StrategyId,
+    TimestampMillis,
+};
+use crate::model::market::BookSnapshot;
+use crate::model::order::{FillObservation, OrderSide, StatusObservation};
+use crate::model::state::{Lifecycle, WaitReason};
 use serde::{Deserialize, Serialize};
+use std::fmt;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum ActionKind {
@@ -19,4 +29,229 @@ pub struct ActionKey {
     pub grid_id: GridId,
     pub round_id: RoundId,
     pub action: ActionKind,
+}
+
+/// 显式注入的输入事件标识，用于幂等去重；新标识由测试驱动器提供。
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct EventId(pub String);
+
+impl EventId {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for EventId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// 一次外部动作的结果（由调用方显式注入）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ActionOutcome {
+    Confirmed,
+    DefinitivelyRejected,
+    SentUnknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DomainEventKind {
+    Started,
+    BuyIntentCreated,
+    BottomBuyCreated,
+    RebuyCreated,
+    GapRecorded,
+    BuyFilled,
+    BuyPartiallyFilled,
+    BuyCanceled,
+    FillObserved,
+    SellIntentCreated,
+    SellTerminal,
+    SettlementCompleted,
+    FeeCompleted,
+    RoundClosed,
+    IntentInvalidated,
+    StaleObservation,
+    UnknownOrderIgnored,
+    EnvironmentObserved,
+    LifecycleChanged(Lifecycle),
+    Waiting(WaitReason),
+}
+
+/// 领域事件：始终带运行、格、轮与动作键。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DomainEvent {
+    pub event_id: EventId,
+    pub run_id: RunId,
+    pub grid_id: GridId,
+    pub round_id: RoundId,
+    pub action_key: ActionKey,
+    pub kind: DomainEventKind,
+}
+
+/// 待执行动作：maker 下单、查单、撤单、成交明细查询、余额刷新。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExternalAction {
+    PlaceMakerOrder {
+        action_key: ActionKey,
+        side: OrderSide,
+        price: Price,
+        qty: BaseQty,
+        client_order_id: String,
+    },
+    QueryOrder {
+        action_key: ActionKey,
+        key: OrderKey,
+    },
+    CancelOrder {
+        action_key: ActionKey,
+        key: OrderKey,
+    },
+    QueryFillDetails {
+        action_key: ActionKey,
+        fill: FillKey,
+    },
+    RefreshBalance {
+        action_key: ActionKey,
+        account: AccountKey,
+    },
+}
+
+impl ExternalAction {
+    pub fn action_key(&self) -> &ActionKey {
+        match self {
+            Self::PlaceMakerOrder { action_key, .. }
+            | Self::QueryOrder { action_key, .. }
+            | Self::CancelOrder { action_key, .. }
+            | Self::QueryFillDetails { action_key, .. }
+            | Self::RefreshBalance { action_key, .. } => action_key,
+        }
+    }
+}
+
+/// 启动选格结果：价格点与单格数量由调用方显式注入。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuyPoint {
+    pub price: Price,
+    pub qty: BaseQty,
+    pub client_order_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Observation {
+    Order(StatusObservation),
+    Fill(FillObservation),
+    BuyPartiallyFilled {
+        grid_id: GridId,
+        filled_qty: BaseQty,
+    },
+    SellTerminal {
+        grid_id: GridId,
+        round_id: RoundId,
+        fee_complete: bool,
+        residual: BaseQty,
+        settled_slices: u32,
+    },
+    SettlementCompleted {
+        grid_id: GridId,
+        round_id: RoundId,
+    },
+    FeeCompleted {
+        grid_id: GridId,
+        round_id: RoundId,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EnvironmentChange {
+    Book(BookSnapshot),
+    Health { healthy: bool },
+    Balance,
+    Time(TimestampMillis),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ControlCommand {
+    Stop,
+    Resume,
+    ManualRecover,
+    EndAndRebuild {
+        run_id: RunId,
+        prices: Vec<Price>,
+        initial_buy_levels: u32,
+    },
+    ActionResult {
+        action_key: ActionKey,
+        outcome: ActionOutcome,
+    },
+    CheckMinimum,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InputEvent {
+    Start {
+        event_id: EventId,
+        strategy: StrategyId,
+        run_id: RunId,
+        instrument: InstrumentId,
+        prices: Vec<Price>,
+        initial_buy_levels: u32,
+        buy_points: Vec<BuyPoint>,
+    },
+    Observation {
+        event_id: EventId,
+        strategy: StrategyId,
+        observation: Observation,
+    },
+    Environment {
+        event_id: EventId,
+        strategy: StrategyId,
+        change: EnvironmentChange,
+    },
+    Control {
+        event_id: EventId,
+        strategy: StrategyId,
+        command: ControlCommand,
+    },
+    ManualCancel {
+        event_id: EventId,
+        strategy: StrategyId,
+        grid_id: GridId,
+        has_asset: bool,
+        all_buys_canceled: bool,
+    },
+    UnknownOrder {
+        event_id: EventId,
+        strategy: StrategyId,
+        key: OrderKey,
+    },
+}
+
+impl InputEvent {
+    pub fn event_id(&self) -> &EventId {
+        match self {
+            Self::Start { event_id, .. }
+            | Self::Observation { event_id, .. }
+            | Self::Environment { event_id, .. }
+            | Self::Control { event_id, .. }
+            | Self::ManualCancel { event_id, .. }
+            | Self::UnknownOrder { event_id, .. } => event_id,
+        }
+    }
+
+    pub fn strategy(&self) -> &StrategyId {
+        match self {
+            Self::Start { strategy, .. }
+            | Self::Observation { strategy, .. }
+            | Self::Environment { strategy, .. }
+            | Self::Control { strategy, .. }
+            | Self::ManualCancel { strategy, .. }
+            | Self::UnknownOrder { strategy, .. } => strategy,
+        }
+    }
 }

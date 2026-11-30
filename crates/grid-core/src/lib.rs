@@ -8,3 +8,4 @@ pub mod grid;
 pub mod model;
 pub mod risk;
 pub mod settlement;
+pub mod strategy;
