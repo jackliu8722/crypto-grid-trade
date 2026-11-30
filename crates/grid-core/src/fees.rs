@@ -124,6 +124,24 @@ pub fn check_fee_readiness(
     Ok(())
 }
 
+/// 从卖出费估算取计价币卖出费率上界；方向/资产不符、过期或缺失返回等待原因。
+pub fn quote_sell_fee_rate(
+    estimate: Option<&FeeEstimate>,
+    now: TimestampMillis,
+) -> Result<Decimal, FeeWait> {
+    let estimate = estimate.ok_or(FeeWait::EstimateMissing)?;
+    if estimate.side != OrderSide::Sell || estimate.asset != FeeAsset::Quote {
+        return Err(FeeWait::EstimateMissing);
+    }
+    if estimate.is_expired(now) {
+        return Err(FeeWait::EstimateExpired);
+    }
+    if estimate.conservative_rate < Decimal::ZERO || estimate.conservative_rate >= Decimal::ONE {
+        return Err(FeeWait::EstimateMissing);
+    }
+    Ok(estimate.conservative_rate)
+}
+
 fn path_is_valid(legs: &[ConversionLeg], from_asset: &str, quote_asset: &str) -> bool {
     if legs.is_empty() {
         return false;
