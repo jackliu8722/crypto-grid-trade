@@ -173,3 +173,22 @@ fn profit_source_and_third_fee_reserves_are_separate() {
     assert_eq!(f.available().unwrap().get(), d("150"));
     assert_eq!(f.occupied().unwrap().get(), d("0"));
 }
+
+#[test]
+fn concurrent_external_debit_never_makes_available_negative() {
+    let mut f = AccountFunds::new(amt("150"), 1).unwrap();
+    reserve(&mut f, "r1", "A", "100").unwrap();
+    assert_eq!(f.available().unwrap().get(), d("50"));
+    // 模拟并发外部扣款：交易所 free 下降，本地预占仍未释放。
+    f.free = amt("20");
+    assert_eq!(
+        f.available().unwrap().get(),
+        d("0"),
+        "占用超过 free 时按 0 处理，不返回非结构化金额错误"
+    );
+    // 明确资金不足，而不是 Amount(NegativeQuantity)。
+    assert!(matches!(
+        reserve(&mut f, "r2", "B", "1"),
+        Err(grid_core::model::CoreError::RuleViolation(_))
+    ));
+}

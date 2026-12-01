@@ -86,7 +86,8 @@ impl AccountFunds {
             .free
             .get()
             .checked_sub(occupied)
-            .unwrap_or(Decimal::ZERO);
+            .unwrap_or(Decimal::ZERO)
+            .max(Decimal::ZERO);
         Ok(QuoteAmount::new(remaining)?)
     }
 
