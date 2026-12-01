@@ -5,6 +5,8 @@ use crate::model::event::{ActionKey, EventId};
 use crate::model::ids::{
     AccountKey, FillKey, GridId, InstrumentId, OrderKey, RoundId, RunId, StrategyId,
 };
+use crate::model::market::InstrumentRules;
+use crate::model::order::{RejectedIntent, RepriceContext};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -182,4 +184,12 @@ pub struct StrategyRuntime {
     /// 无更低空闲格时保留的缺口，不向上回绕。
     pub pending_gap: u32,
     pub last_observed_ms: u64,
+    /// Task 7：最近一次有效卖一、规则与挂单确认时间，全部由输入显式注入。
+    pub best_ask: Option<Price>,
+    pub book_at_ms: Option<u64>,
+    pub rules: Option<InstrumentRules>,
+    /// 每格一轮的卖单追价状态机。
+    pub reprice: BTreeMap<GridId, RepriceContext>,
+    /// 明确 maker 拒单后等待新鲜盘口重试的原意图。
+    pub rejected_intents: BTreeMap<GridId, RejectedIntent>,
 }

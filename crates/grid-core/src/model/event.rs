@@ -4,10 +4,10 @@
 
 use crate::model::amount::{BaseQty, Price};
 use crate::model::ids::{
-    AccountKey, FillKey, GridId, InstrumentId, OrderKey, RoundId, RunId, StrategyId,
+    AccountKey, AttemptId, FillKey, GridId, InstrumentId, OrderKey, RoundId, RunId, StrategyId,
     TimestampMillis,
 };
-use crate::model::market::BookSnapshot;
+use crate::model::market::{BookSnapshot, InstrumentRules};
 use crate::model::order::{FillObservation, OrderSide, StatusObservation};
 use crate::model::state::{Lifecycle, WaitReason};
 use serde::{Deserialize, Serialize};
@@ -57,6 +57,8 @@ pub enum ActionOutcome {
     Confirmed,
     DefinitivelyRejected,
     SentUnknown,
+    /// 查询旧请求仍 NotFound：保持隔离，不创建新 ID 重发。
+    StillNotFound,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,6 +81,10 @@ pub enum DomainEventKind {
     StaleObservation,
     UnknownOrderIgnored,
     EnvironmentObserved,
+    RepriceRequested,
+    CancelPrepared,
+    ReplacementPlaced,
+    MakerRejected,
     LifecycleChanged(Lifecycle),
     Waiting(WaitReason),
 }
@@ -103,6 +109,8 @@ pub enum ExternalAction {
         price: Price,
         qty: BaseQty,
         client_order_id: String,
+        /// 恒为 true：所有下单动作都使用交易所原生 maker-only / post-only 能力。
+        maker_only: bool,
     },
     QueryOrder {
         action_key: ActionKey,
@@ -165,14 +173,40 @@ pub enum Observation {
         grid_id: GridId,
         round_id: RoundId,
     },
+    /// 卖单确认挂出（maker-only）：携带目标价、实际挂价、确认时间与新代次标识。
+    SellListed {
+        grid_id: GridId,
+        round_id: RoundId,
+        target_price: Price,
+        listed_price: Price,
+        qty: BaseQty,
+        listed_at_ms: u64,
+        wait_ms: u64,
+        generation: u32,
+        client_order_id: String,
+        attempt_id: AttemptId,
+        order_key: OrderKey,
+    },
+    /// 撤单/终结观察：terminal=false 表示响应丢失、状态未知，禁止替换。
+    CancelOutcome {
+        grid_id: GridId,
+        round_id: RoundId,
+        terminal: bool,
+        final_filled_qty: BaseQty,
+        fees_complete: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EnvironmentChange {
     Book(BookSnapshot),
-    Health { healthy: bool },
+    Health {
+        healthy: bool,
+    },
     Balance,
     Time(TimestampMillis),
+    /// 静态/动态交易规则，由调用方显式注入，核心不写死交易所精度。
+    Rules(InstrumentRules),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

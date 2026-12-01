@@ -3,7 +3,9 @@
 use crate::model::CoreError;
 use crate::model::amount::{BaseQty, Price, QuoteAmount};
 use crate::model::event::ActionKey;
-use crate::model::ids::{AccountKey, AttemptId, BatchId, FillKey, InstrumentId, OrderKey, RunId};
+use crate::model::ids::{
+    AccountKey, AttemptId, BatchId, FillKey, GridId, InstrumentId, OrderKey, RoundId, RunId,
+};
 use crate::model::state::{OrderStatus, SubmissionTrust};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -110,4 +112,70 @@ impl OrderRecord {
             Ok(Vec::new())
         }
     }
+}
+
+// ---------------------------------------------------------------- Task 7：卖单撤改状态机
+
+/// 撤改流程：只有旧单终结确认、费用齐全、旧单不再活动后才允许新代次。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RepriceState {
+    /// 正常挂单，等待成交或超时。
+    Idle,
+    /// 超时且存在更低合法候选，已请求撤单。
+    RepriceRequested,
+    /// 撤单动作已发出，等待终结确认；此时旧单仍活动，禁止替换。
+    CancelPrepared,
+    /// 撤单结果未知/响应丢失，查询中，禁止替换。
+    CancelUnknown,
+    /// 旧单终结已确认，等待成交费用补齐。
+    TerminalConfirmed,
+    /// 终结、费用、剩余均已核实，可重新估量并挂新代次。
+    ReadyToReplace,
+    /// 替换单已发出，等待其确认挂出；不从发出时重新计时。
+    AwaitingListing,
+}
+
+/// 一格一轮的卖单追价事实；所有时间与标识由调用方显式注入。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepriceContext {
+    pub grid_id: GridId,
+    pub round_id: RoundId,
+    /// 原网格目标卖价：追价不得低于它。
+    pub target_price: Price,
+    /// 当前实际挂价。
+    pub listed_price: Price,
+    /// 挂单确认时间（毫秒，显式注入）。
+    pub listed_at_ms: u64,
+    /// 等待周期，默认 60 秒由输入注入，不写死。
+    pub wait_ms: u64,
+    /// 最后观察时间，用于检测墙钟倒退。
+    pub last_seen_ms: u64,
+    pub generation: u32,
+    pub state: RepriceState,
+    /// 本轮计划卖出数量（来自买入批次）。
+    pub planned_qty: BaseQty,
+    /// 已确认累计成交；替换单数量只取核实后的剩余。
+    pub confirmed_filled_qty: BaseQty,
+    pub fees_complete: bool,
+    pub old_order_key: OrderKey,
+    pub client_order_id: String,
+    pub attempt_id: AttemptId,
+    /// maker 明确拒单后等待新鲜盘口再原价重试。
+    pub maker_rejected: bool,
+    pub rejected_at_ms: Option<u64>,
+    /// 提交结果未知时持续 NotFound 的次数，用于隔离而非重发。
+    pub not_found_queries: u32,
+    /// 终结后补录的成交键，避免重复累计、不重算已结算份额。
+    pub seen_fill_keys: BTreeSet<FillKey>,
+}
+
+/// 明确 maker 拒单的原意图：等待新鲜盘口后按原价、原量、maker-only 重试。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RejectedIntent {
+    pub grid_id: GridId,
+    pub side: OrderSide,
+    pub price: Price,
+    pub qty: BaseQty,
+    pub client_order_id: String,
+    pub rejected_at_ms: u64,
 }
