@@ -1,0 +1,751 @@
+//! Task 6 行为测试：纯状态转换、买卖闭环、去重与最低数量维护。
+//!
+//! 时间及新标识由测试驱动器显式注入；断言外部可观察的动作与状态不变量，
+//! 不复制被测求解函数。
+
+mod support;
+
+use grid_core::model::CoreError;
+use grid_core::model::amount::{BaseQty, Price};
+use grid_core::model::event::{
+    ActionKey, ActionKind, ActionOutcome, BuyPoint, ControlCommand, DomainEventKind,
+    EnvironmentChange, EventId, ExternalAction, InputEvent, Observation,
+};
+use grid_core::model::ids::{GridId, RoundId, RunId, StrategyId, TimestampMillis};
+use grid_core::model::market::BookSnapshot;
+use grid_core::model::order::{OrderSide, StatusObservation};
+use grid_core::model::state::{AccountState, OrderStatus};
+use grid_core::strategy::{Transition, decide};
+use support::*;
+
+const PRICES: [&str; 9] = [
+    "920", "930", "940", "950", "960", "970", "980", "990", "1000",
+];
+
+fn px(s: &str) -> Price {
+    Price::new(dec(s)).unwrap()
+}
+
+fn qty(s: &str) -> BaseQty {
+    BaseQty::new(dec(s)).unwrap()
+}
+
+fn gid(s: &str) -> GridId {
+    GridId::new(s)
+}
+
+fn rid(s: &str) -> RoundId {
+    RoundId::new(s)
+}
+
+fn run() -> RunId {
+    RunId::new("run-1")
+}
+
+fn strat() -> StrategyId {
+    StrategyId::new("btc-grid")
+}
+
+fn ev(s: &str) -> EventId {
+    EventId::new(s)
+}
+
+fn ak(g: &str, r: &str, action: ActionKind) -> ActionKey {
+    ActionKey {
+        run_id: run(),
+        grid_id: gid(g),
+        round_id: rid(r),
+        action,
+    }
+}
+
+fn obs(
+    client: &str,
+    g: &str,
+    r: &str,
+    status: OrderStatus,
+    cum: Option<&str>,
+) -> StatusObservation {
+    StatusObservation {
+        key: order_key(client),
+        status,
+        cumulative_qty: cum.map(qty),
+        action_key: ak(g, r, ActionKind::NewBuy),
+    }
+}
+
+fn prices() -> Vec<Price> {
+    PRICES.iter().map(|p| px(p)).collect()
+}
+
+fn start(points: &[(&str, &str)], levels: u32) -> InputEvent {
+    InputEvent::Start {
+        event_id: ev("ev-start"),
+        strategy: strat(),
+        run_id: run(),
+        instrument: instrument("BTC"),
+        prices: prices(),
+        initial_buy_levels: levels,
+        buy_points: points
+            .iter()
+            .map(|(p, c)| BuyPoint {
+                price: px(p),
+                qty: qty("0.1"),
+                client_order_id: (*c).to_string(),
+            })
+            .collect(),
+    }
+}
+
+fn base() -> AccountState {
+    empty_state()
+}
+
+fn apply(state: &AccountState, input: &InputEvent) -> Transition {
+    decide(state, input, TimestampMillis(1000)).unwrap()
+}
+
+fn started(points: &[(&str, &str)], levels: u32) -> AccountState {
+    apply(&base(), &start(points, levels)).next
+}
+
+fn buy_prices(t: &Transition) -> Vec<String> {
+    t.actions
+        .iter()
+        .filter_map(|a| match a {
+            ExternalAction::PlaceMakerOrder {
+                side: OrderSide::Buy,
+                price,
+                ..
+            } => Some(price.get().to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn sell_prices(t: &Transition) -> Vec<String> {
+    t.actions
+        .iter()
+        .filter_map(|a| match a {
+            ExternalAction::PlaceMakerOrder {
+                side: OrderSide::Sell,
+                price,
+                ..
+            } => Some(price.get().to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn order_obs(
+    eid: &str,
+    client: &str,
+    g: &str,
+    status: OrderStatus,
+    cum: Option<&str>,
+) -> InputEvent {
+    InputEvent::Observation {
+        event_id: ev(eid),
+        strategy: strat(),
+        observation: Observation::Order(obs(client, g, "r-1", status, cum)),
+    }
+}
+
+fn filled(eid: &str, client: &str, g: &str) -> InputEvent {
+    order_obs(eid, client, g, OrderStatus::Filled, Some("0.1"))
+}
+
+fn manual_cancel(eid: &str, g: &str, all: bool) -> InputEvent {
+    InputEvent::ManualCancel {
+        event_id: ev(eid),
+        strategy: strat(),
+        grid_id: gid(g),
+        has_asset: false,
+        all_buys_canceled: all,
+    }
+}
+
+fn terminal(g: &str, eid: &str, fee_complete: bool, settled: u32) -> InputEvent {
+    InputEvent::Observation {
+        event_id: ev(eid),
+        strategy: strat(),
+        observation: Observation::SellTerminal {
+            grid_id: gid(g),
+            round_id: rid("r-1"),
+            fee_complete,
+            residual: qty("0"),
+            settled_slices: settled,
+        },
+    }
+}
+
+fn control(eid: &str, command: ControlCommand) -> InputEvent {
+    InputEvent::Control {
+        event_id: ev(eid),
+        strategy: strat(),
+        command,
+    }
+}
+
+fn environment(eid: &str, change: EnvironmentChange) -> InputEvent {
+    InputEvent::Environment {
+        event_id: ev(eid),
+        strategy: strat(),
+        change,
+    }
+}
+
+// ---------------------------------------------------------------- 启动与身份
+
+#[test]
+fn start_creates_three_buys_and_no_sell() {
+    let t = apply(
+        &base(),
+        &start(
+            &[("990", "buy-990"), ("980", "buy-980"), ("970", "buy-970")],
+            3,
+        ),
+    );
+    assert_eq!(buy_prices(&t).len(), 3, "quote-only start places only buys");
+    assert!(sell_prices(&t).is_empty(), "no sell without a filled batch");
+    assert_eq!(t.next.strategies.len(), 1);
+    assert!(
+        t.events.iter().all(|e| {
+            e.run_id == run()
+                && !e.grid_id.as_str().is_empty()
+                && !e.round_id.as_str().is_empty()
+                && e.action_key.run_id == run()
+        }),
+        "events carry run/grid/round/action key"
+    );
+}
+
+// ---------------------------------------------------------------- 闭环
+
+#[test]
+fn filled_observation_rejects_cumulative_beyond_planned_quantity() {
+    let s = started(
+        &[("990", "buy-990"), ("980", "buy-980"), ("970", "buy-970")],
+        3,
+    );
+    let before = s.clone();
+    let input = order_obs(
+        "ev-over",
+        "buy-990",
+        "990",
+        OrderStatus::Filled,
+        Some("0.2"),
+    );
+    let result = decide(&s, &input, TimestampMillis(1000));
+    assert!(
+        matches!(result, Err(CoreError::AssetAnomaly(_))),
+        "超计划累计成交必须拒绝，否则会挂出超卖单"
+    );
+    assert_eq!(s, before, "失败转换不部分修改原状态");
+}
+
+#[test]
+fn late_filled_observation_never_reduces_confirmed_quantity() {
+    let s = started(
+        &[("990", "buy-990"), ("980", "buy-980"), ("970", "buy-970")],
+        3,
+    );
+    let s = apply(
+        &s,
+        &InputEvent::Observation {
+            event_id: ev("ev-partial"),
+            strategy: strat(),
+            observation: Observation::BuyPartiallyFilled {
+                grid_id: gid("990"),
+                filled_qty: qty("0.08"),
+            },
+        },
+    )
+    .next;
+    let t = apply(
+        &s,
+        &order_obs(
+            "ev-filled-late",
+            "buy-990",
+            "990",
+            OrderStatus::Filled,
+            Some("0.05"),
+        ),
+    );
+    let sell_qty = t.actions.iter().find_map(|a| match a {
+        ExternalAction::PlaceMakerOrder {
+            side: OrderSide::Sell,
+            qty,
+            ..
+        } => Some(qty.get().normalize().to_string()),
+        _ => None,
+    });
+    assert_eq!(
+        sell_qty,
+        Some("0.08".to_owned()),
+        "乱序倒退报告不能减少本地已确认成交"
+    );
+}
+
+#[test]
+fn buy_filled_creates_sell_and_one_bottom_buy() {
+    let s = started(
+        &[("990", "buy-990"), ("980", "buy-980"), ("970", "buy-970")],
+        3,
+    );
+    let t = apply(&s, &filled("ev-f1", "buy-990", "990"));
+
+    assert_eq!(sell_prices(&t), vec!["1000"], "sell at the next grid up");
+    assert_eq!(buy_prices(&t), vec!["960"], "one bottom replenishment");
+    assert!(
+        t.actions.iter().any(|a| matches!(
+            a,
+            ExternalAction::PlaceMakerOrder {
+                side: OrderSide::Sell,
+                ..
+            }
+        )),
+        "sell and bottom buy are two independent actions"
+    );
+}
+
+#[test]
+fn partial_fill_records_without_sell_or_replenishment() {
+    let s = started(
+        &[("990", "buy-990"), ("980", "buy-980"), ("970", "buy-970")],
+        3,
+    );
+    let t = apply(
+        &s,
+        &InputEvent::Observation {
+            event_id: ev("ev-partial"),
+            strategy: strat(),
+            observation: Observation::BuyPartiallyFilled {
+                grid_id: gid("990"),
+                filled_qty: qty("0.05"),
+            },
+        },
+    );
+
+    assert!(
+        t.actions.is_empty(),
+        "still-open partial buy triggers no action"
+    );
+    assert!(buy_prices(&t).is_empty() && sell_prices(&t).is_empty());
+    let st = t.next.strategies.get(&strat()).unwrap();
+    let cell = st.runtime.cells.get(&gid("990")).unwrap();
+    assert_eq!(cell.buy.as_ref().unwrap().filled_qty, qty("0.05"));
+}
+
+#[test]
+fn duplicate_fill_event_is_idempotent() {
+    let s = started(
+        &[("990", "buy-990"), ("980", "buy-980"), ("970", "buy-970")],
+        3,
+    );
+    let input = InputEvent::Observation {
+        event_id: ev("ev-fill-1"),
+        strategy: strat(),
+        observation: Observation::Fill(fill("buy-990", "f-1", "0.05", "49.5", "0")),
+    };
+    let t1 = apply(&s, &input);
+    assert!(
+        t1.actions
+            .iter()
+            .any(|a| matches!(a, ExternalAction::QueryFillDetails { .. }))
+    );
+
+    let t2 = apply(&t1.next, &input);
+    assert!(
+        t2.actions.is_empty(),
+        "same event id produces no second action"
+    );
+    assert!(t2.events.is_empty());
+    assert_eq!(
+        t2.next, t1.next,
+        "failed/replayed transition changes nothing"
+    );
+}
+
+#[test]
+fn duplicate_terminal_observation_does_not_replay_round() {
+    let s = started(
+        &[("990", "buy-990"), ("980", "buy-980"), ("970", "buy-970")],
+        3,
+    );
+    let t1 = apply(&s, &filled("ev-f1", "buy-990", "990"));
+    let t2 = apply(&t1.next, &filled("ev-f2", "buy-990", "990"));
+    assert!(
+        t2.actions.is_empty(),
+        "a second Filled on a terminal order is ignored"
+    );
+    assert!(
+        t2.events
+            .iter()
+            .all(|e| e.kind != DomainEventKind::BuyFilled)
+    );
+}
+
+#[test]
+fn sell_terminal_without_fee_does_not_rebuy() {
+    let s = started(
+        &[("990", "buy-990"), ("980", "buy-980"), ("970", "buy-970")],
+        3,
+    );
+    let t1 = apply(&s, &filled("ev-f1", "buy-990", "990"));
+    let t2 = apply(&t1.next, &terminal("990", "ev-t1", false, 0));
+    assert!(
+        buy_prices(&t2).is_empty(),
+        "unknown fee blocks closing the round"
+    );
+}
+
+#[test]
+fn full_settlement_closes_round_with_unique_rebuy() {
+    let s = started(
+        &[("990", "buy-990"), ("980", "buy-980"), ("970", "buy-970")],
+        3,
+    );
+    let t1 = apply(&s, &filled("ev-f1", "buy-990", "990"));
+    let t2 = apply(&t1.next, &terminal("990", "ev-t1", true, 1));
+    assert_eq!(buy_prices(&t2), vec!["990"], "one in-place rebuy at P[i]");
+    assert!(
+        t2.events
+            .iter()
+            .any(|e| e.kind == DomainEventKind::RoundClosed)
+    );
+}
+
+#[test]
+fn repeated_settlement_and_fee_events_do_not_open_second_round() {
+    let s = started(
+        &[("990", "buy-990"), ("980", "buy-980"), ("970", "buy-970")],
+        3,
+    );
+    let t1 = apply(&s, &filled("ev-f1", "buy-990", "990"));
+    let t2 = apply(&t1.next, &terminal("990", "ev-t1", true, 1));
+    let t3 = apply(
+        &t2.next,
+        &InputEvent::Observation {
+            event_id: ev("ev-settle"),
+            strategy: strat(),
+            observation: Observation::SettlementCompleted {
+                grid_id: gid("990"),
+                round_id: rid("r-1"),
+            },
+        },
+    );
+    let t4 = apply(
+        &t3.next,
+        &InputEvent::Observation {
+            event_id: ev("ev-fee"),
+            strategy: strat(),
+            observation: Observation::FeeCompleted {
+                grid_id: gid("990"),
+                round_id: rid("r-1"),
+            },
+        },
+    );
+    let t5 = apply(&t4.next, &terminal("990", "ev-t2", true, 1));
+    for t in [&t3, &t4, &t5] {
+        assert!(
+            buy_prices(t).is_empty(),
+            "closed round never emits a second rebuy"
+        );
+    }
+    assert_eq!(buy_prices(&t2), vec!["990"]);
+}
+
+// ---------------------------------------------------------------- 数量维护表
+
+#[test]
+fn maintenance_cancel_at_or_above_minimum_adds_nothing() {
+    let s = started(
+        &[
+            ("990", "buy-990"),
+            ("980", "buy-980"),
+            ("970", "buy-970"),
+            ("960", "buy-960"),
+        ],
+        3,
+    );
+    let t = apply(&s, &manual_cancel("ev-c1", "990", false));
+    assert!(buy_prices(&t).is_empty(), "4 -> 3 still meets the minimum");
+}
+
+#[test]
+fn maintenance_cancel_below_minimum_buys_bottom() {
+    let s = started(
+        &[("980", "buy-980"), ("970", "buy-970"), ("960", "buy-960")],
+        3,
+    );
+    let t = apply(&s, &manual_cancel("ev-c1", "980", false));
+    assert_eq!(buy_prices(&t), vec!["950"], "3 -> 2 fills one bottom slot");
+}
+
+#[test]
+fn maintenance_full_buy_uses_one_shared_candidate() {
+    let s = started(
+        &[("990", "buy-990"), ("980", "buy-980"), ("970", "buy-970")],
+        3,
+    );
+    let t = apply(&s, &filled("ev-f1", "buy-990", "990"));
+    assert_eq!(sell_prices(&t), vec!["1000"]);
+    assert_eq!(buy_prices(&t), vec!["960"], "gap is not replenished twice");
+}
+
+#[test]
+fn maintenance_full_buy_above_minimum_still_adds_bottom() {
+    let s = started(
+        &[
+            ("990", "buy-990"),
+            ("980", "buy-980"),
+            ("970", "buy-970"),
+            ("960", "buy-960"),
+        ],
+        3,
+    );
+    let t = apply(&s, &filled("ev-f1", "buy-990", "990"));
+    assert_eq!(
+        buy_prices(&t),
+        vec!["950"],
+        "forced bottom buy survives a full book"
+    );
+}
+
+#[test]
+fn maintenance_existing_placeholder_not_duplicated() {
+    let s = started(&[("990", "buy-990"), ("980", "buy-980")], 3);
+    let t1 = apply(&s, &control("ev-m1", ControlCommand::CheckMinimum));
+    assert_eq!(buy_prices(&t1), vec!["970"]);
+
+    let key = t1.actions[0].action_key().clone();
+    let t2 = apply(
+        &t1.next,
+        &control(
+            "ev-m2",
+            ControlCommand::ActionResult {
+                action_key: key,
+                outcome: ActionOutcome::SentUnknown,
+            },
+        ),
+    );
+    let t3 = apply(&t2.next, &control("ev-m3", ControlCommand::CheckMinimum));
+    assert!(
+        buy_prices(&t3).is_empty(),
+        "valid and unknown in-flight placeholders each count once"
+    );
+}
+
+#[test]
+fn maintenance_all_canceled_uses_saved_bottom_reference() {
+    let s = started(
+        &[
+            ("990", "buy-990"),
+            ("980", "buy-980"),
+            ("970", "buy-970"),
+            ("960", "buy-960"),
+        ],
+        3,
+    );
+    let t = apply(&s, &manual_cancel("ev-c1", "960", true));
+    assert_eq!(
+        buy_prices(&t),
+        vec!["950", "940", "930"],
+        "saved bottom reference, never the canceled original prices"
+    );
+    for p in ["990", "980", "970", "960"] {
+        assert!(!buy_prices(&t).contains(&p.to_string()));
+    }
+}
+
+#[test]
+fn maintenance_at_lowest_grid_keeps_gap_without_wraparound() {
+    let s = started(
+        &[("940", "buy-940"), ("930", "buy-930"), ("920", "buy-920")],
+        3,
+    );
+    let t = apply(&s, &filled("ev-f1", "buy-940", "940"));
+    assert_eq!(sell_prices(&t), vec!["950"]);
+    assert!(
+        buy_prices(&t).is_empty(),
+        "no lower free grid: keep the gap"
+    );
+    let st = t.next.strategies.get(&strat()).unwrap();
+    assert!(
+        st.runtime.pending_gap > 0,
+        "gap is recorded, not wrapped upward"
+    );
+}
+
+// ---------------------------------------------------------------- 幂等、失效与纯函数
+
+#[test]
+fn unknown_manual_order_triggers_no_strategy_action() {
+    let s = started(
+        &[("990", "buy-990"), ("980", "buy-980"), ("970", "buy-970")],
+        3,
+    );
+    let t = apply(
+        &s,
+        &InputEvent::UnknownOrder {
+            event_id: ev("ev-unknown"),
+            strategy: strat(),
+            key: order_key("manual-1"),
+        },
+    );
+    assert!(t.actions.is_empty());
+    assert!(
+        t.events
+            .iter()
+            .all(|e| e.kind == DomainEventKind::UnknownOrderIgnored)
+    );
+
+    let t2 = apply(
+        &t.next,
+        &order_obs("ev-strange", "manual-2", "990", OrderStatus::Open, None),
+    );
+    assert!(t2.actions.is_empty(), "no prefix/unknown order is claimed");
+}
+
+#[test]
+fn invalidated_intent_not_revived_by_balance_or_timer() {
+    let s = started(
+        &[("990", "buy-990"), ("980", "buy-980"), ("970", "buy-970")],
+        3,
+    );
+    let t1 = apply(&s, &manual_cancel("ev-c1", "990", false));
+    assert_eq!(buy_prices(&t1), vec!["960"]);
+
+    let t2 = apply(&t1.next, &environment("ev-bal", EnvironmentChange::Balance));
+    let t3 = apply(
+        &t2.next,
+        &environment("ev-time", EnvironmentChange::Time(TimestampMillis(2000))),
+    );
+    assert!(buy_prices(&t2).is_empty());
+    assert!(
+        buy_prices(&t3).is_empty(),
+        "balance/timer cannot revive a canceled intent"
+    );
+}
+
+#[test]
+fn partial_cancel_with_asset_creates_residual_sell_without_extra_bottom_buy() {
+    let s = started(
+        &[("990", "buy-990"), ("980", "buy-980"), ("970", "buy-970")],
+        3,
+    );
+    // 990 已有部分成交，再人工撤销其剩余部分。
+    let s = apply(
+        &s,
+        &InputEvent::Observation {
+            event_id: ev("ev-partial"),
+            strategy: strat(),
+            observation: Observation::BuyPartiallyFilled {
+                grid_id: gid("990"),
+                filled_qty: qty("0.05"),
+            },
+        },
+    )
+    .next;
+    let t = apply(
+        &s,
+        &InputEvent::ManualCancel {
+            event_id: ev("ev-cancel"),
+            strategy: strat(),
+            grid_id: gid("990"),
+            has_asset: true,
+            all_buys_canceled: false,
+        },
+    );
+    assert_eq!(
+        sell_prices(&t),
+        vec!["1000"],
+        "residual batch closes at the grid sell price"
+    );
+    // 只有最低数量维护的一笔底部补买，没有把部分终结误当成完全买入再补一笔。
+    assert_eq!(buy_prices(&t), vec!["960"]);
+}
+
+#[test]
+fn failed_transition_does_not_mutate_input_state() {
+    let s = started(
+        &[("990", "buy-990"), ("980", "buy-980"), ("970", "buy-970")],
+        3,
+    );
+    let before = s.clone();
+    let result = decide(&s, &start(&[("990", "buy-990")], 3), TimestampMillis(1000));
+    assert!(result.is_err(), "duplicate Start is a state conflict");
+    assert_eq!(s, before, "current state is never mutated in place");
+}
+
+#[test]
+fn external_action_kinds_are_distinguished() {
+    let s = started(
+        &[("990", "buy-990"), ("980", "buy-980"), ("970", "buy-970")],
+        3,
+    );
+    let bal = apply(&s, &environment("ev-e1", EnvironmentChange::Balance));
+    assert!(
+        bal.actions
+            .iter()
+            .any(|a| matches!(a, ExternalAction::RefreshBalance { .. }))
+    );
+    let fill = apply(
+        &bal.next,
+        &InputEvent::Observation {
+            event_id: ev("ev-e2"),
+            strategy: strat(),
+            observation: Observation::Fill(fill("buy-990", "f-9", "0.01", "9.9", "0")),
+        },
+    );
+    assert!(
+        fill.actions
+            .iter()
+            .any(|a| matches!(a, ExternalAction::QueryFillDetails { .. }))
+    );
+    let recover = apply(&fill.next, &control("ev-e3", ControlCommand::ManualRecover));
+    assert!(
+        recover
+            .actions
+            .iter()
+            .any(|a| matches!(a, ExternalAction::QueryOrder { .. }))
+    );
+    let stop = apply(&recover.next, &control("ev-e4", ControlCommand::Stop));
+    assert!(
+        stop.actions
+            .iter()
+            .any(|a| matches!(a, ExternalAction::CancelOrder { .. }))
+    );
+}
+
+#[test]
+fn environment_inputs_cover_book_health_and_now() {
+    let s = started(
+        &[("990", "buy-990"), ("980", "buy-980"), ("970", "buy-970")],
+        3,
+    );
+    let book = BookSnapshot {
+        instrument: instrument("BTC"),
+        best_bid: px("990"),
+        best_ask: px("1000"),
+        received_at: TimestampMillis(900),
+    };
+    let t1 = apply(&s, &environment("ev-b", EnvironmentChange::Book(book)));
+    assert!(
+        t1.actions
+            .iter()
+            .all(|a| !matches!(a, ExternalAction::PlaceMakerOrder { .. }))
+    );
+    let t2 = apply(
+        &t1.next,
+        &environment("ev-h", EnvironmentChange::Health { healthy: false }),
+    );
+    assert!(
+        t2.actions
+            .iter()
+            .all(|a| !matches!(a, ExternalAction::PlaceMakerOrder { .. }))
+    );
+    let st = t2.next.strategies.get(&strat()).unwrap();
+    assert_eq!(st.runtime.last_observed_ms, 1000);
+}

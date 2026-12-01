@@ -41,6 +41,14 @@ pub struct SettlementSlice {
     pub actual_retained_qty: BaseQty,
     pub net_surplus: QuotePnl,
     pub target_retention_ratio: RetentionRatio,
+    /// 目标留币量（clamp 与量化前），用于记录比例偏差。
+    pub target_retained_qty: BaseQty,
+    /// 本份额已消耗成本。
+    pub used_cost: QuoteAmount,
+    /// 仍受管理的待售数量（不含已结算留币）。
+    pub remaining_qty: BaseQty,
+    /// 仍受管理的待售成本。
+    pub remaining_cost: QuoteAmount,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -1,0 +1,2091 @@
+//! 纯状态转换与买卖闭环。
+//!
+//! `decide` 接收当前状态、显式输入与显式时间，返回候选状态、领域事件及待执行动作；
+//! 不修改传入状态，不执行 IO，失败时不产生部分生效的转换。
+
+use crate::model::CoreError;
+use crate::model::amount::{BaseQty, Price, align_price_up};
+use crate::model::event::{
+    ActionKey, ActionKind, ActionOutcome, ControlCommand, DomainEvent, DomainEventKind,
+    EnvironmentChange, EventId, ExternalAction, InputEvent, Observation,
+};
+use crate::model::ids::{
+    AccountKey, FillKey, GridId, InstrumentId, OrderKey, RoundId, RunId, TimestampMillis,
+};
+use crate::model::market::InstrumentRules;
+use crate::model::order::{OrderSide, RejectedIntent, RepriceContext, RepriceState};
+use crate::model::state::{
+    AccountState, ArchivedRun, CellBuy, CellRound, GridCell, Lifecycle, OrderStatus, PendingBuy,
+    PendingTrust, ProtectedAssets, RestrictionReason, StrategyBarrier, StrategyRuntime,
+    StrategyState, WaitReason,
+};
+use rust_decimal::Decimal;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// 候选状态与动作只在调用方接受本结构后生效。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Transition {
+    pub next: AccountState,
+    pub events: Vec<DomainEvent>,
+    pub actions: Vec<ExternalAction>,
+}
+
+#[derive(Default)]
+struct ReplenishPlan {
+    run: bool,
+    force_bottom: bool,
+    /// 原位返买：（价格表索引, 轮次），轮次用于与启动意图区分幂等键。
+    rebuy: Vec<(usize, RoundId)>,
+}
+
+pub fn decide(
+    current: &AccountState,
+    input: &InputEvent,
+    now: TimestampMillis,
+) -> Result<Transition, CoreError> {
+    let strategy = input.strategy().clone();
+    let event_id = input.event_id().clone();
+    let mut next = current.clone();
+
+    if let InputEvent::Start {
+        run_id, instrument, ..
+    } = input
+    {
+        if next.strategies.contains_key(&strategy) {
+            return Err(CoreError::StateConflict(
+                "strategy already started".to_owned(),
+            ));
+        }
+        next.strategies.insert(
+            strategy.clone(),
+            StrategyState {
+                instrument: instrument.clone(),
+                run_id: run_id.clone(),
+                lifecycle: Lifecycle::Starting,
+                restrictions: BTreeSet::new(),
+                protected: zero_protected()?,
+                runtime: StrategyRuntime::default(),
+                barrier: StrategyBarrier::default(),
+                archived_runs: Vec::new(),
+            },
+        );
+    }
+
+    let st = next
+        .strategies
+        .get(&strategy)
+        .ok_or_else(|| CoreError::StateConflict("strategy state missing".to_owned()))?;
+    if st.runtime.processed_events.contains(&event_id) {
+        return Ok(Transition {
+            next: current.clone(),
+            events: Vec::new(),
+            actions: Vec::new(),
+        });
+    }
+
+    let account = current.account.clone();
+    let mut events = Vec::new();
+    let mut actions = Vec::new();
+    let mut plan = ReplenishPlan::default();
+
+    {
+        let st = next
+            .strategies
+            .get_mut(&strategy)
+            .ok_or_else(|| CoreError::StateConflict("strategy state missing".to_owned()))?;
+        st.runtime.last_observed_ms = now.0;
+        // 处理事件前保存最低活动/占位买点参照；全部撤单后仍沿用保存值。
+        let computed = compute_bottom_index(&st.runtime);
+        if computed.is_some() {
+            st.runtime.bottom_index = computed;
+        }
+        dispatch(
+            st,
+            input,
+            now,
+            &account,
+            &mut events,
+            &mut actions,
+            &mut plan,
+        )?;
+        // Task 7：卖单追价状态机在闭环转换之后、合并补买之前运行，
+        // 完全成交产生的轮次关闭可进入同批次的返买合并。
+        reprice_transition(st, input, now, &mut events, &mut actions, &mut plan)?;
+    }
+
+    // 停止/错误屏障：状态事实照常记录，但不输出新增交易动作、不跑合并补买。
+    // 闸门在 dispatch 之后判定，能覆盖本次输入刚置位屏障的情形（如 Stop）。
+    let orders_blocked = {
+        let st = next
+            .strategies
+            .get(&strategy)
+            .ok_or_else(|| CoreError::StateConflict("strategy state missing".to_owned()))?;
+        st.lifecycle != Lifecycle::Running || st.barrier.stop || st.barrier.journal_failure
+    };
+    if orders_blocked {
+        plan = ReplenishPlan::default();
+        actions.retain(|a| !matches!(a, ExternalAction::PlaceMakerOrder { .. }));
+    }
+
+    if plan.run {
+        let st = next
+            .strategies
+            .get_mut(&strategy)
+            .ok_or_else(|| CoreError::StateConflict("strategy state missing".to_owned()))?;
+        replenish(st, &event_id, plan, &mut events, &mut actions)?;
+    }
+
+    let st = next
+        .strategies
+        .get_mut(&strategy)
+        .ok_or_else(|| CoreError::StateConflict("strategy state missing".to_owned()))?;
+    st.runtime.processed_events.insert(event_id);
+
+    Ok(Transition {
+        next,
+        events,
+        actions,
+    })
+}
+
+fn dispatch(
+    st: &mut StrategyState,
+    input: &InputEvent,
+    now: TimestampMillis,
+    account: &AccountKey,
+    events: &mut Vec<DomainEvent>,
+    actions: &mut Vec<ExternalAction>,
+    plan: &mut ReplenishPlan,
+) -> Result<(), CoreError> {
+    let run = st.run_id.clone();
+    let instr = st.instrument.clone();
+    let event_id = input.event_id();
+    let r0 = || RoundId::new("r-0");
+    // 转换前的屏障状态：用于本批次内是否产生新订单/关闭轮次。
+    let orders_blocked =
+        st.lifecycle != Lifecycle::Running || st.barrier.stop || st.barrier.journal_failure;
+
+    match input {
+        InputEvent::Start {
+            event_id,
+            run_id,
+            prices,
+            initial_buy_levels,
+            buy_points,
+            ..
+        } => {
+            let first = prices
+                .first()
+                .ok_or_else(|| CoreError::RuleViolation("empty price table".to_owned()))?;
+            if prices.windows(2).any(|w| w[1] <= w[0]) {
+                return Err(CoreError::RuleViolation(
+                    "price table must be strictly increasing".to_owned(),
+                ));
+            }
+            st.lifecycle = Lifecycle::Running;
+            let rt = &mut st.runtime;
+            rt.prices = prices.clone();
+            rt.initial_buy_levels = *initial_buy_levels;
+            rt.buy_qty = buy_points.first().map(|p| p.qty);
+            rt.cells = BTreeMap::new();
+            for (i, p) in prices.iter().enumerate() {
+                let g = grid_id_of(*p);
+                rt.cells.insert(
+                    g.clone(),
+                    GridCell {
+                        index: i,
+                        grid_id: g,
+                        price: *p,
+                        buy: None,
+                        round: None,
+                    },
+                );
+            }
+            let mut min_index: Option<usize> = None;
+            for bp in buy_points {
+                let idx = prices
+                    .iter()
+                    .position(|x| *x == bp.price)
+                    .ok_or_else(|| CoreError::RuleViolation("buy point not on grid".to_owned()))?;
+                let g = grid_id_of(bp.price);
+                let key = OrderKey::new(
+                    account.clone(),
+                    instr.clone(),
+                    bp.client_order_id.clone(),
+                    None,
+                );
+                let cell = rt
+                    .cells
+                    .get_mut(&g)
+                    .ok_or_else(|| CoreError::RuleViolation("grid cell missing".to_owned()))?;
+                cell.buy = Some(CellBuy {
+                    key,
+                    status: OrderStatus::Open,
+                    planned_qty: bp.qty,
+                    filled_qty: zero_qty()?,
+                });
+                min_index = Some(min_index.map_or(idx, |m| m.min(idx)));
+                let akey = key_of(run_id, &g, &r0(), ActionKind::NewBuy);
+                rt.emitted_actions.insert(akey.clone());
+                emit(events, event_id, &akey, DomainEventKind::BuyIntentCreated);
+                actions.push(ExternalAction::PlaceMakerOrder {
+                    action_key: akey,
+                    side: OrderSide::Buy,
+                    price: bp.price,
+                    qty: bp.qty,
+                    client_order_id: bp.client_order_id.clone(),
+                    maker_only: true,
+                });
+            }
+            rt.bottom_index = min_index;
+            emit(
+                events,
+                event_id,
+                &key_of(run_id, &grid_id_of(*first), &r0(), ActionKind::NewBuy),
+                DomainEventKind::Started,
+            );
+        }
+
+        InputEvent::Observation { observation, .. } => {
+            match observation {
+                Observation::Order(o) => {
+                    let rt = &mut st.runtime;
+                    let mut found: Option<GridId> = None;
+                    for cell in rt.cells.values() {
+                        if let Some(buy) = &cell.buy
+                            && buy.key.matches(&o.key)
+                        {
+                            found = Some(cell.grid_id.clone());
+                            break;
+                        }
+                    }
+                    let Some(grid) = found else {
+                        // 陌生订单、仅有相似前缀的订单、已终结订单的迟到通知都不认领。
+                        let kind = if o.status.is_terminal() {
+                            DomainEventKind::StaleObservation
+                        } else {
+                            DomainEventKind::UnknownOrderIgnored
+                        };
+                        emit(events, event_id, &o.action_key, kind);
+                        return Ok(());
+                    };
+                    let prices = rt.prices.clone();
+                    match o.status {
+                        OrderStatus::Filled => {
+                            let (idx, cell_price, batch_qty) = {
+                                let cell = rt.cells.get(&grid).ok_or_else(|| {
+                                    CoreError::StateConflict("grid cell missing".to_owned())
+                                })?;
+                                let buy = cell.buy.as_ref().ok_or_else(|| {
+                                    CoreError::StateConflict("buy order missing".to_owned())
+                                })?;
+                                if cell.round.is_some() {
+                                    emit(
+                                        events,
+                                        event_id,
+                                        &o.action_key,
+                                        DomainEventKind::StaleObservation,
+                                    );
+                                    return Ok(());
+                                }
+                                // 乱序/倒退报告不能减少本地已确认累计成交；
+                                // 超过计划量的报告必须拒绝，避免挂出超卖单。
+                                let reported = o.cumulative_qty.unwrap_or(buy.planned_qty);
+                                let confirmed = reported.max(buy.filled_qty);
+                                if confirmed > buy.planned_qty {
+                                    return Err(CoreError::AssetAnomaly(
+                                        "reported cumulative quantity exceeds planned quantity"
+                                            .to_owned(),
+                                    ));
+                                }
+                                (cell.index, cell.price, confirmed)
+                            };
+                            let target = prices.get(idx + 1).copied().unwrap_or(cell_price);
+                            // 初次挂单价取 max(原网格目标卖价, 新鲜卖一)，向上对齐 tick；
+                            // 未注入盘口/规则时保持原网格目标价（Task 6 行为不变）。
+                            let sell_price = match (rt.best_ask, rt.rules.as_ref()) {
+                                (Some(ask), Some(rules)) => {
+                                    sell_candidate(target, ask, rules.price_tick)?
+                                }
+                                _ => target,
+                            };
+                            let round_id = o.action_key.round_id.clone();
+                            let sell_client = format!("sell-{}", grid.as_str());
+                            let sell_key = OrderKey::new(
+                                account.clone(),
+                                instr.clone(),
+                                sell_client.clone(),
+                                None,
+                            );
+                            {
+                                let cell = rt.cells.get_mut(&grid).ok_or_else(|| {
+                                    CoreError::StateConflict("grid cell missing".to_owned())
+                                })?;
+                                cell.buy = None;
+                                cell.round = Some(CellRound {
+                                    round_id: round_id.clone(),
+                                    batch_qty,
+                                    remaining_qty: batch_qty,
+                                    sell_price,
+                                    sell_key: Some(sell_key),
+                                    sell_terminal: false,
+                                    fee_complete: false,
+                                    slices_total: 1,
+                                    slices_settled: 0,
+                                    residual: zero_qty()?,
+                                    closed: false,
+                                    rebuy_emitted: false,
+                                });
+                            }
+                            // 停止/错误屏障期间只记录批次事实：不发卖单、不占已发意图键，
+                            // 恢复完成后由 RecoverComplete 补齐缺失的闭环动作。
+                            if !orders_blocked {
+                                let sell_akey =
+                                    key_of(&run, &grid, &round_id, ActionKind::SourceSell);
+                                rt.emitted_actions.insert(sell_akey.clone());
+                                emit(
+                                    events,
+                                    event_id,
+                                    &sell_akey,
+                                    DomainEventKind::SellIntentCreated,
+                                );
+                                emit(
+                                    events,
+                                    event_id,
+                                    &key_of(&run, &grid, &round_id, ActionKind::NewBuy),
+                                    DomainEventKind::BuyFilled,
+                                );
+                                actions.push(ExternalAction::PlaceMakerOrder {
+                                    action_key: sell_akey,
+                                    side: OrderSide::Sell,
+                                    price: sell_price,
+                                    qty: batch_qty,
+                                    client_order_id: sell_client,
+                                    maker_only: true,
+                                });
+                                // 卖出与底部补买是两个独立任务，不互相等待资金。
+                                plan.run = true;
+                                plan.force_bottom = true;
+                            }
+                        }
+                        OrderStatus::PartiallyFilled => {
+                            let cell = rt.cells.get_mut(&grid).ok_or_else(|| {
+                                CoreError::StateConflict("grid cell missing".to_owned())
+                            })?;
+                            if let Some(buy) = &mut cell.buy {
+                                if let Some(c) = o.cumulative_qty {
+                                    buy.filled_qty = if c > buy.planned_qty {
+                                        buy.planned_qty
+                                    } else {
+                                        c
+                                    };
+                                }
+                                buy.status = OrderStatus::PartiallyFilled;
+                            }
+                            emit(
+                                events,
+                                event_id,
+                                &o.action_key,
+                                DomainEventKind::BuyPartiallyFilled,
+                            );
+                        }
+                        OrderStatus::Canceled | OrderStatus::Expired | OrderStatus::Rejected => {
+                            let round_id = o.action_key.round_id.clone();
+                            let residual = {
+                                let cell = rt.cells.get_mut(&grid).ok_or_else(|| {
+                                    CoreError::StateConflict("grid cell missing".to_owned())
+                                })?;
+                                let r = cell.buy.as_ref().map(|b| b.filled_qty);
+                                cell.buy = None;
+                                r
+                            };
+                            emit(
+                                events,
+                                event_id,
+                                &key_of(&run, &grid, &round_id, ActionKind::Cancel),
+                                DomainEventKind::BuyCanceled,
+                            );
+                            if let Some(rq) = residual
+                                && rq.get() > Decimal::ZERO
+                            {
+                                let (sell_price, sell_client) = create_residual_round(
+                                    rt, &grid, &round_id, rq, account, &instr, &prices,
+                                )?;
+                                let skey = key_of(&run, &grid, &round_id, ActionKind::SourceSell);
+                                emit(events, event_id, &skey, DomainEventKind::SellIntentCreated);
+                                actions.push(ExternalAction::PlaceMakerOrder {
+                                    action_key: skey,
+                                    side: OrderSide::Sell,
+                                    price: sell_price,
+                                    qty: rq,
+                                    client_order_id: sell_client,
+                                    maker_only: true,
+                                });
+                            }
+                            plan.run = true;
+                        }
+                        _ => {
+                            let cell = rt.cells.get_mut(&grid).ok_or_else(|| {
+                                CoreError::StateConflict("grid cell missing".to_owned())
+                            })?;
+                            if let Some(buy) = &mut cell.buy {
+                                buy.status = o.status;
+                            }
+                            emit(
+                                events,
+                                event_id,
+                                &o.action_key,
+                                DomainEventKind::Waiting(WaitReason::QueryOutcome),
+                            );
+                        }
+                    }
+                }
+                Observation::Fill(f) => {
+                    let rt = &mut st.runtime;
+                    let qkey = key_of(&run, &GridId::new("g-fill"), &r0(), ActionKind::Query);
+                    if rt.seen_fills.contains(&f.fill_key) {
+                        emit(events, event_id, &qkey, DomainEventKind::StaleObservation);
+                    } else {
+                        rt.seen_fills.insert(f.fill_key.clone());
+                        for cell in rt.cells.values_mut() {
+                            if let Some(buy) = &mut cell.buy
+                                && buy.key.client_order_id == f.fill_key.client_order_id
+                                && buy.key.account == f.fill_key.account
+                                && buy.key.instrument == f.fill_key.instrument
+                            {
+                                let sum = buy.filled_qty.checked_add(f.qty)?;
+                                buy.filled_qty = if sum > buy.planned_qty {
+                                    buy.planned_qty
+                                } else {
+                                    sum
+                                };
+                            }
+                        }
+                        emit(events, event_id, &qkey, DomainEventKind::FillObserved);
+                        actions.push(ExternalAction::QueryFillDetails {
+                            action_key: qkey,
+                            fill: f.fill_key.clone(),
+                        });
+                    }
+                }
+                Observation::BuyPartiallyFilled {
+                    grid_id,
+                    filled_qty,
+                } => {
+                    let rt = &mut st.runtime;
+                    let cell = rt
+                        .cells
+                        .get_mut(grid_id)
+                        .ok_or_else(|| CoreError::StateConflict("grid cell missing".to_owned()))?;
+                    if let Some(buy) = &mut cell.buy {
+                        buy.filled_qty = if *filled_qty > buy.planned_qty {
+                            buy.planned_qty
+                        } else {
+                            *filled_qty
+                        };
+                        buy.status = OrderStatus::PartiallyFilled;
+                    }
+                    emit(
+                        events,
+                        event_id,
+                        &key_of(&run, grid_id, &r0(), ActionKind::NewBuy),
+                        DomainEventKind::BuyPartiallyFilled,
+                    );
+                    // 仍挂单的部分买入只记录批次：不卖、不触发完全买入补单。
+                }
+                Observation::SellTerminal {
+                    grid_id,
+                    round_id,
+                    fee_complete,
+                    residual,
+                    settled_slices,
+                } => {
+                    let rt = &mut st.runtime;
+                    {
+                        let cell = rt.cells.get_mut(grid_id).ok_or_else(|| {
+                            CoreError::StateConflict("grid cell missing".to_owned())
+                        })?;
+                        let round = cell
+                            .round
+                            .as_mut()
+                            .ok_or_else(|| CoreError::StateConflict("no open round".to_owned()))?;
+                        if round.round_id != *round_id {
+                            return Err(CoreError::StateConflict("round id mismatch".to_owned()));
+                        }
+                        if !round.closed {
+                            round.sell_terminal = true;
+                            round.fee_complete = *fee_complete;
+                            round.residual = *residual;
+                            // 卖单终结后仍受管理的持币只剩无法合法卖出的残余。
+                            round.remaining_qty = *residual;
+                            round.slices_settled = round.slices_settled.max(*settled_slices);
+                            emit(
+                                events,
+                                event_id,
+                                &key_of(&run, grid_id, round_id, ActionKind::SourceSell),
+                                DomainEventKind::SellTerminal,
+                            );
+                        }
+                    }
+                    plan.run = true;
+                    maybe_close_round(rt, &run, grid_id, event_id, events, plan, !orders_blocked);
+                }
+                Observation::SettlementCompleted { grid_id, round_id } => {
+                    let rt = &mut st.runtime;
+                    {
+                        let cell = rt.cells.get_mut(grid_id).ok_or_else(|| {
+                            CoreError::StateConflict("grid cell missing".to_owned())
+                        })?;
+                        let round = cell
+                            .round
+                            .as_mut()
+                            .ok_or_else(|| CoreError::StateConflict("no open round".to_owned()))?;
+                        if round.round_id != *round_id {
+                            return Err(CoreError::StateConflict("round id mismatch".to_owned()));
+                        }
+                        if !round.closed {
+                            round.slices_settled = round
+                                .slices_settled
+                                .saturating_add(1)
+                                .min(round.slices_total);
+                            emit(
+                                events,
+                                event_id,
+                                &key_of(&run, grid_id, round_id, ActionKind::SourceSell),
+                                DomainEventKind::SettlementCompleted,
+                            );
+                        }
+                    }
+                    plan.run = true;
+                    maybe_close_round(rt, &run, grid_id, event_id, events, plan, !orders_blocked);
+                }
+                Observation::FeeCompleted { grid_id, round_id } => {
+                    let rt = &mut st.runtime;
+                    {
+                        let cell = rt.cells.get_mut(grid_id).ok_or_else(|| {
+                            CoreError::StateConflict("grid cell missing".to_owned())
+                        })?;
+                        let round = cell
+                            .round
+                            .as_mut()
+                            .ok_or_else(|| CoreError::StateConflict("no open round".to_owned()))?;
+                        if round.round_id != *round_id {
+                            return Err(CoreError::StateConflict("round id mismatch".to_owned()));
+                        }
+                        if !round.closed {
+                            round.fee_complete = true;
+                            emit(
+                                events,
+                                event_id,
+                                &key_of(&run, grid_id, round_id, ActionKind::SourceSell),
+                                DomainEventKind::FeeCompleted,
+                            );
+                        }
+                    }
+                    plan.run = true;
+                    maybe_close_round(rt, &run, grid_id, event_id, events, plan, !orders_blocked);
+                }
+                // Task 7 的挂单确认与撤单结果由 reprice_transition 处理；此处只登记观察。
+                Observation::SellListed {
+                    grid_id, round_id, ..
+                }
+                | Observation::CancelOutcome {
+                    grid_id, round_id, ..
+                } => emit(
+                    events,
+                    event_id,
+                    &key_of(&run, grid_id, round_id, ActionKind::ReplaceSell),
+                    DomainEventKind::EnvironmentObserved,
+                ),
+            }
+        }
+
+        InputEvent::Environment { change, .. } => match change {
+            EnvironmentChange::Book(book) => {
+                if book.received_at <= now {
+                    st.restrictions.remove(&RestrictionReason::StaleBook);
+                } else {
+                    st.restrictions.insert(RestrictionReason::StaleBook);
+                }
+                emit(
+                    events,
+                    event_id,
+                    &key_of(&run, &GridId::new("g-env"), &r0(), ActionKind::Query),
+                    DomainEventKind::EnvironmentObserved,
+                );
+            }
+            EnvironmentChange::Health { healthy } => {
+                if *healthy {
+                    st.restrictions
+                        .remove(&RestrictionReason::PrivateStreamUnverified);
+                } else {
+                    st.restrictions
+                        .insert(RestrictionReason::PrivateStreamUnverified);
+                }
+                emit(
+                    events,
+                    event_id,
+                    &key_of(&run, &GridId::new("g-env"), &r0(), ActionKind::Query),
+                    DomainEventKind::EnvironmentObserved,
+                );
+            }
+            EnvironmentChange::Balance => {
+                let akey = key_of(&run, &GridId::new("g-env"), &r0(), ActionKind::Query);
+                actions.push(ExternalAction::RefreshBalance {
+                    action_key: akey.clone(),
+                    account: account.clone(),
+                });
+                emit(
+                    events,
+                    event_id,
+                    &akey,
+                    DomainEventKind::EnvironmentObserved,
+                );
+            }
+            EnvironmentChange::Time(_) | EnvironmentChange::Rules(_) => emit(
+                events,
+                event_id,
+                &key_of(&run, &GridId::new("g-env"), &r0(), ActionKind::Query),
+                DomainEventKind::EnvironmentObserved,
+            ),
+        },
+
+        InputEvent::Control { command, .. } => match command {
+            ControlCommand::Stop => {
+                if matches!(
+                    st.lifecycle,
+                    Lifecycle::Stopping | Lifecycle::Stopped | Lifecycle::Ended
+                ) {
+                    return Err(CoreError::StateConflict(
+                        "strategy is already stopping, stopped or ended".to_owned(),
+                    ));
+                }
+                st.lifecycle = Lifecycle::Stopping;
+                st.barrier.stop = true;
+                st.barrier.pending_verification = true;
+                let rt = &mut st.runtime;
+                // 待买意图失效：Prepared 移除，结果未知的保留待核实。
+                let invalidated: Vec<ActionKey> = rt
+                    .pending_buys
+                    .iter()
+                    .filter(|(_, p)| p.trust == PendingTrust::Prepared)
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for k in invalidated {
+                    rt.pending_buys.remove(&k);
+                    rt.manual_invalidated.insert(k);
+                }
+                // 待卖/追价/拒单重试意图全部失效，旧意图不再执行。
+                rt.reprice.clear();
+                rt.rejected_intents.clear();
+                // 只撤本地可证明归属的买单与有效卖单。
+                let mut cancels: Vec<(GridId, OrderKey)> = Vec::new();
+                for c in rt.cells.values() {
+                    if let Some(b) = &c.buy {
+                        cancels.push((c.grid_id.clone(), b.key.clone()));
+                    }
+                    if let Some(r) = &c.round
+                        && !r.closed
+                        && !r.sell_terminal
+                        && let Some(k) = &r.sell_key
+                    {
+                        cancels.push((c.grid_id.clone(), k.clone()));
+                    }
+                }
+                for (g, key) in cancels {
+                    actions.push(ExternalAction::CancelOrder {
+                        action_key: key_of(&run, &g, &r0(), ActionKind::Cancel),
+                        key,
+                    });
+                }
+                emit(
+                    events,
+                    event_id,
+                    &key_of(&run, &GridId::new("g-ctrl"), &r0(), ActionKind::Cancel),
+                    DomainEventKind::LifecycleChanged(Lifecycle::Stopping),
+                );
+            }
+            ControlCommand::StopProgress {
+                all_orders_terminal,
+                no_unknown_requests,
+            } => {
+                if st.lifecycle != Lifecycle::Stopping {
+                    return Err(CoreError::StateConflict(
+                        "strategy is not stopping".to_owned(),
+                    ));
+                }
+                if *all_orders_terminal && *no_unknown_requests {
+                    st.lifecycle = Lifecycle::Stopped;
+                    st.barrier.pending_verification = false;
+                    emit(
+                        events,
+                        event_id,
+                        &key_of(&run, &GridId::new("g-ctrl"), &r0(), ActionKind::Query),
+                        DomainEventKind::LifecycleChanged(Lifecycle::Stopped),
+                    );
+                } else {
+                    // 撤单失败或结果未知：保持停止处理中，不宣称全部订单已撤销。
+                    emit(
+                        events,
+                        event_id,
+                        &key_of(&run, &GridId::new("g-ctrl"), &r0(), ActionKind::Query),
+                        DomainEventKind::Waiting(WaitReason::QueryOutcome),
+                    );
+                }
+            }
+            ControlCommand::Resume => match st.lifecycle {
+                Lifecycle::Stopped => {
+                    st.lifecycle = Lifecycle::Running;
+                    st.barrier.stop = false;
+                    st.barrier.pending_verification = false;
+                    emit(
+                        events,
+                        event_id,
+                        &key_of(&run, &GridId::new("g-ctrl"), &r0(), ActionKind::Query),
+                        DomainEventKind::LifecycleChanged(Lifecycle::Running),
+                    );
+                }
+                Lifecycle::Error => {
+                    if st.barrier.journal_failure {
+                        return Err(CoreError::StateConflict(
+                            "journal barrier requires repair before resume".to_owned(),
+                        ));
+                    }
+                    st.lifecycle = Lifecycle::Running;
+                    emit(
+                        events,
+                        event_id,
+                        &key_of(&run, &GridId::new("g-ctrl"), &r0(), ActionKind::Query),
+                        DomainEventKind::LifecycleChanged(Lifecycle::Running),
+                    );
+                }
+                _ => {
+                    return Err(CoreError::StateConflict(
+                        "explicit resume is not allowed in the current lifecycle".to_owned(),
+                    ));
+                }
+            },
+            ControlCommand::ManualRecover => {
+                // 主动 Stopped/Ended 不自动恢复；仅异常停机前仍在运行的策略进入 Recovering。
+                if !matches!(st.lifecycle, Lifecycle::Running | Lifecycle::Recovering) {
+                    return Err(CoreError::StateConflict(
+                        "stopped/ended strategies do not auto-recover".to_owned(),
+                    ));
+                }
+                st.lifecycle = Lifecycle::Recovering;
+                let rt = &mut st.runtime;
+                // 查询已知订单终态；有效卖单保留，不生成撤单动作。
+                let mut queries: Vec<(GridId, OrderKey)> = Vec::new();
+                for c in rt.cells.values() {
+                    if let Some(b) = &c.buy {
+                        queries.push((c.grid_id.clone(), b.key.clone()));
+                    }
+                    if let Some(r) = &c.round
+                        && !r.closed
+                        && let Some(k) = &r.sell_key
+                    {
+                        queries.push((c.grid_id.clone(), k.clone()));
+                    }
+                }
+                for (g, key) in queries {
+                    actions.push(ExternalAction::QueryOrder {
+                        action_key: key_of(&run, &g, &r0(), ActionKind::Query),
+                        key,
+                    });
+                }
+                // 已终结但费用/结算未完成的已知订单，按需查询成交明细，不扩展为全账户扫描。
+                let missing_fees: Vec<(GridId, RoundId, String)> = rt
+                    .cells
+                    .values()
+                    .filter_map(|c| {
+                        let r = c.round.as_ref()?;
+                        if r.fee_complete && r.slices_settled >= r.slices_total {
+                            return None;
+                        }
+                        let cid = r
+                            .sell_key
+                            .as_ref()
+                            .map(|k| k.client_order_id.clone())
+                            .unwrap_or_else(|| format!("sell-{}", c.grid_id.as_str()));
+                        Some((c.grid_id.clone(), r.round_id.clone(), cid))
+                    })
+                    .collect();
+                for (g, rid, cid) in missing_fees {
+                    let fill = FillKey::new(
+                        account.clone(),
+                        instr.clone(),
+                        cid,
+                        format!("fee-{}", rid.as_str()),
+                    );
+                    actions.push(ExternalAction::QueryFillDetails {
+                        action_key: key_of(&run, &g, &rid, ActionKind::Query),
+                        fill,
+                    });
+                }
+                emit(
+                    events,
+                    event_id,
+                    &key_of(&run, &GridId::new("g-ctrl"), &r0(), ActionKind::Query),
+                    DomainEventKind::Waiting(WaitReason::QueryOutcome),
+                );
+            }
+            ControlCommand::RecoverComplete => {
+                if st.lifecycle != Lifecycle::Recovering {
+                    return Err(CoreError::StateConflict(
+                        "strategy is not recovering".to_owned(),
+                    ));
+                }
+                st.lifecycle = Lifecycle::Running;
+                let rt = &mut st.runtime;
+                let emitted = rt.emitted_actions.clone();
+                // 补齐停机期间已完成但缺少卖单意图的批次；不虚构连续底部补单。
+                let missing: Vec<(GridId, Price, BaseQty, RoundId)> = rt
+                    .cells
+                    .values()
+                    .filter_map(|c| {
+                        let r = c.round.as_ref()?;
+                        if r.closed || r.sell_terminal {
+                            return None;
+                        }
+                        let key = key_of(&run, &c.grid_id, &r.round_id, ActionKind::SourceSell);
+                        if emitted.contains(&key) {
+                            return None;
+                        }
+                        Some((
+                            c.grid_id.clone(),
+                            r.sell_price,
+                            r.batch_qty,
+                            r.round_id.clone(),
+                        ))
+                    })
+                    .collect();
+                for (g, price, q, rid) in missing {
+                    let akey = key_of(&run, &g, &rid, ActionKind::SourceSell);
+                    rt.emitted_actions.insert(akey.clone());
+                    emit(events, event_id, &akey, DomainEventKind::SellIntentCreated);
+                    actions.push(ExternalAction::PlaceMakerOrder {
+                        action_key: akey,
+                        side: OrderSide::Sell,
+                        price,
+                        qty: q,
+                        client_order_id: format!("sell-recover-{}", g.as_str()),
+                        maker_only: true,
+                    });
+                }
+                // 按当前盘口合并返买/初始候选，只补当前缺口。
+                plan.run = true;
+                emit(
+                    events,
+                    event_id,
+                    &key_of(&run, &GridId::new("g-ctrl"), &r0(), ActionKind::Query),
+                    DomainEventKind::LifecycleChanged(Lifecycle::Running),
+                );
+            }
+            ControlCommand::JournalFault { repaired } => {
+                if *repaired {
+                    st.barrier.journal_failure = false;
+                    st.restrictions.remove(&RestrictionReason::JournalFailure);
+                } else {
+                    st.lifecycle = Lifecycle::Error;
+                    st.barrier.journal_failure = true;
+                    st.restrictions.insert(RestrictionReason::JournalFailure);
+                }
+                emit(
+                    events,
+                    event_id,
+                    &key_of(&run, &GridId::new("g-ctrl"), &r0(), ActionKind::Query),
+                    DomainEventKind::LifecycleChanged(Lifecycle::Error),
+                );
+            }
+            ControlCommand::EndAndRebuild {
+                run_id,
+                prices,
+                initial_buy_levels,
+            } => {
+                // 先核实旧订单及未知请求全部终结。
+                let (exited, unsettled_fees, unresolved_slices, buy_qty) = {
+                    let rt = &st.runtime;
+                    let has_active = rt.cells.values().any(|c| {
+                        c.buy.is_some()
+                            || c.round.as_ref().is_some_and(|r| {
+                                // 未闭环批次是资产事实，不是活动订单；只有未终结的卖单才算。
+                                r.sell_key.is_some() && !r.sell_terminal && !r.closed
+                            })
+                    });
+                    let has_unknown = rt
+                        .pending_buys
+                        .values()
+                        .any(|p| p.trust == PendingTrust::SentUnknown)
+                        || st.barrier.pending_verification;
+                    if has_active || has_unknown {
+                        return Err(CoreError::StateConflict(
+                            "old orders and unknown requests must be settled first".to_owned(),
+                        ));
+                    }
+                    let mut exited = Decimal::ZERO;
+                    let mut unsettled_fees = 0u32;
+                    let mut unresolved_slices = 0u32;
+                    for c in rt.cells.values() {
+                        if let Some(b) = &c.buy {
+                            exited += b.filled_qty.get();
+                        }
+                        if let Some(r) = &c.round {
+                            // 按剩余待售数量归档，不按买入总量重复计入已卖出的币。
+                            exited += r.remaining_qty.get();
+                            if !r.fee_complete {
+                                unsettled_fees += 1;
+                            }
+                            unresolved_slices += r.slices_total.saturating_sub(r.slices_settled);
+                        }
+                    }
+                    (exited, unsettled_fees, unresolved_slices, rt.buy_qty)
+                };
+                // 归档旧运行：旧持币退出管理，未结算项如实保留，不计为已完成收益。
+                let exited_qty = BaseQty::new(exited)?;
+                st.protected.exited_managed =
+                    st.protected.exited_managed.checked_add(exited_qty)?;
+                st.archived_runs.push(ArchivedRun {
+                    run_id: st.run_id.clone(),
+                    exited_base_qty: exited_qty,
+                    unsettled_fee_records: unsettled_fees,
+                    unresolved_slices,
+                });
+                // 新运行：新 run_id、全新 runtime，只使用计价币，旧意图不继承。
+                st.run_id = run_id.clone();
+                st.lifecycle = Lifecycle::Running;
+                st.barrier.stop = false;
+                st.barrier.journal_failure = false;
+                st.barrier.pending_verification = false;
+                st.restrictions.clear();
+                let mut fresh = StrategyRuntime {
+                    prices: prices.clone(),
+                    initial_buy_levels: *initial_buy_levels,
+                    buy_qty,
+                    ..Default::default()
+                };
+                for (i, p) in prices.iter().enumerate() {
+                    let g = grid_id_of(*p);
+                    fresh.cells.insert(
+                        g.clone(),
+                        GridCell {
+                            index: i,
+                            grid_id: g,
+                            price: *p,
+                            buy: None,
+                            round: None,
+                        },
+                    );
+                }
+                if !prices.is_empty() {
+                    fresh.bottom_index = Some(prices.len() - 1);
+                }
+                st.runtime = fresh;
+                plan.run = true;
+                emit(
+                    events,
+                    event_id,
+                    &key_of(run_id, &GridId::new("g-ctrl"), &r0(), ActionKind::NewBuy),
+                    DomainEventKind::LifecycleChanged(Lifecycle::Ended),
+                );
+                emit(
+                    events,
+                    event_id,
+                    &key_of(run_id, &GridId::new("g-ctrl"), &r0(), ActionKind::NewBuy),
+                    DomainEventKind::LifecycleChanged(Lifecycle::Running),
+                );
+            }
+            ControlCommand::ActionResult {
+                action_key,
+                outcome,
+            } => {
+                let rt = &mut st.runtime;
+                match outcome {
+                    ActionOutcome::Confirmed => {
+                        if let Some(p) = rt.pending_buys.remove(action_key) {
+                            let idx = rt.prices.iter().position(|x| *x == p.price).unwrap_or(0);
+                            let key = OrderKey::new(
+                                account.clone(),
+                                instr.clone(),
+                                format!("buy-{}", p.grid_id.as_str()),
+                                None,
+                            );
+                            let cell =
+                                rt.cells
+                                    .entry(p.grid_id.clone())
+                                    .or_insert_with(|| GridCell {
+                                        index: idx,
+                                        grid_id: p.grid_id.clone(),
+                                        price: p.price,
+                                        buy: None,
+                                        round: None,
+                                    });
+                            cell.buy = Some(CellBuy {
+                                key,
+                                status: OrderStatus::Open,
+                                planned_qty: p.qty,
+                                filled_qty: zero_qty()?,
+                            });
+                        }
+                    }
+                    ActionOutcome::DefinitivelyRejected => {
+                        // 买单明确拒单：等待新鲜盘口后按原价、原量、maker-only 重试。
+                        // 补买/底补/返买占位只在 pending_buys；初始买单已确认落在 cell.buy。
+                        // 两条路径都必须保存真实数量与原幂等键，否则重试会挂出 0 数量单。
+                        let intent = if let Some(p) = rt.pending_buys.remove(action_key) {
+                            Some(RejectedIntent {
+                                grid_id: p.grid_id.clone(),
+                                side: OrderSide::Buy,
+                                price: p.price,
+                                qty: p.qty,
+                                client_order_id: format!("buy-{}", p.grid_id.as_str()),
+                                action_key: action_key.clone(),
+                                rejected_at_ms: now.0,
+                            })
+                        } else if rt.reprice.contains_key(&action_key.grid_id) {
+                            // 卖单追价上下文：由 reprice_transition 记录 maker 拒单标志，
+                            // 不在此登记买单重试意图。
+                            None
+                        } else {
+                            rt.cells.get(&action_key.grid_id).and_then(|cell| {
+                                cell.buy.as_ref().map(|b| RejectedIntent {
+                                    grid_id: cell.grid_id.clone(),
+                                    side: OrderSide::Buy,
+                                    price: cell.price,
+                                    qty: b.planned_qty,
+                                    client_order_id: b.key.client_order_id.clone(),
+                                    action_key: key_of(
+                                        &run,
+                                        &cell.grid_id,
+                                        &r0(),
+                                        ActionKind::NewBuy,
+                                    ),
+                                    rejected_at_ms: now.0,
+                                })
+                            })
+                        };
+                        if let Some(intent) = intent {
+                            rt.rejected_intents.insert(intent.grid_id.clone(), intent);
+                        }
+                    }
+                    ActionOutcome::SentUnknown | ActionOutcome::StillNotFound => {
+                        if let Some(p) = rt.pending_buys.get_mut(action_key) {
+                            p.trust = PendingTrust::SentUnknown;
+                        }
+                    }
+                }
+                emit(
+                    events,
+                    event_id,
+                    action_key,
+                    DomainEventKind::Waiting(WaitReason::QueryOutcome),
+                );
+            }
+            ControlCommand::CheckMinimum => {
+                plan.run = true;
+                emit(
+                    events,
+                    event_id,
+                    &key_of(&run, &GridId::new("g-ctrl"), &r0(), ActionKind::Query),
+                    DomainEventKind::EnvironmentObserved,
+                );
+            }
+        },
+
+        InputEvent::ManualCancel {
+            grid_id,
+            has_asset,
+            all_buys_canceled,
+            ..
+        } => {
+            let rt = &mut st.runtime;
+            let prices = rt.prices.clone();
+            let round_id = RoundId::new(event_id.as_str());
+            let mut canceled: Vec<(GridId, Option<BaseQty>)> = Vec::new();
+            if *all_buys_canceled {
+                let gs: Vec<GridId> = rt
+                    .cells
+                    .values()
+                    .filter(|c| c.buy.is_some())
+                    .map(|c| c.grid_id.clone())
+                    .collect();
+                for g in gs {
+                    let residual = rt
+                        .cells
+                        .get(&g)
+                        .and_then(|c| c.buy.as_ref())
+                        .map(|b| b.filled_qty);
+                    if let Some(cell) = rt.cells.get_mut(&g) {
+                        cell.buy = None;
+                    }
+                    canceled.push((g, residual));
+                }
+            } else {
+                let residual = rt
+                    .cells
+                    .get(grid_id)
+                    .and_then(|c| c.buy.as_ref())
+                    .map(|b| b.filled_qty);
+                if let Some(cell) = rt.cells.get_mut(grid_id) {
+                    cell.buy = None;
+                }
+                canceled.push((grid_id.clone(), residual));
+            }
+            for (g, residual) in canceled {
+                let ikey = key_of(&run, &g, &r0(), ActionKind::NewBuy);
+                rt.manual_invalidated.insert(ikey.clone());
+                emit(events, event_id, &ikey, DomainEventKind::IntentInvalidated);
+                emit(
+                    events,
+                    event_id,
+                    &key_of(&run, &g, &r0(), ActionKind::Cancel),
+                    DomainEventKind::BuyCanceled,
+                );
+                // 部分买单撤销后有资产：生成残余闭环，不额外触发一次完全买入补单。
+                if let Some(rq) = residual
+                    && *has_asset
+                    && rq.get() > Decimal::ZERO
+                {
+                    let (sell_price, sell_client) =
+                        create_residual_round(rt, &g, &round_id, rq, account, &instr, &prices)?;
+                    let skey = key_of(&run, &g, &round_id, ActionKind::SourceSell);
+                    emit(events, event_id, &skey, DomainEventKind::SellIntentCreated);
+                    actions.push(ExternalAction::PlaceMakerOrder {
+                        action_key: skey,
+                        side: OrderSide::Sell,
+                        price: sell_price,
+                        qty: rq,
+                        client_order_id: sell_client,
+                        maker_only: true,
+                    });
+                }
+            }
+            plan.run = true;
+        }
+
+        InputEvent::UnknownOrder { .. } => emit(
+            events,
+            event_id,
+            &key_of(&run, &GridId::new("g-unknown"), &r0(), ActionKind::Query),
+            DomainEventKind::UnknownOrderIgnored,
+        ),
+    }
+    Ok(())
+}
+
+fn create_residual_round(
+    rt: &mut StrategyRuntime,
+    grid: &GridId,
+    round_id: &RoundId,
+    residual_qty: BaseQty,
+    account: &AccountKey,
+    instrument: &InstrumentId,
+    prices: &[Price],
+) -> Result<(Price, String), CoreError> {
+    let cell = rt
+        .cells
+        .get(grid)
+        .ok_or_else(|| CoreError::StateConflict("grid cell missing".to_owned()))?;
+    let idx = cell.index;
+    let cell_price = cell.price;
+    let sell_price = prices.get(idx + 1).copied().unwrap_or(cell_price);
+    let sell_client = format!("sell-residual-{}", grid.as_str());
+    let sell_key = OrderKey::new(
+        account.clone(),
+        instrument.clone(),
+        sell_client.clone(),
+        None,
+    );
+    {
+        let cell = rt
+            .cells
+            .get_mut(grid)
+            .ok_or_else(|| CoreError::StateConflict("grid cell missing".to_owned()))?;
+        cell.round = Some(CellRound {
+            round_id: round_id.clone(),
+            batch_qty: residual_qty,
+            remaining_qty: residual_qty,
+            sell_price,
+            sell_key: Some(sell_key),
+            sell_terminal: false,
+            fee_complete: false,
+            slices_total: 1,
+            slices_settled: 0,
+            residual: zero_qty()?,
+            closed: false,
+            rebuy_emitted: false,
+        });
+    }
+    Ok((sell_price, sell_client))
+}
+
+fn maybe_close_round(
+    rt: &mut StrategyRuntime,
+    run: &RunId,
+    grid_id: &GridId,
+    event_id: &EventId,
+    events: &mut Vec<DomainEvent>,
+    plan: &mut ReplenishPlan,
+    allow_close: bool,
+) {
+    // 停止/错误屏障期间不关闭轮次、不登记返买意图；事实保留，恢复后补齐。
+    if !allow_close {
+        return;
+    }
+    let cell = match rt.cells.get_mut(grid_id) {
+        Some(c) => c,
+        None => return,
+    };
+    let idx = cell.index;
+    let round = match cell.round.as_mut() {
+        Some(r) => r,
+        None => return,
+    };
+    if round.closed || round.rebuy_emitted {
+        return;
+    }
+    let can_close = round.sell_terminal
+        && round.fee_complete
+        && round.slices_settled >= round.slices_total
+        && round.residual.get() == Decimal::ZERO;
+    if !can_close {
+        return;
+    }
+    round.closed = true;
+    round.rebuy_emitted = true;
+    let key = key_of(run, grid_id, &round.round_id, ActionKind::NewBuy);
+    emit(events, event_id, &key, DomainEventKind::RoundClosed);
+    plan.rebuy.push((idx, round.round_id.clone()));
+    plan.run = true;
+}
+
+/// 合并处理：先完全买入应有的一笔底部补买与已完成轮次返买，再计算最低缺口，统一去重。
+fn replenish(
+    st: &mut StrategyState,
+    event_id: &EventId,
+    plan: ReplenishPlan,
+    events: &mut Vec<DomainEvent>,
+    actions: &mut Vec<ExternalAction>,
+) -> Result<(), CoreError> {
+    let run = st.run_id.clone();
+    let rt = &mut st.runtime;
+    let prices = rt.prices.clone();
+    let levels = rt.initial_buy_levels as usize;
+    let buy_qty = rt.buy_qty.unwrap_or(zero_qty()?);
+    let bottom = match rt.bottom_index {
+        Some(b) => b,
+        None => return Ok(()),
+    };
+
+    // 活动买单、未闭环轮次、有效意图与未知在途占位都占用格。
+    let mut occupied: BTreeSet<usize> = BTreeSet::new();
+    for cell in rt.cells.values() {
+        if cell.buy.is_some() || cell.round.as_ref().is_some_and(|r| !r.closed) {
+            occupied.insert(cell.index);
+        }
+    }
+    for p in rt.pending_buys.values() {
+        if let Some(c) = rt.cells.get(&p.grid_id) {
+            occupied.insert(c.index);
+        }
+    }
+
+    // 底部候选只向下查找空闲格，不向上回绕。
+    let mut candidates: Vec<usize> = Vec::new();
+    let mut i = bottom;
+    while i > 0 {
+        i -= 1;
+        if !occupied.contains(&i) {
+            candidates.push(i);
+        }
+    }
+    let mut cursor = 0usize;
+
+    let mut active_count = 0usize;
+    for cell in rt.cells.values() {
+        if cell.buy.is_some() {
+            active_count += 1;
+        }
+    }
+    active_count += rt.pending_buys.len();
+
+    let mut newly: Vec<(usize, GridId, Price, RoundId, DomainEventKind)> = Vec::new();
+
+    if plan.force_bottom {
+        if let Some(&idx) = candidates.get(cursor) {
+            cursor += 1;
+            newly.push((
+                idx,
+                grid_id_of(prices[idx]),
+                prices[idx],
+                RoundId::new("r-0"),
+                DomainEventKind::BottomBuyCreated,
+            ));
+            active_count += 1;
+        } else {
+            rt.pending_gap = rt.pending_gap.saturating_add(1);
+        }
+    }
+
+    for (idx, round_id) in &plan.rebuy {
+        if *idx < prices.len() && !occupied.contains(idx) && !newly.iter().any(|(i, ..)| i == idx) {
+            newly.push((
+                *idx,
+                grid_id_of(prices[*idx]),
+                prices[*idx],
+                round_id.clone(),
+                DomainEventKind::RebuyCreated,
+            ));
+            active_count += 1;
+        }
+    }
+
+    let mut unfilled = 0u32;
+    let gap = levels.saturating_sub(active_count);
+    for _ in 0..gap {
+        while cursor < candidates.len()
+            && newly
+                .iter()
+                .any(|(i, ..)| Some(*i) == candidates.get(cursor).copied())
+        {
+            cursor += 1;
+        }
+        if let Some(&idx) = candidates.get(cursor) {
+            cursor += 1;
+            newly.push((
+                idx,
+                grid_id_of(prices[idx]),
+                prices[idx],
+                RoundId::new("r-0"),
+                DomainEventKind::BuyIntentCreated,
+            ));
+            active_count += 1;
+        } else {
+            unfilled += 1;
+            break;
+        }
+    }
+    if unfilled > 0 {
+        rt.pending_gap = rt.pending_gap.saturating_add(unfilled);
+    }
+    if active_count >= levels {
+        rt.pending_gap = 0;
+    }
+
+    for (idx, g, price, round, kind) in newly {
+        let akey = key_of(&run, &g, &round, ActionKind::NewBuy);
+        if rt.emitted_actions.contains(&akey) {
+            continue;
+        }
+        rt.emitted_actions.insert(akey.clone());
+        rt.cells.entry(g.clone()).or_insert_with(|| GridCell {
+            index: idx,
+            grid_id: g.clone(),
+            price,
+            buy: None,
+            round: None,
+        });
+        rt.pending_buys.insert(
+            akey.clone(),
+            PendingBuy {
+                grid_id: g.clone(),
+                price,
+                qty: buy_qty,
+                trust: PendingTrust::Prepared,
+            },
+        );
+        emit(events, event_id, &akey, kind);
+        actions.push(ExternalAction::PlaceMakerOrder {
+            action_key: akey,
+            side: OrderSide::Buy,
+            price,
+            qty: buy_qty,
+            client_order_id: format!("buy-{}", g.as_str()),
+            maker_only: true,
+        });
+    }
+    Ok(())
+}
+
+fn key_of(run: &RunId, grid: &GridId, round: &RoundId, action: ActionKind) -> ActionKey {
+    ActionKey {
+        run_id: run.clone(),
+        grid_id: grid.clone(),
+        round_id: round.clone(),
+        action,
+    }
+}
+
+fn grid_id_of(price: Price) -> GridId {
+    GridId::new(price.get().to_string())
+}
+
+fn emit(events: &mut Vec<DomainEvent>, event_id: &EventId, key: &ActionKey, kind: DomainEventKind) {
+    events.push(DomainEvent {
+        event_id: event_id.clone(),
+        run_id: key.run_id.clone(),
+        grid_id: key.grid_id.clone(),
+        round_id: key.round_id.clone(),
+        action_key: key.clone(),
+        kind,
+    });
+}
+
+fn zero_qty() -> Result<BaseQty, CoreError> {
+    Ok(BaseQty::new(Decimal::ZERO)?)
+}
+
+fn zero_protected() -> Result<ProtectedAssets, CoreError> {
+    Ok(ProtectedAssets {
+        retained_profit: zero_qty()?,
+        dust: zero_qty()?,
+        exited_managed: zero_qty()?,
+    })
+}
+
+fn compute_bottom_index(rt: &StrategyRuntime) -> Option<usize> {
+    let mut min: Option<usize> = None;
+    for cell in rt.cells.values() {
+        if cell.buy.is_some() {
+            min = Some(min.map_or(cell.index, |m| m.min(cell.index)));
+        }
+    }
+    for p in rt.pending_buys.values() {
+        if let Some(cell) = rt.cells.get(&p.grid_id) {
+            min = Some(min.map_or(cell.index, |m| m.min(cell.index)));
+        }
+    }
+    min
+}
+
+// ---------------------------------------------------------------- Task 7：maker 价格与卖单撤改
+
+/// 候选卖价 = ceil_to_tick(max(原网格目标卖价, 新鲜卖一))；可高于上界，但不低于目标价。
+fn sell_candidate(target: Price, best_ask: Price, tick: Price) -> Result<Price, CoreError> {
+    let raw = std::cmp::max(target.get(), best_ask.get());
+    let candidate = align_price_up(Price::new(raw)?, tick)?;
+    if candidate.get() < target.get() {
+        return Err(CoreError::RuleViolation(
+            "sell candidate below grid target price".to_owned(),
+        ));
+    }
+    Ok(candidate)
+}
+
+/// 动态规则：候选不低于目标、单笔名义额在允许范围内；不满足则等待，不私改价格。
+fn candidate_allowed(
+    candidate: Price,
+    target: Price,
+    remaining: BaseQty,
+    rules: &InstrumentRules,
+) -> bool {
+    if candidate.get() < target.get() {
+        return false;
+    }
+    match candidate.get().checked_mul(remaining.get()) {
+        Some(notional) => {
+            notional <= rules.max_quote_amount.get() && notional >= rules.min_quote_amount.get()
+        }
+        None => false,
+    }
+}
+
+fn remaining_qty(ctx: &RepriceContext) -> Result<BaseQty, CoreError> {
+    if ctx.confirmed_filled_qty.get() >= ctx.planned_qty.get() {
+        return zero_qty();
+    }
+    Ok(ctx.planned_qty.checked_sub(ctx.confirmed_filled_qty)?)
+}
+
+/// 超时检查：只在出现更低合法候选时请求撤单；同价或更高保留原单。
+fn check_timeouts(
+    rt: &mut StrategyRuntime,
+    run: &RunId,
+    lifecycle: Lifecycle,
+    now_ms: u64,
+    event_id: &EventId,
+    events: &mut Vec<DomainEvent>,
+    actions: &mut Vec<ExternalAction>,
+) -> Result<(), CoreError> {
+    // 需求第 3.8 节：停止中或已停止时不因追价计时器新增订单。
+    // 保守处理：只有 Running 才允许超时追价，Starting/Recovering/Error/Ended 同样不触发。
+    if lifecycle != Lifecycle::Running {
+        return Ok(());
+    }
+    let best_ask = rt.best_ask;
+    let rules = rt.rules.clone();
+    let grids: Vec<GridId> = rt.reprice.keys().cloned().collect();
+    for g in grids {
+        let Some(ctx) = rt.reprice.get_mut(&g) else {
+            continue;
+        };
+        if ctx.state != RepriceState::Idle {
+            continue;
+        }
+        let round_id = ctx.round_id.clone();
+        let old_key = ctx.old_order_key.clone();
+        // 墙钟倒退或不可信：重新等待完整周期并显示原因，不立即撤单。
+        if now_ms < ctx.last_seen_ms {
+            ctx.listed_at_ms = now_ms;
+            ctx.last_seen_ms = now_ms;
+            emit(
+                events,
+                event_id,
+                &key_of(run, &g, &round_id, ActionKind::ReplaceSell),
+                DomainEventKind::Waiting(WaitReason::FreshBook),
+            );
+            continue;
+        }
+        ctx.last_seen_ms = now_ms;
+        if now_ms < ctx.listed_at_ms.saturating_add(ctx.wait_ms) {
+            continue;
+        }
+        let (Some(ask), Some(r)) = (best_ask, rules.as_ref()) else {
+            emit(
+                events,
+                event_id,
+                &key_of(run, &g, &round_id, ActionKind::ReplaceSell),
+                DomainEventKind::Waiting(WaitReason::FreshBook),
+            );
+            continue;
+        };
+        let remaining = remaining_qty(ctx)?;
+        let candidate = sell_candidate(ctx.target_price, ask, r.price_tick)?;
+        if candidate.get() >= ctx.listed_price.get() {
+            continue;
+        }
+        if !candidate_allowed(candidate, ctx.target_price, remaining, r) {
+            emit(
+                events,
+                event_id,
+                &key_of(run, &g, &round_id, ActionKind::ReplaceSell),
+                DomainEventKind::Waiting(WaitReason::Rules),
+            );
+            continue;
+        }
+        ctx.state = RepriceState::RepriceRequested;
+        emit(
+            events,
+            event_id,
+            &key_of(run, &g, &round_id, ActionKind::ReplaceSell),
+            DomainEventKind::RepriceRequested,
+        );
+        ctx.state = RepriceState::CancelPrepared;
+        let cancel_key = key_of(run, &g, &round_id, ActionKind::Cancel);
+        emit(
+            events,
+            event_id,
+            &cancel_key,
+            DomainEventKind::CancelPrepared,
+        );
+        actions.push(ExternalAction::CancelOrder {
+            action_key: cancel_key,
+            key: old_key,
+        });
+    }
+    Ok(())
+}
+
+/// 重新估量并挂新代次：只在 ReadyToReplace（终结、费用、剩余均已核实）时执行。
+fn try_place_replacement(
+    rt: &mut StrategyRuntime,
+    run: &RunId,
+    lifecycle: Lifecycle,
+    grid: &GridId,
+    event_id: &EventId,
+    events: &mut Vec<DomainEvent>,
+    actions: &mut Vec<ExternalAction>,
+) -> Result<(), CoreError> {
+    // 停止中/已停止时不新增订单；状态核实仍照常进行，只是不输出动作。
+    if lifecycle != Lifecycle::Running {
+        return Ok(());
+    }
+    let best_ask = rt.best_ask;
+    let rules = rt.rules.clone();
+    let Some(ctx) = rt.reprice.get(grid).cloned() else {
+        return Ok(());
+    };
+    if ctx.state != RepriceState::ReadyToReplace {
+        return Ok(());
+    }
+    let (Some(ask), Some(r)) = (best_ask, rules.as_ref()) else {
+        emit(
+            events,
+            event_id,
+            &key_of(run, grid, &ctx.round_id, ActionKind::ReplaceSell),
+            DomainEventKind::Waiting(WaitReason::FreshBook),
+        );
+        return Ok(());
+    };
+    let remaining = remaining_qty(&ctx)?;
+    if remaining.get() == Decimal::ZERO {
+        return Ok(());
+    }
+    let candidate = sell_candidate(ctx.target_price, ask, r.price_tick)?;
+    // 不因卖一上涨主动抬价；等待合法候选，不私改传入价格。
+    if candidate.get() >= ctx.listed_price.get() {
+        emit(
+            events,
+            event_id,
+            &key_of(run, grid, &ctx.round_id, ActionKind::ReplaceSell),
+            DomainEventKind::Waiting(WaitReason::FreshBook),
+        );
+        return Ok(());
+    }
+    if !candidate_allowed(candidate, ctx.target_price, remaining, r) {
+        emit(
+            events,
+            event_id,
+            &key_of(run, grid, &ctx.round_id, ActionKind::ReplaceSell),
+            DomainEventKind::Waiting(WaitReason::Rules),
+        );
+        return Ok(());
+    }
+    let next_gen = ctx.generation.saturating_add(1);
+    let akey = key_of(run, grid, &ctx.round_id, ActionKind::ReplaceSell);
+    emit(events, event_id, &akey, DomainEventKind::ReplacementPlaced);
+    actions.push(ExternalAction::PlaceMakerOrder {
+        action_key: akey,
+        side: OrderSide::Sell,
+        price: candidate,
+        qty: remaining,
+        client_order_id: format!("sell-{}-g{}", grid.as_str(), next_gen),
+        maker_only: true,
+    });
+    if let Some(c) = rt.reprice.get_mut(grid) {
+        c.state = RepriceState::AwaitingListing;
+        c.generation = next_gen;
+    }
+    Ok(())
+}
+
+/// 明确 maker 拒单后的重试：新鲜盘口到达时按原价、原量、maker-only 重挂。
+fn try_retry_rejected(
+    rt: &mut StrategyRuntime,
+    run: &RunId,
+    lifecycle: Lifecycle,
+    book_at_ms: u64,
+    event_id: &EventId,
+    events: &mut Vec<DomainEvent>,
+    actions: &mut Vec<ExternalAction>,
+) {
+    // 停止中/已停止时不重挂被拒单；拒单事实保留，恢复 Running 后再按新鲜盘口重试。
+    if lifecycle != Lifecycle::Running {
+        return;
+    }
+    let ready: Vec<RejectedIntent> = rt
+        .rejected_intents
+        .values()
+        .filter(|r| book_at_ms > r.rejected_at_ms)
+        .cloned()
+        .collect();
+    for r in ready {
+        rt.rejected_intents.remove(&r.grid_id);
+        // 沿用原挂单的幂等键，保持与 rebuy / 启动意图及补买去重口径一致。
+        let akey = r.action_key.clone();
+        // 重试发出一笔新的在途买单：恢复占位，确认后才能登记为活动买单，
+        // 并让 replenish 的缺口统计计入该格，避免为同一缺口重复补买。
+        rt.pending_buys.insert(
+            akey.clone(),
+            PendingBuy {
+                grid_id: r.grid_id.clone(),
+                price: r.price,
+                qty: r.qty,
+                trust: PendingTrust::Prepared,
+            },
+        );
+        emit(
+            events,
+            event_id,
+            &akey,
+            DomainEventKind::EnvironmentObserved,
+        );
+        actions.push(ExternalAction::PlaceMakerOrder {
+            action_key: akey,
+            side: r.side,
+            price: r.price,
+            qty: r.qty,
+            client_order_id: r.client_order_id,
+            maker_only: true,
+        });
+    }
+    let grids: Vec<GridId> = rt.reprice.keys().cloned().collect();
+    for g in grids {
+        let Some(ctx) = rt.reprice.get_mut(&g) else {
+            continue;
+        };
+        if !ctx.maker_rejected || ctx.rejected_at_ms.is_none_or(|t| book_at_ms <= t) {
+            continue;
+        }
+        ctx.maker_rejected = false;
+        let round_id = ctx.round_id.clone();
+        let price = ctx.listed_price;
+        let qty = ctx
+            .planned_qty
+            .checked_sub(ctx.confirmed_filled_qty)
+            .unwrap_or(ctx.planned_qty);
+        let client = ctx.client_order_id.clone();
+        let akey = key_of(run, &g, &round_id, ActionKind::SourceSell);
+        emit(
+            events,
+            event_id,
+            &akey,
+            DomainEventKind::EnvironmentObserved,
+        );
+        actions.push(ExternalAction::PlaceMakerOrder {
+            action_key: akey,
+            side: OrderSide::Sell,
+            price,
+            qty,
+            client_order_id: client,
+            maker_only: true,
+        });
+    }
+}
+
+/// 完全成交：终止追价，按整轮完成条件结算一次，不再挂替换单。
+fn apply_full_fill(
+    rt: &mut StrategyRuntime,
+    run: &RunId,
+    grid_id: &GridId,
+    event_id: &EventId,
+    events: &mut Vec<DomainEvent>,
+    plan: &mut ReplenishPlan,
+    allow_close: bool,
+) -> Result<(), CoreError> {
+    {
+        let cell = rt
+            .cells
+            .get_mut(grid_id)
+            .ok_or_else(|| CoreError::StateConflict("grid cell missing".to_owned()))?;
+        let round = cell
+            .round
+            .as_mut()
+            .ok_or_else(|| CoreError::StateConflict("no open round".to_owned()))?;
+        if !round.closed {
+            round.sell_terminal = true;
+            round.fee_complete = true;
+            round.slices_settled = round.slices_total;
+            round.residual = zero_qty()?;
+            // 完全成交：买入基础币已全部卖出，不再留下退出管理的持币。
+            round.remaining_qty = zero_qty()?;
+        }
+    }
+    maybe_close_round(rt, run, grid_id, event_id, events, plan, allow_close);
+    Ok(())
+}
+
+/// Task 7 的纯状态转换步骤：在 dispatch 之后、合并补买之前运行。
+fn reprice_transition(
+    st: &mut StrategyState,
+    input: &InputEvent,
+    now: TimestampMillis,
+    events: &mut Vec<DomainEvent>,
+    actions: &mut Vec<ExternalAction>,
+    plan: &mut ReplenishPlan,
+) -> Result<(), CoreError> {
+    let event_id = input.event_id();
+    let run = st.run_id.clone();
+    let lifecycle = st.lifecycle;
+    let orders_blocked =
+        lifecycle != Lifecycle::Running || st.barrier.stop || st.barrier.journal_failure;
+    let rt = &mut st.runtime;
+
+    match input {
+        InputEvent::Observation { observation, .. } => match observation {
+            Observation::SellListed {
+                grid_id,
+                round_id,
+                target_price,
+                listed_price,
+                qty,
+                listed_at_ms,
+                wait_ms,
+                generation,
+                client_order_id,
+                attempt_id,
+                order_key,
+            } => {
+                let ctx = RepriceContext {
+                    grid_id: grid_id.clone(),
+                    round_id: round_id.clone(),
+                    target_price: *target_price,
+                    listed_price: *listed_price,
+                    listed_at_ms: *listed_at_ms,
+                    wait_ms: *wait_ms,
+                    last_seen_ms: *listed_at_ms,
+                    generation: *generation,
+                    state: RepriceState::Idle,
+                    planned_qty: *qty,
+                    confirmed_filled_qty: zero_qty()?,
+                    fees_complete: false,
+                    old_order_key: order_key.clone(),
+                    client_order_id: client_order_id.clone(),
+                    attempt_id: attempt_id.clone(),
+                    maker_rejected: false,
+                    rejected_at_ms: None,
+                    not_found_queries: 0,
+                    seen_fill_keys: BTreeSet::new(),
+                };
+                if let Some(existing) = rt.reprice.get_mut(grid_id) {
+                    // 同一挂单的重复投递（同轮次同 client_order_id）或旧代次迟到通知，
+                    // 不得覆盖上下文：否则会抹除 maker 拒单重试意图、回退状态机并把
+                    // old_order_key 指回已终结旧单。代次在发出替换单时已预递增，因此
+                    // 正常的新代次确认 generation 相等但 client_order_id 不同。
+                    if existing.round_id == *round_id
+                        && (existing.client_order_id.as_str() == client_order_id.as_str()
+                            || *generation < existing.generation)
+                    {
+                        emit(
+                            events,
+                            event_id,
+                            &key_of(&run, grid_id, round_id, ActionKind::Query),
+                            DomainEventKind::StaleObservation,
+                        );
+                        return Ok(());
+                    }
+                    // 新代次替换单确认：保留已确认成交与去重集合，从新单确认时重新计时。
+                    let confirmed = existing.confirmed_filled_qty;
+                    let seen = existing.seen_fill_keys.clone();
+                    *existing = ctx;
+                    existing.confirmed_filled_qty = confirmed;
+                    existing.seen_fill_keys = seen;
+                } else {
+                    rt.reprice.insert(grid_id.clone(), ctx);
+                    emit(
+                        events,
+                        event_id,
+                        &key_of(&run, grid_id, round_id, ActionKind::SourceSell),
+                        DomainEventKind::EnvironmentObserved,
+                    );
+                }
+            }
+            Observation::CancelOutcome {
+                grid_id,
+                round_id,
+                terminal,
+                final_filled_qty,
+                fees_complete,
+            } => {
+                let (fully_filled, ready) = {
+                    let Some(ctx) = rt.reprice.get_mut(grid_id) else {
+                        emit(
+                            events,
+                            event_id,
+                            &key_of(&run, grid_id, round_id, ActionKind::Query),
+                            DomainEventKind::StaleObservation,
+                        );
+                        return Ok(());
+                    };
+                    if ctx.round_id != *round_id {
+                        return Err(CoreError::StateConflict("round id mismatch".to_owned()));
+                    }
+                    let rid = ctx.round_id.clone();
+                    let old_key = ctx.old_order_key.clone();
+                    if !*terminal {
+                        // 撤单结果未知/响应丢失：查询旧单，禁止替换，不与替换单共享来源。
+                        ctx.state = RepriceState::CancelUnknown;
+                        emit(
+                            events,
+                            event_id,
+                            &key_of(&run, grid_id, &rid, ActionKind::Query),
+                            DomainEventKind::Waiting(WaitReason::CancelOutcome),
+                        );
+                        actions.push(ExternalAction::QueryOrder {
+                            action_key: key_of(&run, grid_id, &rid, ActionKind::Query),
+                            key: old_key,
+                        });
+                        return Ok(());
+                    }
+                    ctx.state = RepriceState::TerminalConfirmed;
+                    if final_filled_qty.get() > ctx.confirmed_filled_qty.get() {
+                        ctx.confirmed_filled_qty = *final_filled_qty;
+                    }
+                    ctx.fees_complete = *fees_complete;
+                    emit(
+                        events,
+                        event_id,
+                        &key_of(&run, grid_id, &rid, ActionKind::Cancel),
+                        DomainEventKind::Waiting(WaitReason::CancelOutcome),
+                    );
+                    let full = remaining_qty(ctx)?.get() == Decimal::ZERO;
+                    let ready = if !full && *fees_complete {
+                        ctx.state = RepriceState::ReadyToReplace;
+                        true
+                    } else {
+                        if !full {
+                            emit(
+                                events,
+                                event_id,
+                                &key_of(&run, grid_id, &rid, ActionKind::ReplaceSell),
+                                DomainEventKind::Waiting(WaitReason::FeeValuation),
+                            );
+                        }
+                        false
+                    };
+                    (full, ready)
+                };
+                if fully_filled {
+                    rt.reprice.remove(grid_id);
+                    apply_full_fill(rt, &run, grid_id, event_id, events, plan, !orders_blocked)?;
+                } else if ready {
+                    try_place_replacement(rt, &run, lifecycle, grid_id, event_id, events, actions)?;
+                }
+            }
+            Observation::FeeCompleted { grid_id, .. } => {
+                if let Some(ctx) = rt.reprice.get_mut(grid_id)
+                    && ctx.state == RepriceState::TerminalConfirmed
+                {
+                    ctx.fees_complete = true;
+                    ctx.state = RepriceState::ReadyToReplace;
+                }
+                try_place_replacement(rt, &run, lifecycle, grid_id, event_id, events, actions)?;
+            }
+            Observation::Order(o) => {
+                let matched = rt
+                    .reprice
+                    .iter()
+                    .find(|(_, ctx)| ctx.old_order_key.matches(&o.key))
+                    .map(|(g, _)| g.clone());
+                if let Some(grid) = matched {
+                    match o.status {
+                        OrderStatus::Filled => {
+                            if let Some(ctx) = rt.reprice.get_mut(&grid) {
+                                ctx.confirmed_filled_qty = ctx.planned_qty;
+                            }
+                            rt.reprice.remove(&grid);
+                            apply_full_fill(
+                                rt,
+                                &run,
+                                &grid,
+                                event_id,
+                                events,
+                                plan,
+                                !orders_blocked,
+                            )?;
+                        }
+                        OrderStatus::PartiallyFilled => {
+                            // 部分成交只累计已确认量，不重置计时。
+                            if let Some(ctx) = rt.reprice.get_mut(&grid)
+                                && let Some(c) = o.cumulative_qty
+                                && c.get() > ctx.confirmed_filled_qty.get()
+                            {
+                                ctx.confirmed_filled_qty = c;
+                            }
+                        }
+                        OrderStatus::Canceled | OrderStatus::Expired | OrderStatus::Rejected => {
+                            // 先收到取消：终结确认，等待费用后再替换。
+                            if let Some(ctx) = rt.reprice.get_mut(&grid) {
+                                ctx.state = RepriceState::TerminalConfirmed;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Observation::Fill(f) => {
+                for ctx in rt.reprice.values_mut() {
+                    if ctx.old_order_key.client_order_id == f.fill_key.client_order_id
+                        && ctx.old_order_key.account == f.fill_key.account
+                        && ctx.old_order_key.instrument == f.fill_key.instrument
+                        && ctx.seen_fill_keys.insert(f.fill_key.clone())
+                    {
+                        let sum = ctx.confirmed_filled_qty.checked_add(f.qty)?;
+                        ctx.confirmed_filled_qty = if sum > ctx.planned_qty {
+                            ctx.planned_qty
+                        } else {
+                            sum
+                        };
+                    }
+                }
+            }
+            _ => {}
+        },
+        InputEvent::Environment { change, .. } => match change {
+            EnvironmentChange::Rules(r) => {
+                rt.rules = Some(r.clone());
+            }
+            EnvironmentChange::Book(b) => {
+                rt.best_ask = Some(b.best_ask);
+                rt.book_at_ms = Some(b.received_at.0);
+                try_retry_rejected(
+                    rt,
+                    &run,
+                    lifecycle,
+                    b.received_at.0,
+                    event_id,
+                    events,
+                    actions,
+                );
+                let grids: Vec<GridId> = rt.reprice.keys().cloned().collect();
+                for g in grids {
+                    try_place_replacement(rt, &run, lifecycle, &g, event_id, events, actions)?;
+                }
+            }
+            EnvironmentChange::Time(ts) => {
+                check_timeouts(rt, &run, lifecycle, ts.0, event_id, events, actions)?;
+            }
+            _ => {}
+        },
+        InputEvent::Control {
+            command:
+                ControlCommand::ActionResult {
+                    action_key,
+                    outcome,
+                },
+            ..
+        } => {
+            let grid = action_key.grid_id.clone();
+            match outcome {
+                ActionOutcome::DefinitivelyRejected => {
+                    // 买单拒单意图已在 dispatch 中用完整 PendingBuy 信息登记（含数量与幂等键）；
+                    // 此处只处理卖单追价上下文的 maker 拒单标志。
+                    if let Some(ctx) = rt.reprice.get_mut(&grid) {
+                        ctx.maker_rejected = true;
+                        ctx.rejected_at_ms = Some(now.0);
+                    }
+                    emit(events, event_id, action_key, DomainEventKind::MakerRejected);
+                    emit(
+                        events,
+                        event_id,
+                        action_key,
+                        DomainEventKind::Waiting(WaitReason::FreshBook),
+                    );
+                }
+                ActionOutcome::SentUnknown | ActionOutcome::StillNotFound => {
+                    // 结果未知/持续 NotFound：保留旧 AttemptId 查询，隔离，不创建新 ID 重发。
+                    if let Some(ctx) = rt.reprice.get_mut(&grid) {
+                        if *outcome == ActionOutcome::StillNotFound {
+                            ctx.not_found_queries = ctx.not_found_queries.saturating_add(1);
+                        }
+                        let key = ctx.old_order_key.clone();
+                        emit(
+                            events,
+                            event_id,
+                            action_key,
+                            DomainEventKind::Waiting(WaitReason::QueryOutcome),
+                        );
+                        actions.push(ExternalAction::QueryOrder {
+                            action_key: action_key.clone(),
+                            key,
+                        });
+                    } else {
+                        emit(
+                            events,
+                            event_id,
+                            action_key,
+                            DomainEventKind::Waiting(WaitReason::QueryOutcome),
+                        );
+                    }
+                }
+                ActionOutcome::Confirmed => emit(
+                    events,
+                    event_id,
+                    action_key,
+                    DomainEventKind::EnvironmentObserved,
+                ),
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
