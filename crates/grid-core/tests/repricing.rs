@@ -13,7 +13,7 @@ use grid_core::model::ids::{
     AttemptId, GridId, OrderKey, RoundId, RunId, StrategyId, TimestampMillis,
 };
 use grid_core::model::market::{BookSnapshot, InstrumentRules};
-use grid_core::model::order::{OrderSide, StatusObservation};
+use grid_core::model::order::{OrderSide, RepriceState, StatusObservation};
 use grid_core::model::state::{AccountState, Lifecycle, OrderStatus, WaitReason};
 use grid_core::strategy::{Transition, decide};
 use support::*;
@@ -325,6 +325,85 @@ fn no_reprice_before_wait_elapsed() {
     let t = apply_at(&s, &time(30_000), 30_000);
     assert_eq!(cancel_count(&t), 0, "60 秒前不追价");
     assert!(sell_prices(&t).is_empty());
+}
+
+#[test]
+fn replacement_is_blocked_when_not_running() {
+    // (a) CancelOutcome 在 Stopping 下仍如实核实为 ReadyToReplace，但不输出替换单。
+    let base = with_context("101", "101", 0);
+    let s = apply_at(&base, &book("100.5", 60_000, "b2"), 60_000).next;
+    let s = apply_at(&s, &time(60_000), 60_000).next;
+    let s = apply(&s, &control_cmd("stop1", ControlCommand::Stop)).next;
+    let t = apply(&s, &cancel("c1", true, "0", true));
+    assert!(sell_prices(&t).is_empty(), "Stopping 不挂替换单");
+    let ctx = t
+        .next
+        .strategies
+        .get(&strat())
+        .unwrap()
+        .runtime
+        .reprice
+        .get(&gid("95"))
+        .unwrap();
+    assert_eq!(
+        ctx.state,
+        RepriceState::ReadyToReplace,
+        "状态如实核实，只是不输出动作"
+    );
+
+    // (b) 已是 ReadyToReplace 后，Book 与 FeeCompleted 也不放行替换。
+    let t2 = apply_at(&t.next, &book("100.2", 61_000, "b3"), 61_000);
+    assert!(sell_prices(&t2).is_empty());
+    let t3 = apply(&t2.next, &fee_completed("fee1"));
+    assert!(sell_prices(&t3).is_empty());
+
+    // (c) 费用补齐从 TerminalConfirmed 转 ReadyToReplace 时同样被拦。
+    let s = apply_at(&base, &book("100.5", 60_000, "b4"), 60_000).next;
+    let s = apply_at(&s, &time(60_000), 60_000).next;
+    let s = apply(&s, &cancel("c2", true, "0", false)).next;
+    let s = apply(&s, &control_cmd("stop2", ControlCommand::Stop)).next;
+    let t4 = apply(&s, &fee_completed("fee2"));
+    assert!(sell_prices(&t4).is_empty());
+}
+
+#[test]
+fn retry_rejected_is_blocked_when_not_running() {
+    // 卖单 maker 拒单后停止：新鲜盘口不重试。
+    let s = with_context("101", "101", 0);
+    let s = apply(
+        &s,
+        &action_result("rej1", ActionOutcome::DefinitivelyRejected),
+    )
+    .next;
+    let s = apply(&s, &control_cmd("stop1", ControlCommand::Stop)).next;
+    let t = apply_at(&s, &book("100.5", 2000, "b2"), 2000);
+    assert!(sell_prices(&t).is_empty(), "Stopping 不重挂被拒卖单");
+
+    // 买单 maker 拒单（无 reprice 上下文）后停止：新鲜盘口不重挂。
+    let s = started();
+    let s = apply(
+        &s,
+        &action_result("rej2", ActionOutcome::DefinitivelyRejected),
+    )
+    .next;
+    let s = apply(&s, &control_cmd("stop2", ControlCommand::Stop)).next;
+    let t = apply_at(&s, &book("100.5", 2000, "b3"), 2000);
+    assert!(
+        t.actions
+            .iter()
+            .all(|a| !matches!(a, ExternalAction::PlaceMakerOrder { .. })),
+        "Stopping 不重挂被拒买单"
+    );
+
+    // 对照：Running 下新鲜盘口仍按原价重试。
+    let s = with_context("101", "101", 0);
+    let s = apply(
+        &s,
+        &action_result("rej3", ActionOutcome::DefinitivelyRejected),
+    )
+    .next;
+    let t = apply_at(&s, &book("100.5", 2000, "b4"), 2000);
+    assert_eq!(sell_prices(&t), vec!["101"]);
 }
 
 #[test]

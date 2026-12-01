@@ -1257,11 +1257,16 @@ fn check_timeouts(
 fn try_place_replacement(
     rt: &mut StrategyRuntime,
     run: &RunId,
+    lifecycle: Lifecycle,
     grid: &GridId,
     event_id: &EventId,
     events: &mut Vec<DomainEvent>,
     actions: &mut Vec<ExternalAction>,
 ) -> Result<(), CoreError> {
+    // 停止中/已停止时不新增订单；状态核实仍照常进行，只是不输出动作。
+    if lifecycle != Lifecycle::Running {
+        return Ok(());
+    }
     let best_ask = rt.best_ask;
     let rules = rt.rules.clone();
     let Some(ctx) = rt.reprice.get(grid).cloned() else {
@@ -1325,11 +1330,16 @@ fn try_place_replacement(
 fn try_retry_rejected(
     rt: &mut StrategyRuntime,
     run: &RunId,
+    lifecycle: Lifecycle,
     book_at_ms: u64,
     event_id: &EventId,
     events: &mut Vec<DomainEvent>,
     actions: &mut Vec<ExternalAction>,
 ) {
+    // 停止中/已停止时不重挂被拒单；拒单事实保留，恢复 Running 后再按新鲜盘口重试。
+    if lifecycle != Lifecycle::Running {
+        return;
+    }
     let ready: Vec<RejectedIntent> = rt
         .rejected_intents
         .values()
@@ -1553,7 +1563,7 @@ fn reprice_transition(
                     rt.reprice.remove(grid_id);
                     apply_full_fill(rt, &run, grid_id, event_id, events, plan)?;
                 } else if ready {
-                    try_place_replacement(rt, &run, grid_id, event_id, events, actions)?;
+                    try_place_replacement(rt, &run, lifecycle, grid_id, event_id, events, actions)?;
                 }
             }
             Observation::FeeCompleted { grid_id, .. } => {
@@ -1563,7 +1573,7 @@ fn reprice_transition(
                     ctx.fees_complete = true;
                     ctx.state = RepriceState::ReadyToReplace;
                 }
-                try_place_replacement(rt, &run, grid_id, event_id, events, actions)?;
+                try_place_replacement(rt, &run, lifecycle, grid_id, event_id, events, actions)?;
             }
             Observation::Order(o) => {
                 let matched = rt
@@ -1624,10 +1634,18 @@ fn reprice_transition(
             EnvironmentChange::Book(b) => {
                 rt.best_ask = Some(b.best_ask);
                 rt.book_at_ms = Some(b.received_at.0);
-                try_retry_rejected(rt, &run, b.received_at.0, event_id, events, actions);
+                try_retry_rejected(
+                    rt,
+                    &run,
+                    lifecycle,
+                    b.received_at.0,
+                    event_id,
+                    events,
+                    actions,
+                );
                 let grids: Vec<GridId> = rt.reprice.keys().cloned().collect();
                 for g in grids {
-                    try_place_replacement(rt, &run, &g, event_id, events, actions)?;
+                    try_place_replacement(rt, &run, lifecycle, &g, event_id, events, actions)?;
                 }
             }
             EnvironmentChange::Time(ts) => {
