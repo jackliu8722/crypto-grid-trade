@@ -151,6 +151,14 @@ fn start_input() -> InputEvent {
     }
 }
 
+fn pending_input(id: &str, ms: u64) -> InputEvent {
+    InputEvent::Environment {
+        event_id: EventId::new(id),
+        strategy: strategy(),
+        change: EnvironmentChange::Time(TimestampMillis(ms)),
+    }
+}
+
 fn balances() -> Vec<BalanceSnapshot> {
     vec![
         BalanceSnapshot {
@@ -609,6 +617,40 @@ fn restart_queries_unresolved_planned_actions_by_original_client_id() {
     .unwrap();
     assert!(!outcome.released);
     assert!(outcome.blocked_reason.unwrap().contains("query"));
+}
+
+#[test]
+fn recovery_refuses_to_release_with_pending_queued_inputs() {
+    let dir = TestDir::new("recover-pending");
+    let (mut coord, _) = Coordinator::open(config(&dir)).unwrap();
+    coord.submit(start_input()).unwrap().unwrap();
+    // 恢复前仍有未处理输入：submit 会处理队首，导致 ManualRecover/RecoverComplete
+    // 错位，恢复可能虚假声称已放行但生命周期仍停在 Recovering。
+    coord.enqueue(pending_input("ev-pending", 1_100)).unwrap();
+    assert_eq!(coord.event_queue_len(), 1);
+
+    let adapter = MockAdapter::new();
+    prime_recovery(&adapter, 16, 16);
+    let runner = TaskRunner::new(64).unwrap();
+    let outcome = recover_known_orders(
+        &runner,
+        &adapter,
+        &mut coord,
+        &strategy(),
+        &instrument(),
+        1_000,
+    )
+    .unwrap();
+    assert!(
+        !outcome.released,
+        "must not claim release with pending inputs"
+    );
+    assert!(outcome.blocked_reason.unwrap().contains("queue"));
+    assert_eq!(
+        coord.state().strategies[&strategy()].lifecycle,
+        Lifecycle::Running,
+        "no partial Recovering transition"
+    );
 }
 
 #[test]

@@ -61,6 +61,13 @@ pub fn recover_known_orders(
             "lifecycle {lifecycle:?} is not auto-recoverable"
         )));
     }
+    // 恢复控制事件经 submit 处理队首输入；若仍有未处理输入，
+    // ManualRecover/RecoverComplete 会错位，导致虚假放行。先要求队列排空。
+    if coord.event_queue_len() != 0 {
+        return Ok(blocked(
+            "event queue is not drained before recovery".to_owned(),
+        ));
+    }
 
     // 1) 订阅私有流并缓冲事件；不假设事件连续覆盖。
     let request = SubscriptionRequest {
