@@ -4,15 +4,15 @@
 
 mod support;
 
-use exchange_api::Capabilities;
+use exchange_api::{Capabilities, SubmitObservation};
 use grid_core::model::amount::{BaseQty, Price, QuoteAmount};
 use grid_core::model::event::{
     ActionKey, ActionKind, ActionOutcome, BuyPoint, ControlCommand, EnvironmentChange, EventId,
     ExternalAction, InputEvent, Observation,
 };
 use grid_core::model::ids::{
-    AccountKey, AttemptId, GridId, InstrumentId, OrderKey, RoundId, RunId, StrategyId,
-    TimestampMillis,
+    AccountKey, AttemptId, GridId, InstrumentId, OrderKey, ReservationId, RoundId, RunId,
+    StrategyId, TimestampMillis,
 };
 use grid_core::model::market::{BookSnapshot, InstrumentRules, MarketKind};
 use grid_core::model::order::{OrderSide, StatusObservation};
@@ -582,6 +582,7 @@ fn duplicate_and_out_of_order_paths_do_not_oversell_or_duplicate() {
                 eid,
                 &strat(),
                 ControlCommand::ActionResult {
+                    order_key: None,
                     action_key: ak("95", ActionKind::NewBuy),
                     outcome,
                 },
@@ -642,4 +643,117 @@ fn invariants_hold_across_mixed_inputs() {
         d.assert_invariants();
     }
     assert!(d.committed_seq >= inputs.len() as u64);
+}
+
+#[test]
+fn driver_wires_adapter_funds_and_two_round_conservation() {
+    let mut d = driver(base_state(), "100000", 1000);
+    for _ in 0..12 {
+        d.adapter.arrange_submit(Ok(SubmitObservation::Accepted {
+            key: OrderKey::new(account(), instrument(), "any", Some("ex".to_owned())),
+        }));
+    }
+
+    // 1) 驱动器实际调用模拟 Adapter，并保留每笔标准 SubmitObservation。
+    d.step(&start(&strat(), "ev-start")).unwrap();
+    let mut sent = 0;
+    while matches!(d.dispatch_next(&strat()), SendOutcome::Sent { .. }) {
+        sent += 1;
+    }
+    assert_eq!(sent, 3, "启动应有三笔买单发送");
+    assert_eq!(d.adapter_results.len(), 3, "每笔发送都必须串接模拟 Adapter");
+    d.assert_invariants();
+
+    // 2) 连续两轮跨层闭环：首轮关闭后返买，第二轮买入再次生成卖单。
+    let t1 = d
+        .step(&observation(
+            "f1",
+            Observation::Order(obs("buy-95", OrderStatus::Filled, Some("0.1"))),
+        ))
+        .unwrap();
+    assert_eq!(sells(&t1).len(), 1, "首轮买入生成卖单");
+    d.assert_invariants();
+
+    let t2 = d
+        .step(&observation(
+            "st1",
+            Observation::SellTerminal {
+                grid_id: gid("95"),
+                round_id: rid("r-1"),
+                fee_complete: true,
+                residual: qty("0"),
+                settled_slices: 1,
+            },
+        ))
+        .unwrap();
+    let rebuy = t2
+        .actions
+        .iter()
+        .find_map(|a| match a {
+            ExternalAction::PlaceMakerOrder {
+                side: OrderSide::Buy,
+                action_key,
+                ..
+            } => Some(action_key.clone()),
+            _ => None,
+        })
+        .unwrap();
+    d.assert_invariants();
+
+    d.step(&control(
+        "confirm1",
+        &strat(),
+        ControlCommand::ActionResult {
+            action_key: rebuy.clone(),
+            outcome: ActionOutcome::Confirmed,
+            order_key: None,
+        },
+    ))
+    .unwrap();
+    let key = d
+        .state
+        .strategies
+        .get(&strat())
+        .unwrap()
+        .runtime
+        .cells
+        .get(&gid("95"))
+        .unwrap()
+        .buy
+        .as_ref()
+        .unwrap()
+        .key
+        .clone();
+    let t3 = d
+        .step(&observation(
+            "f2",
+            Observation::Order(StatusObservation {
+                key,
+                status: OrderStatus::Filled,
+                cumulative_qty: Some(qty("0.1")),
+                action_key: rebuy,
+            }),
+        ))
+        .unwrap();
+    assert_eq!(sells(&t3).len(), 1, "第二轮买入必须再次生成卖单");
+    d.assert_invariants();
+
+    // 3) 资金模型随闭环预占 → 转成本 → 释放，守恒断言覆盖全过程。
+    d.funds
+        .reserve(
+            ReservationId::new("r1"),
+            strat(),
+            AttemptId::new("a1"),
+            amt("99"),
+        )
+        .unwrap();
+    d.assert_invariants();
+    d.funds.to_cost(&ReservationId::new("r1")).unwrap();
+    d.assert_invariants();
+    d.funds.release_cost(&strat(), amt("99")).unwrap();
+    d.assert_invariants();
+    assert_eq!(
+        d.funds.occupied().unwrap().get(),
+        rust_decimal::Decimal::ZERO
+    );
 }

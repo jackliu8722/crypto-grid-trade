@@ -5,10 +5,12 @@
 #![allow(dead_code)]
 
 use super::mock_adapter::MockAdapter;
+use exchange_api::ExchangeAdapter;
+use exchange_api::types::{OrderDraft, PreparedOrder, SubmitObservation};
 use grid_core::funds::AccountFunds;
 use grid_core::model::CoreError;
 use grid_core::model::event::{ActionKey, ActionKind, DomainEvent, ExternalAction, InputEvent};
-use grid_core::model::ids::{StrategyId, TimestampMillis};
+use grid_core::model::ids::{AttemptId, StrategyId, TimestampMillis};
 use grid_core::model::order::OrderSide;
 use grid_core::model::state::{AccountState, Lifecycle, WaitReason};
 use grid_core::risk::{Permission, check_permission};
@@ -67,6 +69,8 @@ pub struct TestDriver {
     pub action_queue: VecDeque<QueuedAction>,
     pub send_log: Vec<SendOutcome>,
     pub events: Vec<DomainEvent>,
+    /// 模拟 Adapter 实际返回的下单观察；串接证据，不伪造成功。
+    pub adapter_results: Vec<SubmitObservation>,
     candidate: Option<Transition>,
     sent_attempts: BTreeSet<ActionKey>,
 }
@@ -89,6 +93,7 @@ impl TestDriver {
             action_queue: VecDeque::new(),
             send_log: Vec::new(),
             events: Vec::new(),
+            adapter_results: Vec::new(),
             candidate: None,
             sent_attempts: BTreeSet::new(),
         }
@@ -215,6 +220,42 @@ impl TestDriver {
         let check = self.pre_send_check(strategy, &action_key, queued.prepared_at_ms, notional);
         let outcome = match check {
             Ok(()) => {
+                // 实际串接模拟 Adapter：按标准契约提交，并记录真实返回的下单观察。
+                // 队列未预置时保留空队列语义（Err 不入账），不改变既有测试的发送结果。
+                if let ExternalAction::PlaceMakerOrder {
+                    side,
+                    price,
+                    qty,
+                    client_order_id,
+                    ..
+                } = &queued.action
+                {
+                    let instrument = self
+                        .state
+                        .strategies
+                        .get(strategy)
+                        .map(|s| s.instrument.clone())
+                        .unwrap_or_else(|| {
+                            grid_core::model::ids::InstrumentId::new(
+                                "BTC",
+                                "USDT",
+                                grid_core::model::market::MarketKind::Spot,
+                            )
+                        });
+                    let prepared = PreparedOrder {
+                        draft: OrderDraft {
+                            instrument,
+                            side: *side,
+                            price: *price,
+                            qty: *qty,
+                        },
+                        client_order_id: client_order_id.clone(),
+                        attempt_id: AttemptId::new(client_order_id.clone()),
+                    };
+                    if let Ok(observation) = super::block_on(self.adapter.place_maker(&prepared)) {
+                        self.adapter_results.push(observation);
+                    }
+                }
                 self.sent_attempts.insert(action_key.clone());
                 SendOutcome::Sent { action_key }
             }
@@ -268,5 +309,33 @@ impl TestDriver {
             self.funds.occupied().is_ok(),
             "预算占用可计算，转换不重复累计"
         );
+        // 数量/成本守恒：已反映在余额扣减中的现金不得超过可结算成本，占用额非负。
+        for (sid, cost) in &self.funds.strategy_costs {
+            let reflected = self
+                .funds
+                .reflected_costs
+                .get(sid)
+                .map(|v| v.get())
+                .unwrap_or(Decimal::ZERO);
+            assert!(
+                reflected <= cost.get(),
+                "已反映现金扣减不得超过可结算成本: {sid:?}"
+            );
+        }
+        assert!(
+            self.funds
+                .occupied()
+                .map(|v| v.get() >= Decimal::ZERO)
+                .unwrap_or(false),
+            "预算占用非负"
+        );
+        // 保护资产隔离：利润囤币与退出管理持币非负，不被网格卖单消耗成负数。
+        for strategy in self.state.strategies.values() {
+            assert!(
+                strategy.protected.retained_profit.get() >= Decimal::ZERO
+                    && strategy.protected.exited_managed.get() >= Decimal::ZERO,
+                "保护资产非负且来源隔离"
+            );
+        }
     }
 }

@@ -212,3 +212,25 @@ fn concurrent_external_debit_never_makes_available_negative() {
         Err(grid_core::model::CoreError::RuleViolation(_))
     ));
 }
+
+#[test]
+fn reflected_cost_stays_releasable_without_double_occupancy() {
+    let mut f = AccountFunds::new(amt("150"), 1).unwrap();
+    reserve(&mut f, "r1", "A", "100").unwrap();
+    assert_eq!(
+        f.observe_balance(amt("50"), 2, &[rid("r1")]).unwrap(),
+        BalanceObservation::Applied
+    );
+    f.to_cost(&rid("r1")).unwrap();
+    assert_eq!(
+        f.occupied().unwrap().get(),
+        d("0"),
+        "锁款已反映，不再重复占用"
+    );
+    f.release_cost(&sid("A"), amt("30")).unwrap();
+    assert_eq!(f.occupied().unwrap().get(), d("0"));
+    assert!(
+        f.release_cost(&sid("A"), amt("1000")).is_err(),
+        "超额释放仍被拒绝"
+    );
+}

@@ -38,6 +38,8 @@ pub struct AccountFunds {
     pub reservations: BTreeMap<ReservationId, Reservation>,
     /// 未闭环批次的成本占用（按策略）。
     pub strategy_costs: BTreeMap<StrategyId, QuoteAmount>,
+    /// 已反映在交易所 free 扣减中的现金成本；保留可结算成本但不重复占用。
+    pub reflected_costs: BTreeMap<StrategyId, QuoteAmount>,
     /// 利润囤币单独展示，不计入未闭环本金。
     pub retained_profit: BaseQty,
     /// 卖出来源预占（基础币），与计价币预占分开。
@@ -59,6 +61,7 @@ impl AccountFunds {
             version,
             reservations: BTreeMap::new(),
             strategy_costs: BTreeMap::new(),
+            reflected_costs: BTreeMap::new(),
             retained_profit: BaseQty::new(Decimal::ZERO)?,
             source_reserved: BaseQty::new(Decimal::ZERO)?,
             third_fee_reserve: QuoteAmount::new(Decimal::ZERO)?,
@@ -73,8 +76,18 @@ impl AccountFunds {
                 total = ov(total.checked_add(reservation.amount.get()))?;
             }
         }
-        for cost in self.strategy_costs.values() {
-            total = ov(total.checked_add(cost.get()))?;
+        for (sid, cost) in &self.strategy_costs {
+            let reflected = self
+                .reflected_costs
+                .get(sid)
+                .map(|value| value.get())
+                .unwrap_or(Decimal::ZERO);
+            let net = cost
+                .get()
+                .checked_sub(reflected)
+                .unwrap_or(Decimal::ZERO)
+                .max(Decimal::ZERO);
+            total = ov(total.checked_add(net))?;
         }
         Ok(QuoteAmount::new(total)?)
     }
@@ -141,23 +154,33 @@ impl AccountFunds {
     }
 
     /// 成交 → 预占转为该策略未闭环成本；总占用不变，不两边同时计入。
+    /// 锁款已反映在交易所 free 时，成本记录仍保留（供 release_cost 结算），
+    /// 但把该额标记为「已反映」，由 occupied() 扣除，避免 free 与占用双重扣减。
     pub fn to_cost(&mut self, id: &ReservationId) -> Result<(), CoreError> {
         let reservation = self
             .reservations
             .remove(id)
             .ok_or_else(|| CoreError::StateConflict("reservation not found".to_owned()))?;
-        // 锁款已反映在交易所 free 中时不再计入本地占用，避免 free 下调与占用二次扣减。
-        if reservation.state == ReservationState::Reflected {
-            return Ok(());
-        }
+        let reflected = reservation.state == ReservationState::Reflected;
+        let sid = reservation.strategy_id.clone();
         let current = self
             .strategy_costs
-            .get(&reservation.strategy_id)
+            .get(&sid)
             .map(|value| value.get())
             .unwrap_or(Decimal::ZERO);
         let next = ov(current.checked_add(reservation.amount.get()))?;
         self.strategy_costs
-            .insert(reservation.strategy_id, QuoteAmount::new(next)?);
+            .insert(sid.clone(), QuoteAmount::new(next)?);
+        if reflected {
+            let current_reflected = self
+                .reflected_costs
+                .get(&sid)
+                .map(|value| value.get())
+                .unwrap_or(Decimal::ZERO);
+            let next_reflected = ov(current_reflected.checked_add(reservation.amount.get()))?;
+            self.reflected_costs
+                .insert(sid, QuoteAmount::new(next_reflected)?);
+        }
         Ok(())
     }
 
@@ -180,9 +203,15 @@ impl AccountFunds {
         let next = ov(current.checked_sub(amount.get()))?;
         if next == Decimal::ZERO {
             self.strategy_costs.remove(strategy_id);
+            self.reflected_costs.remove(strategy_id);
         } else {
             self.strategy_costs
                 .insert(strategy_id.clone(), QuoteAmount::new(next)?);
+            if let Some(reflected) = self.reflected_costs.get_mut(strategy_id)
+                && reflected.get() > next
+            {
+                *reflected = QuoteAmount::new(next)?;
+            }
         }
         Ok(())
     }
