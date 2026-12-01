@@ -1,0 +1,45 @@
+//! 存储层结构化错误：区分 IO、损坏、校验、序号、版本与缺失快照。
+
+use std::fmt;
+
+/// 账本 / 快照读写失败的分类，供调用方决定拒绝、隔离或重试，不靠字符串匹配。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StoreError {
+    /// 文件 IO 失败（带操作上下文）。
+    Io(String),
+    /// 一条完整日志行无法解析，或字段缺失 / 非 UTF-8。
+    InvalidRecord(String),
+    /// 日志行校验和与锁定字段不一致。
+    ChecksumMismatch { seq: u64 },
+    /// 日志序号不连续。
+    SequenceGap { expected: u64, found: u64 },
+    /// 序号自增溢出。
+    SequenceOverflow,
+    /// 未知 schema 版本，拒绝写入 / 回放，不自动迁移或跳过。
+    UnknownSchemaVersion { version: u32 },
+    /// 当前与上一快照都不存在；不得当作空账户。
+    MissingSnapshot,
+    /// 快照解析或校验失败。
+    SnapshotCorrupt(String),
+}
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(s) => write!(f, "store io error: {s}"),
+            Self::InvalidRecord(s) => write!(f, "invalid record: {s}"),
+            Self::ChecksumMismatch { seq } => write!(f, "checksum mismatch at seq {seq}"),
+            Self::SequenceGap { expected, found } => {
+                write!(f, "sequence gap: expected {expected}, found {found}")
+            }
+            Self::SequenceOverflow => write!(f, "sequence number overflow"),
+            Self::UnknownSchemaVersion { version } => {
+                write!(f, "unknown schema version {version}")
+            }
+            Self::MissingSnapshot => write!(f, "no current or previous snapshot available"),
+            Self::SnapshotCorrupt(s) => write!(f, "snapshot corrupt: {s}"),
+        }
+    }
+}
+
+impl std::error::Error for StoreError {}
