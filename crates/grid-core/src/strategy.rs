@@ -1847,7 +1847,31 @@ fn replenish(
         if rt.emitted_actions.contains(&akey) {
             continue;
         }
-        if rt.rules.is_none() {
+        let rules = match &rt.rules {
+            Some(r) => r.clone(),
+            None => {
+                emit(
+                    events,
+                    event_id,
+                    &akey,
+                    DomainEventKind::Waiting(WaitReason::Rules),
+                );
+                rt.pending_gap = rt.pending_gap.saturating_add(1);
+                continue;
+            }
+        };
+        let order_qty = buy_qty_for_price(rt, price)?;
+        // 数量按步长对齐后可能为 0 或违反静态规则；此时保留缺口、给出等待原因，
+        // 不输出非法买单，也不占用该格的去重标记（规则修复后可重新补买）。
+        let notional = price.get().checked_mul(order_qty.get());
+        let legal = order_qty.get() > Decimal::ZERO
+            && order_qty.get() >= rules.min_qty.get()
+            && order_qty.get() <= rules.max_qty.get()
+            && notional.is_some_and(|n| {
+                n >= rules.min_quote_amount.get() && n <= rules.max_quote_amount.get()
+            });
+        if !legal {
+            rt.pending_gap = rt.pending_gap.saturating_add(1);
             emit(
                 events,
                 event_id,
@@ -1856,7 +1880,6 @@ fn replenish(
             );
             continue;
         }
-        let order_qty = buy_qty_for_price(rt, price)?;
         let cid = next_client_id(rt, "buy", &g);
         rt.emitted_actions.insert(akey.clone());
         rt.cells.entry(g.clone()).or_insert_with(|| GridCell {

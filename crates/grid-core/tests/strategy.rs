@@ -16,8 +16,9 @@ use grid_core::model::ids::{
 };
 use grid_core::model::market::{BookSnapshot, InstrumentRules};
 use grid_core::model::order::{OrderSide, StatusObservation};
-use grid_core::model::state::{AccountState, OrderStatus};
+use grid_core::model::state::{AccountState, OrderStatus, WaitReason};
 use grid_core::strategy::{Transition, decide};
+use rust_decimal::Decimal;
 use support::*;
 
 const PRICES: [&str; 9] = [
@@ -1265,5 +1266,104 @@ fn recheck_fixed_budget_is_not_rounded_notional() {
         q,
         qty("50"),
         "configured quote budget must survive initial quantity rounding"
+    );
+}
+
+// ---------------------------------------------------------------- 审查修复：补买数量合法性
+
+#[test]
+fn replenishment_does_not_place_zero_quantity_buy() {
+    let mut rules = test_rules();
+    rules.qty_step = qty("1"); // 大步长：99 / 960 对齐后为 0
+    let start = InputEvent::Start {
+        rules,
+        grid_quote_amount: "99".parse().unwrap(),
+        event_id: ev("ev-start"),
+        strategy: strat(),
+        run_id: run(),
+        instrument: instrument("BTC"),
+        prices: prices(),
+        initial_buy_levels: 3,
+        buy_points: vec![
+            BuyPoint {
+                price: px("990"),
+                qty: qty("0.1"),
+                client_order_id: "buy-990".to_owned(),
+            },
+            BuyPoint {
+                price: px("980"),
+                qty: qty("0.1"),
+                client_order_id: "buy-980".to_owned(),
+            },
+            BuyPoint {
+                price: px("970"),
+                qty: qty("0.1"),
+                client_order_id: "buy-970".to_owned(),
+            },
+        ],
+    };
+    let s = apply(&base(), &start).next;
+    let t = apply(
+        &s,
+        &order_obs("f1", "buy-990", "990", OrderStatus::Filled, Some("0.1")),
+    );
+    let zero_qty_orders: Vec<_> = t
+        .actions
+        .iter()
+        .filter(|a| {
+            matches!(
+                a,
+                ExternalAction::PlaceMakerOrder {
+                    side: OrderSide::Buy,
+                    qty,
+                    ..
+                } if qty.get() == Decimal::ZERO
+            )
+        })
+        .collect();
+    assert!(
+        zero_qty_orders.is_empty(),
+        "不得输出 0 数量的买单动作: {zero_qty_orders:?}"
+    );
+    let rt = &t.next.strategies.get(&strat()).unwrap().runtime;
+    assert!(
+        !rt.pending_buys
+            .values()
+            .any(|p| p.qty.get() == Decimal::ZERO),
+        "不得留下 0 数量的待提交占位"
+    );
+    assert!(
+        t.events
+            .iter()
+            .any(|e| e.kind == DomainEventKind::Waiting(WaitReason::Rules)),
+        "规则不满足时应给出等待原因，而不是静默挂单"
+    );
+    assert!(rt.pending_gap > 0, "规则不满足应保留缺口而非记为已补齐");
+
+    // 规则修复后可重新补买：之前的失败不能占用去重标记。
+    // Rules 事件本身会触发一轮补买（dispatch 中 plan.run = true）。
+    let fixed = apply(
+        &t.next,
+        &InputEvent::Environment {
+            event_id: ev("rules-fixed"),
+            strategy: strat(),
+            change: EnvironmentChange::Rules(test_rules()),
+        },
+    );
+    let restored: Vec<_> = fixed
+        .actions
+        .iter()
+        .filter_map(|a| match a {
+            ExternalAction::PlaceMakerOrder {
+                side: OrderSide::Buy,
+                qty,
+                ..
+            } => Some(*qty),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !restored.is_empty() && restored.iter().all(|q| q.get() > Decimal::ZERO),
+        "规则修复后应重新输出合法数量的补买: {restored:?}"
     );
 }

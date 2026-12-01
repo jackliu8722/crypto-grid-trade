@@ -297,6 +297,15 @@ pub fn check_static_profit(input: &StaticCheckInput) -> Result<StaticVerdict, Co
         .map_err(|error| {
             CoreError::RuleViolation(format!("{grid_id}: sell estimate failed: {error}"))
         })?;
+        // 数量步长可能把计划卖量压到 0；此时净盈余只是按卖价估值的账面数，
+        // 该格实际挂不出卖单，必须拒绝配置而不是放行。
+        if estimate.planned_sell.get() <= Decimal::ZERO
+            || estimate.planned_sell.get() < input.rules.min_qty.get()
+        {
+            return Err(CoreError::RuleViolation(format!(
+                "{grid_id}: planned sell quantity is zero or below minimum quantity"
+            )));
+        }
         if estimate.estimated_net.get() <= Decimal::ZERO {
             return Err(CoreError::RuleViolation(format!(
                 "{grid_id}: non-positive estimated surplus"
