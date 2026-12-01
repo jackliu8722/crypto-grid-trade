@@ -4,15 +4,19 @@
 //! 不复用 `DomainEvent` 的 Serde 形状；`state_json` 与动作内容作为带
 //! `schema_version` 的不透明负载，由运行时负责解释。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use grid_core::model::event::{ControlCommand, DomainEvent, ExternalAction, InputEvent};
+use grid_core::model::event::{
+    ActionKey, ActionKind, ControlCommand, DomainEvent, ExternalAction, InputEvent,
+};
+use grid_core::model::ids::{GridId, InstrumentId, OrderKey, RoundId, RunId, StrategyId};
 use grid_core::model::state::AccountState;
 use grid_core::strategy::Transition;
 use grid_store::Recovered;
 use serde::{Deserialize, Serialize};
 
 use crate::error::RuntimeError;
+use crate::recovery::recovery_queries_from_state;
 
 /// 一条账本记录的 `payload_json`：一个批次事件数组。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,35 +159,86 @@ pub fn recover_state(recovered: &Recovered) -> Result<Option<AccountState>, Runt
     }
 }
 
-/// 快照之后仍未收到回执的计划动作，供恢复时补查询/补调度（契约 A5 / §8.3）。
-pub fn unresolved_actions(recovered: &Recovered) -> Result<Vec<ExternalAction>, RuntimeError> {
-    let mut planned: Vec<(String, ExternalAction)> = Vec::new();
+fn recovery_query_key() -> ActionKey {
+    ActionKey {
+        run_id: RunId::new("recovery"),
+        grid_id: GridId::new("g-recovery"),
+        round_id: RoundId::new("r-recovery"),
+        action: ActionKind::Query,
+    }
+}
+
+/// 恢复查询集合：合并日志中未回执的计划动作与**完整账户状态**重建的未决请求，
+/// 全部按实际提交身份（`client_order_id`）去重（契约 A5 / §8.3）。
+///
+/// - #3：回执按 `OrderKey.client_order_id` 消解，不按可复用的 `ActionKey`；
+///   同业务键的新客户端 ID 重试不会被旧回执误消解。
+/// - #2：快照只保存 `AccountState`，快照之后的日志可能为空；因此
+///   `pending_buys`、活动买单、未闭环轮次与撤改旧代次都从状态重建。
+pub fn unresolved_actions(
+    recovered: &Recovered,
+    state: &AccountState,
+) -> Result<Vec<ExternalAction>, RuntimeError> {
     let mut resolved: BTreeSet<String> = BTreeSet::new();
+    let mut pending: BTreeMap<String, InstrumentId> = BTreeMap::new();
+
     for record in &recovered.records {
         let batch = PersistedBatch::decode(&record.payload_json)?;
+        let mut batch_strategy: Option<StrategyId> = None;
+        for event in &batch.events {
+            if let PersistedEvent::Intent { strategy, .. } = event {
+                batch_strategy = Some(StrategyId::new(strategy.clone()));
+            }
+        }
+        let default_instrument = batch_strategy
+            .as_ref()
+            .and_then(|sid| state.strategies.get(sid))
+            .map(|s| s.instrument.clone())
+            .or_else(|| {
+                state
+                    .strategies
+                    .values()
+                    .next()
+                    .map(|s| s.instrument.clone())
+            });
         for event in &batch.events {
             match event {
                 PersistedEvent::PlannedAction {
-                    action_key,
-                    action_json,
+                    client_order_id: Some(cid),
                     ..
                 } => {
-                    let action: ExternalAction =
-                        serde_json::from_str(action_json).map_err(|e| {
-                            RuntimeError::Recovery(format!("decode planned action: {e}"))
-                        })?;
-                    planned.push((action_key.clone(), action));
+                    if let Some(instrument) = default_instrument.clone() {
+                        pending.insert(cid.clone(), instrument);
+                    }
                 }
-                PersistedEvent::ActionResolved { action_key, .. } => {
-                    resolved.insert(action_key.clone());
+                PersistedEvent::ActionResolved { order_key_json, .. } => {
+                    let key: OrderKey = serde_json::from_str(order_key_json).map_err(|e| {
+                        RuntimeError::Recovery(format!("decode resolved order key: {e}"))
+                    })?;
+                    resolved.insert(key.client_order_id);
                 }
                 _ => {}
             }
         }
     }
-    Ok(planned
+
+    // 从完整状态重建，覆盖快照之后的空白日志（#2）。
+    for (sid, strategy_state) in &state.strategies {
+        for action in recovery_queries_from_state(state, sid, &strategy_state.instrument) {
+            if let ExternalAction::QueryOrder { key, .. } = &action {
+                pending
+                    .entry(key.client_order_id.clone())
+                    .or_insert_with(|| key.instrument.clone());
+            }
+        }
+    }
+
+    Ok(pending
         .into_iter()
-        .filter(|(key, _)| !resolved.contains(key))
-        .map(|(_, action)| action)
+        .filter(|(cid, _)| !resolved.contains(cid))
+        .map(|(cid, instrument)| ExternalAction::QueryOrder {
+            action_key: recovery_query_key(),
+            key: OrderKey::new(state.account.clone(), instrument, cid, None),
+        })
         .collect())
 }

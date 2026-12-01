@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use exchange_api::{
-    AdapterEvent, AdapterEventStream, BalanceSnapshot, QueryObservation, SubmitObservation,
+    AdapterEvent, AdapterEventStream, BalanceSnapshot, OrderSnapshot, QueryObservation,
+    SubmitObservation,
 };
 use grid_core::model::amount::{BaseQty, Price, QuoteAmount};
 use grid_core::model::event::{
@@ -155,11 +156,21 @@ fn health_stream(n: usize) -> AdapterEventStream {
     )
 }
 
+/// 已核实的终态查单回执（NotFound 会保持隔离、禁止 RecoverComplete）。
+fn verified_canceled() -> QueryObservation {
+    QueryObservation::Found(OrderSnapshot {
+        key: order_key("buy-920"),
+        status: OrderStatus::Canceled,
+        filled_qty: qty("0"),
+        cumulative_quote: quote("0"),
+    })
+}
+
 /// 为一次成功恢复准备充足的确定性响应，避免队列耗尽造成误判。
 fn prime_recovery(adapter: &MockAdapter) {
     adapter.push_subscription(Ok(health_stream(2)));
     for _ in 0..24 {
-        adapter.push_query(Ok(QueryObservation::NotFound));
+        adapter.push_query(Ok(verified_canceled()));
         adapter.push_fills(Ok(exchange_api::FillPage {
             fills: Vec::new(),
             next_cursor: None,
@@ -167,6 +178,19 @@ fn prime_recovery(adapter: &MockAdapter) {
         }));
     }
     adapter.push_balances(Ok(balances()));
+}
+
+fn book_input(id: &str, ms: u64) -> InputEvent {
+    InputEvent::Environment {
+        event_id: EventId::new(id),
+        strategy: strategy(),
+        change: EnvironmentChange::Book(grid_core::model::market::BookSnapshot {
+            instrument: instrument(),
+            best_bid: px("919"),
+            best_ask: px("921"),
+            received_at: TimestampMillis(ms),
+        }),
+    }
 }
 
 fn assert_conserved(state: &AccountState) {
@@ -252,6 +276,7 @@ fn w3_accepted_response_not_committed_keeps_old_identity_unresolved() {
     {
         let (mut coord, _) = Coordinator::open(config(&dir)).unwrap();
         coord.submit(start_input()).unwrap().unwrap();
+        coord.submit(book_input("ev-book", 1_000)).unwrap();
         let item = match coord.dispatch_next() {
             DispatchOutcome::Ready(item) => *item,
             other => panic!("expected ready action, got {other:?}"),
@@ -266,7 +291,7 @@ fn w3_accepted_response_not_committed_keeps_old_identity_unresolved() {
         adapter.push_submit(Ok(SubmitObservation::Accepted { key: real }));
         let runner = TaskRunner::new(8).unwrap();
         let events = runner
-            .run(&adapter, &account(), &instrument(), &[item], 1_000)
+            .run_strict(&adapter, &account(), &instrument(), &[item], 1_000)
             .unwrap();
         // 交易所已接受，但回执提交失败，未落账。
         coord.set_commit_fault(CommitFault::FailAppend);
@@ -277,8 +302,8 @@ fn w3_accepted_response_not_committed_keeps_old_identity_unresolved() {
     }
     let (coord, report) = Coordinator::open(config(&dir)).unwrap();
     assert_eq!(
-        report.replayed_records, 1,
-        "only the Start batch was committed"
+        report.replayed_records, 2,
+        "only Start + verified book were committed; the accepted receipt was not"
     );
     assert_eq!(coord.recovered_unresolved().len(), 3);
     assert_conserved(coord.state());
@@ -338,6 +363,7 @@ fn w5_unknown_in_flight_request_is_queried_on_restart() {
     {
         let (mut coord, _) = Coordinator::open(config(&dir)).unwrap();
         coord.submit(start_input()).unwrap().unwrap();
+        coord.submit(book_input("ev-book", 1_000)).unwrap();
         let item = match coord.dispatch_next() {
             DispatchOutcome::Ready(item) => *item,
             other => panic!("expected ready action, got {other:?}"),
@@ -348,7 +374,7 @@ fn w5_unknown_in_flight_request_is_queried_on_restart() {
         }));
         let runner = TaskRunner::new(8).unwrap();
         let events = runner
-            .run(&adapter, &account(), &instrument(), &[item], 1_000)
+            .run_strict(&adapter, &account(), &instrument(), &[item], 1_000)
             .unwrap();
         coord.submit(events[0].clone()).unwrap();
         state_before = coord.state().clone();

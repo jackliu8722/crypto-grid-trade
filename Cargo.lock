@@ -163,6 +163,7 @@ dependencies = [
  "exchange-api",
  "grid-core",
  "grid-store",
+ "rust_decimal",
  "serde",
  "serde_json",
  "tokio",

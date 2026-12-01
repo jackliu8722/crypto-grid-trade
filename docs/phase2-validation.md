@@ -21,7 +21,7 @@
 | 命令 | 结果 |
 | --- | --- |
 | `cargo fmt --all -- --check` | 退出码 0，无差异 |
-| `cargo test --workspace --locked --offline` | 退出码 0；276 passed / 0 failed |
+| `cargo test --workspace --locked --offline` | 退出码 0；292 passed / 0 failed |
 | `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` | 退出码 0，无 warning / error |
 | `cargo build --workspace --locked --offline` | 退出码 0 |
 | `cargo +1.89.0 check --workspace --all-targets --locked --offline` | 退出码 0 |
@@ -33,7 +33,7 @@
 
 ## 3. 测试清单
 
-数量来自最终整仓测试实际输出与 `cargo test --workspace --locked --offline -- --list`（276 项一致）。时间、标识、成交与 Adapter 响应全部显式注入，不用 `sleep`、真实凭证或交易所。
+数量来自最终整仓测试实际输出与 `cargo test --workspace --locked --offline -- --list`（292 项一致）。时间、标识、成交与 Adapter 响应全部显式注入，不用 `sleep`、真实凭证或交易所。
 
 | 测试文件（均位于 crates/ 下） | 数量 | 阶段 |
 | --- | --- | --- |
@@ -50,13 +50,14 @@
 | `exchange-api/tests/adapter_contract.rs` | 13 | 第一阶段 |
 | `exchange-api/tests/closed_loop.rs` | 32 | 第一阶段 |
 | `grid-store/tests/store.rs` | 15 | Task 1 |
-| `grid-store/tests/locks_rotation_recovery.rs` | 15 | Task 2 |
+| `grid-store/tests/locks_rotation_recovery.rs` | 18 | Task 2 / 契约回归 |
 | `grid-runtime/tests/commit_gate.rs` | 14 | Task 3 / 审阅回归 |
 | `grid-runtime/tests/recovery.rs` | 17 | Task 4 / Task 5 / 审阅回归 |
 | `grid-runtime/tests/crash_windows.rs` | 10 | Task 5 |
-| **合计** | **276** | |
+| `grid-runtime/tests/contract_regressions.rs` | 13 | 14 项契约缺陷回归 |
+| **合计** | **292** | |
 
-另有各 crate 的 lib / doc-test，各 0 项。较第一阶段基线（205 项）新增 71 项，未删除或放宽任何既有断言；未改动 `grid-core`/`exchange-api` 公共接口。Task 5 编写崩溃窗口证据时发现「重启后未决计划动作未纳入查询」缺口，已补 `restart_queries_unresolved_planned_actions_by_original_client_id` 失败优先回归；合并前独立审阅又发现两处确定性缺陷并各补一项失败优先回归（见 §9）。
+另有各 crate 的 lib / doc-test，各 0 项。较第一阶段基线（205 项）新增 87 项，未删除或放宽任何既有断言；未改动 `grid-core`/`exchange-api` 公共接口。Task 5 编写崩溃窗口证据时发现「重启后未决计划动作未纳入查询」缺口，已补 `restart_queries_unresolved_planned_actions_by_original_client_id` 失败优先回归；合并前独立审阅又发现两处确定性缺陷并各补一项失败优先回归（见 §9）；用户随后提出的 14 项契约缺陷逐项复现并修复后，新增 `contract_regressions.rs` 13 项回归（见 §10）。
 
 ## 4. 崩溃窗口与重启证据（Task 5）
 
@@ -115,7 +116,7 @@
 
 ## 8. Git / PR 状态
 
-Task 1–6 的本地提交与合并前独立审阅的 2 个修复提交均位于 `feat/task1-grid-store-journal`；阶段 2 计划、设计补遗与验收记录均已纳入版本控制，仅在本分支。无 push、无 PR、无合并、无部署。合并须按 AGENTS.md §7 单独授权并满足目标仓库检查。
+Task 1–6、合并前独立审阅修复、以及用户提出的 14 项契约缺陷修复均以本地提交位于 `feat/task1-grid-store-journal`；阶段 2 计划、设计补遗与验收记录均已纳入版本控制，仅在本分支。无 push、无 PR、无合并、无部署。合并须按 AGENTS.md §7 单独授权并满足目标仓库检查。
 
 ## 9. 合并前独立审阅（只读复核 + 已修缺陷）
 
@@ -133,3 +134,28 @@ Task 1–6 的本地提交与合并前独立审阅的 2 个修复提交均位于
 | 🟢 Low | `TaskRunner` 的 `attempt_id` 与 `event_id` 共用计数后缀，仅用于标识 | 无正确性影响；不修改 |
 
 审阅后全套验证重新执行：fmt / 276 项测试 / clippy `-D warnings` / build / MSRV 1.89 / `git diff --check` 全部退出码 0；生产路径无 `unwrap`/`expect`/`panic!`/`#[allow]`。`docs` 未因审阅改动业务规则或公共接口。
+
+## 10. 用户提出的 14 项契约缺陷（已全部修复）
+
+用户逐项列出 14 项问题并要求核查。核查方法：重新读取 7 个相关源文件当前内容，并在 `/tmp` 独立 crate（path 依赖工作区 4 个 crate，复用仓库 `MockAdapter`）复现行为断言，**未修改仓库**。`umask 022` 下 14 项全部 `Confirmed`（直接检查源码 + 探针观察）。随后用户授权「就在当前分支修」，按依赖关系分组实施。
+
+| 编号 | 修复要点 | 回归（均在 `contract_regressions.rs` / grid-store 测试） |
+| --- | --- | --- |
+| #1 | `TaskRunner::run` 事件身份改为「调用方注入的持久化 namespace + 实例单调递增执行号 + 动作序号」，去掉每次 run 重置的局部计数器；`Coordinator::allocate_event_tag()` 以账本 `last_seq` 为命名空间起点 | `r1_execution_ids_are_unique_across_batches` |
+| #12 | `run()` 返回 `RunOutcome { events, failed }`，逐动作独立交付；后续失败不丢弃前序成功回执；`run_strict()` 保留严格模式 | `r12_partial_batch_keeps_earlier_successes` |
+| #2 | `unresolved_actions(recovered, state)` 合并日志未决与**完整 `AccountState` 重建**（`pending_buys` / `cells[].buy` / `sell_key` / `sell_attempts`），快照后日志为空也能恢复；`recovery_queries_from_state` 在恢复流程中同样合并 | `r2_snapshot_rebuilds_pending_buys_as_recovery_queries` |
+| #3 | 计划与回执按 `OrderKey.client_order_id` 配对消解，不再按可复用的 `ActionKey`；同业务键的新客户端 ID 重试不再被旧回执误消解 | `r3_old_receipt_does_not_suppress_new_client_id_retry` |
+| #4 | 私有流事件实际映射为 `InputEvent` 并提交核心（Book/Order/Fill/Balance），按成交身份去重；`Health(false)` 直接阻止放行 | `r4_stream_facts_are_merged_and_disconnect_blocks_release` |
+| #5 | 逐项统计 `StillNotFound`、非终态观察、未知撤单与 `pending_buys`；有未知请求禁止 `RecoverComplete` | `r5_not_found_requests_block_recovery_completion` |
+| #6 | `Coordinator::open` 对已有策略运行记录置 `recovery_barrier`；`pre_send_check` 在屏障下返回 `PrivateStreamUnverified`；仅核实完成后 `clear_recovery_barrier()` | `r6_restart_sets_recovery_barrier_until_verified` |
+| #7 | 从已持久化状态重建所有策略的累计计价币占用，`used + notional > strategy_budget` 即拒绝；不再用单笔比较 | `r7_cumulative_notional_is_bounded_by_strategy_budget` |
+| #8 | `recover()` 以跨段连续游标遍历全部有效记录；无快照时首段必须从 1 开始、段名首序号必须等于段内首条记录 seq、空段只允许接续链的最后一段；缺失历史返回 `MissingHistory` | `missing_opening_history_is_error_protected` |
+| #9 | 永久失效动作（`Lifecycle`）直接清除不压回队首；暂时等待动作移入独立 `waiting_actions`，由 `retry_waiting()` 显式重试 | `r9_invalid_actions_do_not_block_cancel_forever` |
+| #10 | 发送前核对 `manual_invalidated`、实际 `client_order_id` 是否仍在 `pending_buys` / `cells[].buy` 中 | `r10_manually_invalidated_intent_is_not_resent` |
+| #11 | 新买/卖/替换必须存在已验证 `book_at_ms` 与 `rules`，且盘口与动作年龄都在有效期内；查询/撤单不受旧报价阻塞 | `r11_missing_verified_book_blocks_new_buy`、`pre_send_check_blocks_stale_book_after_time_advance` |
+| #13 | `Stopping` 恢复走独立分支（仅查询/撤单/记账），核实无未知请求后发 `StopProgress` 进入 `Stopped` | `r13_stopping_restart_completes_stop_verification` |
+| #14 | `create_private_file()` 统一以 0600 创建并校正日志段/快照/隔离/锁文件；`verify_permissions()` 检查已有目录 0700、文件 0600；新增 `StoreError::Permission` | `all_state_files_are_created_0600`、`loose_existing_state_file_permissions_are_rejected` |
+
+实现偏差说明：#7 的累计占用从已持久化 `AccountState` 重建（等价于来源/成本/预占的快照），未新增独立的 `AccountFunds` 持久化字段，避免未经方案批准改动磁盘格式；#1 的执行身份以持久化账本序号为命名空间（非随机源、非墙上时钟），符合契约 A4/D3。既有测试随行为变更同步（注入已验证盘口、恢复 mock 改为核实终态），未删除或放宽断言。
+
+修复后全套验证重新执行：fmt / **292 项测试** / clippy `-D warnings` / build / MSRV 1.89 / `git diff --check` 全部退出码 0；生产路径无 `unwrap`/`expect`/`panic!`/`#[allow]`。

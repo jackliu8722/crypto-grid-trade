@@ -17,12 +17,30 @@ use grid_core::model::event::{
 use grid_core::model::ids::{AccountKey, AttemptId, InstrumentId, OrderKey};
 use grid_core::model::order::{FillObservation, StatusObservation};
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use crate::coordinator::QueuedAction;
 use crate::error::RuntimeError;
+
+/// 单个动作执行失败（脱敏诊断），不影响同批次其它动作的结果交付。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskFailure {
+    pub action_index: usize,
+    pub detail: String,
+}
+
+/// 一批动作的执行结果：已发生的外部事实全部保留，失败逐项记录。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunOutcome {
+    pub events: Vec<InputEvent>,
+    pub failed: Vec<TaskFailure>,
+}
 
 pub struct TaskRunner {
     runtime: tokio::runtime::Runtime,
     max_tasks: usize,
+    /// 跨 `run()` 累加，保证同一实例内不会因局部计数器重置产生重复身份。
+    execution_counter: AtomicU64,
 }
 
 impl TaskRunner {
@@ -35,11 +53,23 @@ impl TaskRunner {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .map_err(|e| RuntimeError::Config(format!("build current-thread executor: {e}")))?;
-        Ok(Self { runtime, max_tasks })
+        Ok(Self {
+            runtime,
+            max_tasks,
+            execution_counter: AtomicU64::new(0),
+        })
     }
 
     pub fn max_tasks(&self) -> usize {
         self.max_tasks
+    }
+
+    /// 分配一个跨批次、跨重启唯一的执行标识。
+    /// `namespace` 应来自持久化账本序号（由调用方注入），`execution_counter`
+    /// 保证同一实例内多次 `run()` 不重置。
+    pub fn allocate_tag(&self, namespace: &str) -> String {
+        let n = self.execution_counter.fetch_add(1, Ordering::Relaxed);
+        format!("{namespace}-{n}")
     }
 
     /// 在当前线程上解析一个 Adapter future；不在锁内等待，也不使用墙上时间。
@@ -49,8 +79,45 @@ impl TaskRunner {
             .map_err(|e| RuntimeError::Adapter(format!("{e:?}")))
     }
 
-    /// 顺序执行一批已提交动作，返回可重新进入协调器的输入事件。
+    /// 顺序执行一批已提交动作：逐动作交付结果，后续失败不丢弃前序成功回执。
+    /// `namespace` 必须由调用方从持久化账本序号注入，保证跨批次、跨重启唯一。
     pub fn run(
+        &self,
+        adapter: &dyn ExchangeAdapter,
+        account: &AccountKey,
+        instrument: &InstrumentId,
+        actions: &[QueuedAction],
+        namespace: &str,
+    ) -> Result<RunOutcome, RuntimeError> {
+        if actions.len() > self.max_tasks {
+            return Err(RuntimeError::QueueFull {
+                capacity: self.max_tasks,
+            });
+        }
+        // 批内唯一前缀：外部 namespace + 本实例单调递增执行号 + 动作序号。
+        let batch = self.execution_counter.fetch_add(1, Ordering::Relaxed);
+        let prefix = format!("{namespace}-x{batch}");
+        let mut outcome = RunOutcome {
+            events: Vec::new(),
+            failed: Vec::new(),
+        };
+        for (index, item) in actions.iter().enumerate() {
+            let tag = format!("{prefix}-a{index}");
+            let mut counter = 0u64;
+            match self.run_one(adapter, account, instrument, item, &tag, &mut counter) {
+                Ok(mut generated) => outcome.events.append(&mut generated),
+                Err(e) => outcome.failed.push(TaskFailure {
+                    action_index: index,
+                    detail: format!("{e}"),
+                }),
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// 严格模式：任一个动作失败即返回错误（测试与需要全成/全败的调用方使用）。
+    /// 内部仍使用跨批次唯一标识，避免局部计数器重置产生重复事件身份。
+    pub fn run_strict(
         &self,
         adapter: &dyn ExchangeAdapter,
         account: &AccountKey,
@@ -58,23 +125,19 @@ impl TaskRunner {
         actions: &[QueuedAction],
         now_ms: u64,
     ) -> Result<Vec<InputEvent>, RuntimeError> {
-        if actions.len() > self.max_tasks {
-            return Err(RuntimeError::QueueFull {
-                capacity: self.max_tasks,
-            });
+        let namespace = format!("strict-{now_ms}");
+        let outcome = self.run(adapter, account, instrument, actions, &namespace)?;
+        if let Some(failure) = outcome.failed.first() {
+            return Err(RuntimeError::Adapter(format!(
+                "action {} failed: {}",
+                failure.action_index, failure.detail
+            )));
         }
-        let mut out = Vec::new();
-        let mut counter = 0u64;
-        for item in actions {
-            let generated =
-                self.run_one(adapter, account, instrument, item, now_ms, &mut counter)?;
-            out.extend(generated);
-        }
-        Ok(out)
+        Ok(outcome.events)
     }
 
-    fn event_id(&self, now_ms: u64, counter: &mut u64) -> EventId {
-        let id = format!("adapter-{now_ms}-{counter}");
+    fn event_id(&self, tag: &str, counter: &mut u64) -> EventId {
+        let id = format!("{tag}-{counter}");
         *counter += 1;
         EventId::new(id)
     }
@@ -85,7 +148,7 @@ impl TaskRunner {
         account: &AccountKey,
         instrument: &InstrumentId,
         item: &QueuedAction,
-        now_ms: u64,
+        tag: &str,
         counter: &mut u64,
     ) -> Result<Vec<InputEvent>, RuntimeError> {
         let strategy = item.strategy.clone();
@@ -107,7 +170,7 @@ impl TaskRunner {
                 let prepared = PreparedOrder {
                     draft,
                     client_order_id: client_order_id.clone(),
-                    attempt_id: AttemptId::new(format!("att-{now_ms}-{}", *counter)),
+                    attempt_id: AttemptId::new(format!("att-{tag}-{}", *counter)),
                 };
                 let local_key = OrderKey::new(
                     account.clone(),
@@ -126,7 +189,7 @@ impl TaskRunner {
                     }
                 };
                 Ok(vec![InputEvent::Control {
-                    event_id: self.event_id(now_ms, counter),
+                    event_id: self.event_id(tag, counter),
                     strategy,
                     command: ControlCommand::ActionResult {
                         action_key: action_key.clone(),
@@ -139,7 +202,7 @@ impl TaskRunner {
                 let observation = self.resolve(adapter.query_order(key))?;
                 Ok(vec![match observation {
                     QueryObservation::Found(snapshot) => InputEvent::Observation {
-                        event_id: self.event_id(now_ms, counter),
+                        event_id: self.event_id(tag, counter),
                         strategy,
                         observation: Observation::Order(StatusObservation {
                             key: snapshot.key,
@@ -149,7 +212,7 @@ impl TaskRunner {
                         }),
                     },
                     QueryObservation::NotFound => InputEvent::Control {
-                        event_id: self.event_id(now_ms, counter),
+                        event_id: self.event_id(tag, counter),
                         strategy,
                         command: ControlCommand::ActionResult {
                             action_key: action_key.clone(),
@@ -166,7 +229,7 @@ impl TaskRunner {
                         key,
                         final_filled_qty,
                     } => InputEvent::Observation {
-                        event_id: self.event_id(now_ms, counter),
+                        event_id: self.event_id(tag, counter),
                         strategy,
                         observation: Observation::CancelOutcome {
                             order_key: key,
@@ -179,7 +242,7 @@ impl TaskRunner {
                         },
                     },
                     CancelObservation::NotFound => InputEvent::Control {
-                        event_id: self.event_id(now_ms, counter),
+                        event_id: self.event_id(tag, counter),
                         strategy,
                         command: ControlCommand::ActionResult {
                             action_key: action_key.clone(),
@@ -188,7 +251,7 @@ impl TaskRunner {
                         },
                     },
                     CancelObservation::OutcomeUnknown => InputEvent::Control {
-                        event_id: self.event_id(now_ms, counter),
+                        event_id: self.event_id(tag, counter),
                         strategy,
                         command: ControlCommand::ActionResult {
                             action_key: action_key.clone(),
@@ -229,7 +292,7 @@ impl TaskRunner {
                         }
                     };
                     events.push(InputEvent::Observation {
-                        event_id: self.event_id(now_ms, counter),
+                        event_id: self.event_id(tag, counter),
                         strategy: strategy.clone(),
                         observation: Observation::Fill(FillObservation {
                             fill_key: record.fill_key,
@@ -247,7 +310,7 @@ impl TaskRunner {
                     return Err(RuntimeError::Adapter("empty balance snapshot".to_owned()));
                 }
                 Ok(vec![InputEvent::Environment {
-                    event_id: self.event_id(now_ms, counter),
+                    event_id: self.event_id(tag, counter),
                     strategy,
                     change: EnvironmentChange::Balance,
                 }])

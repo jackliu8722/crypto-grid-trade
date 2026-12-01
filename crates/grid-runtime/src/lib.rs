@@ -18,5 +18,5 @@ pub use coordinator::{
 };
 pub use error::RuntimeError;
 pub use persist::{PersistedBatch, PersistedEvent, recover_state, unresolved_actions};
-pub use recovery::{RecoveryOutcome, recover_known_orders};
-pub use tasks::TaskRunner;
+pub use recovery::{RecoveryOutcome, recover_known_orders, recovery_queries_from_state};
+pub use tasks::{RunOutcome, TaskFailure, TaskRunner};

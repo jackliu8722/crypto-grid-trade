@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use grid_core::model::amount::{BaseQty, Price, QuoteAmount};
 use grid_core::model::event::{BuyPoint, EnvironmentChange, EventId, ExternalAction, InputEvent};
 use grid_core::model::ids::{InstrumentId, RunId, StrategyId, TimestampMillis};
-use grid_core::model::market::{InstrumentRules, MarketKind};
+use grid_core::model::market::{BookSnapshot, InstrumentRules, MarketKind};
 use grid_core::model::state::WaitReason;
 use grid_runtime::{
     CommitFault, Coordinator, DispatchOutcome, PersistedBatch, PersistedEvent, RuntimeConfig,
@@ -100,6 +100,19 @@ fn start_input() -> InputEvent {
                 client_order_id: "buy-940".to_owned(),
             },
         ],
+    }
+}
+
+fn book_input(id: &str, ms: u64) -> InputEvent {
+    InputEvent::Environment {
+        event_id: EventId::new(id),
+        strategy: strategy(),
+        change: EnvironmentChange::Book(BookSnapshot {
+            instrument: InstrumentId::new("BTC", "USDT", MarketKind::Spot),
+            best_bid: px("919"),
+            best_ask: px("921"),
+            received_at: TimestampMillis(ms),
+        }),
     }
 }
 
@@ -308,7 +321,9 @@ fn persisted_events_roundtrip_and_unresolved_actions() {
         let batch = PersistedBatch::decode(&recovered.records[0].payload_json).unwrap();
         assert_eq!(batch.encode().unwrap(), recovered.records[0].payload_json);
         assert_eq!(
-            grid_runtime::unresolved_actions(&recovered).unwrap().len(),
+            grid_runtime::unresolved_actions(&recovered, coord.state())
+                .unwrap()
+                .len(),
             receipt.actions.len()
         );
     }
@@ -355,6 +370,7 @@ fn pre_send_check_allows_valid_new_buy_within_budget() {
     let dir = TestDir::new("ready");
     let (mut coord, _) = Coordinator::open(config(&dir)).unwrap();
     coord.submit(start_input()).unwrap().unwrap();
+    coord.submit(book_input("ev-book", 1_000)).unwrap();
     let dispatched = coord.dispatch_next();
     assert!(matches!(dispatched, DispatchOutcome::Ready(_)));
     let DispatchOutcome::Ready(item) = dispatched else {
@@ -377,6 +393,7 @@ fn pre_send_check_blocks_new_buy_over_strategy_budget() {
     cfg.strategy_budget = quote("1");
     let (mut coord, _) = Coordinator::open(cfg).unwrap();
     coord.submit(start_input()).unwrap().unwrap();
+    coord.submit(book_input("ev-book", 1_000)).unwrap();
     assert_eq!(
         coord.dispatch_next(),
         DispatchOutcome::Blocked(WaitReason::Funds)
@@ -390,6 +407,7 @@ fn pre_send_check_blocks_stale_book_after_time_advance() {
     cfg.book_max_age_ms = 100;
     let (mut coord, _) = Coordinator::open(cfg).unwrap();
     coord.submit(start_input()).unwrap().unwrap();
+    coord.submit(book_input("ev-book", 1_000)).unwrap();
     coord.clock_mut().advance(500);
     assert_eq!(
         coord.dispatch_next(),

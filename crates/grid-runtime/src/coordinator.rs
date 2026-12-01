@@ -15,6 +15,7 @@ use grid_core::model::state::{AccountState, WaitReason};
 use grid_core::risk::{Permission, check_permission};
 use grid_core::strategy::decide;
 use grid_store::{DataLayout, Ledger, LedgerConfig};
+use rust_decimal::Decimal;
 
 use crate::clock::Clock;
 use crate::error::RuntimeError;
@@ -85,10 +86,16 @@ pub struct Coordinator {
     clock: Clock,
     event_queue: VecDeque<InputEvent>,
     pending_actions: VecDeque<QueuedAction>,
+    /// 暂时等待（资金、新鲜盘口等）的动作独立排队，不占据主队首（#9）。
+    waiting_actions: VecDeque<QueuedAction>,
     journal_barrier: bool,
     last_snapshot_ms: u64,
     recovered_unresolved: Vec<ExternalAction>,
     commit_fault: CommitFault,
+    /// 执行标识计数器；与持久化账本序号组合，避免跨批次/跨重启重复。
+    event_tag_counter: u64,
+    /// 已有运行记录时置位，完成已知订单恢复前禁止发送新交易动作（#6）。
+    recovery_barrier: bool,
 }
 
 impl Coordinator {
@@ -113,7 +120,8 @@ impl Coordinator {
                 strategies: BTreeMap::new(),
             },
         };
-        let unresolved = unresolved_actions(&recovered)?;
+        let unresolved = unresolved_actions(&recovered, &state)?;
+        let had_strategies = !state.strategies.is_empty();
         let report = RecoveryReport {
             had_snapshot: recovered.snapshot.is_some(),
             replayed_records: recovered.records.len(),
@@ -130,10 +138,15 @@ impl Coordinator {
                 clock: Clock::new(now),
                 event_queue: VecDeque::new(),
                 pending_actions: VecDeque::new(),
+                waiting_actions: VecDeque::new(),
                 journal_barrier: false,
                 last_snapshot_ms: now,
                 recovered_unresolved: unresolved,
                 commit_fault: CommitFault::None,
+                // 以持久化账本序号为起点，重启后不会与崩溃前的执行标识重合。
+                event_tag_counter: recovered.last_seq.unwrap_or(0),
+                // 已有策略运行记录 -> 必须先核实已知订单才能放行新动作。
+                recovery_barrier: had_strategies,
             },
             report,
         ))
@@ -255,7 +268,8 @@ impl Coordinator {
         }
     }
 
-    /// 发送前检查：账户级屏障、领域权限、运行代次、盘口有效期与策略资金上限。
+    /// 发送前检查：恢复屏障、账户级屏障、领域权限、运行代次、意图有效性、
+    /// 已验证盘口时间与规则、以及策略累计资金占用。
     pub fn dispatch_next(&mut self) -> DispatchOutcome {
         let Some(item) = self.pending_actions.pop_front() else {
             return DispatchOutcome::Idle;
@@ -263,13 +277,32 @@ impl Coordinator {
         match self.pre_send_check(&item) {
             Ok(()) => DispatchOutcome::Ready(Box::new(item)),
             Err(reason) => {
-                self.pending_actions.push_front(item);
+                if reason == WaitReason::Lifecycle {
+                    // 已失效任务（停止、代次变更、人工取消、意图消失）直接清除，
+                    // 不再压回队首，给撤单/查询留出调度机会（#9）。
+                } else {
+                    self.waiting_actions.push_back(item);
+                }
                 DispatchOutcome::Blocked(reason)
             }
         }
     }
 
+    /// 由显式事件/时间推进后重试暂时等待的动作，不造成忙循环。
+    pub fn retry_waiting(&mut self) {
+        while let Some(item) = self.waiting_actions.pop_front() {
+            self.pending_actions.push_back(item);
+        }
+    }
+
+    pub fn waiting_actions_len(&self) -> usize {
+        self.waiting_actions.len()
+    }
+
     fn pre_send_check(&self, item: &QueuedAction) -> Result<(), WaitReason> {
+        if self.recovery_barrier {
+            return Err(WaitReason::PrivateStreamUnverified);
+        }
         if self.journal_barrier {
             return Err(WaitReason::JournalFailure);
         }
@@ -280,17 +313,64 @@ impl Coordinator {
             Permission::Allowed => {}
             Permission::Waiting(reason) | Permission::Denied(reason) => return Err(reason),
         }
-        let generation_ok = self
+        let strategy_state = self
             .state
             .strategies
             .get(&item.strategy)
-            .is_some_and(|s| s.run_id == action_key.run_id);
-        if !generation_ok {
+            .ok_or(WaitReason::Lifecycle)?;
+        if strategy_state.run_id != action_key.run_id {
             return Err(WaitReason::Lifecycle);
         }
-        if self.clock.now_ms().saturating_sub(item.prepared_at_ms) > self.config.book_max_age_ms {
-            return Err(WaitReason::FreshBook);
+
+        // #10：发送前核对当前格、实际客户端 ID、人工取消与有效意图。
+        if let ExternalAction::PlaceMakerOrder {
+            client_order_id, ..
+        } = &item.action
+        {
+            if strategy_state
+                .runtime
+                .manual_invalidated
+                .contains(action_key)
+            {
+                return Err(WaitReason::Lifecycle);
+            }
+            let alive = strategy_state
+                .runtime
+                .pending_buys
+                .values()
+                .any(|p| p.client_order_id == *client_order_id)
+                || strategy_state.runtime.cells.values().any(|cell| {
+                    cell.buy
+                        .as_ref()
+                        .is_some_and(|buy| buy.key.client_order_id == *client_order_id)
+                });
+            if !alive {
+                return Err(WaitReason::Lifecycle);
+            }
         }
+
+        // #11：新买/卖/替换必须以已验证盘口与规则为准；查询、撤单不受旧报价阻塞。
+        if matches!(
+            action_key.action,
+            ActionKind::NewBuy | ActionKind::SourceSell | ActionKind::ReplaceSell
+        ) {
+            if strategy_state.runtime.rules.is_none() {
+                return Err(WaitReason::FreshBook);
+            }
+            let book_at = strategy_state
+                .runtime
+                .book_at_ms
+                .ok_or(WaitReason::FreshBook)?;
+            if self.clock.now_ms().saturating_sub(book_at) > self.config.book_max_age_ms {
+                return Err(WaitReason::FreshBook);
+            }
+            if self.clock.now_ms().saturating_sub(item.prepared_at_ms) > self.config.book_max_age_ms
+            {
+                return Err(WaitReason::FreshBook);
+            }
+        }
+
+        // #7：累计资金占用，不能用单笔比较替代策略预算。
         if action_key.action == ActionKind::NewBuy
             && let ExternalAction::PlaceMakerOrder { price, qty, .. } = &item.action
         {
@@ -298,11 +378,41 @@ impl Coordinator {
                 .get()
                 .checked_mul(qty.get())
                 .ok_or(WaitReason::Funds)?;
-            if notional > self.config.strategy_budget.get() {
+            let used = self.occupied_notional()?;
+            let total = used.checked_add(notional).ok_or(WaitReason::Funds)?;
+            if total > self.config.strategy_budget.get() {
                 return Err(WaitReason::Funds);
             }
         }
         Ok(())
+    }
+
+    /// 从已持久化状态重建所有策略的共享计价币占用（跨重启有效）。
+    fn occupied_notional(&self) -> Result<Decimal, WaitReason> {
+        let mut total = Decimal::ZERO;
+        for strategy_state in self.state.strategies.values() {
+            for pending in strategy_state.runtime.pending_buys.values() {
+                let amount = pending
+                    .price
+                    .get()
+                    .checked_mul(pending.qty.get())
+                    .ok_or(WaitReason::Funds)?;
+                total = total.checked_add(amount).ok_or(WaitReason::Funds)?;
+            }
+            for cell in strategy_state.runtime.cells.values() {
+                if let Some(buy) = &cell.buy
+                    && !buy.status.is_terminal()
+                {
+                    let amount = cell
+                        .price
+                        .get()
+                        .checked_mul(buy.planned_qty.get())
+                        .ok_or(WaitReason::Funds)?;
+                    total = total.checked_add(amount).ok_or(WaitReason::Funds)?;
+                }
+            }
+        }
+        Ok(total)
     }
 
     pub fn state(&self) -> &AccountState {
@@ -335,6 +445,24 @@ impl Coordinator {
 
     pub fn last_seq(&self) -> Option<u64> {
         self.ledger.last_seq()
+    }
+
+    /// 分配跨批次唯一执行标识：账本序号（持久化）+ 本实例递增计数。
+    /// 恢复流程每次 `submit` 都会推进账本序号，故后续标识必然不同。
+    pub fn allocate_event_tag(&mut self) -> String {
+        let seq = self.ledger.last_seq().unwrap_or(0);
+        let n = self.event_tag_counter;
+        self.event_tag_counter = self.event_tag_counter.saturating_add(1);
+        format!("e{seq}-{n}")
+    }
+
+    pub fn recovery_barrier(&self) -> bool {
+        self.recovery_barrier
+    }
+
+    /// 已知订单核实完成后解除恢复屏障；仅由恢复流程在逐项放行后调用。
+    pub fn clear_recovery_barrier(&mut self) {
+        self.recovery_barrier = false;
     }
 
     pub fn layout(&self) -> &DataLayout {

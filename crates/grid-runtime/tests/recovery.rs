@@ -203,7 +203,7 @@ fn submit_result_becomes_action_result_with_real_order_key() {
         maker_only: true,
     };
     let events = runner
-        .run(
+        .run_strict(
             &adapter,
             &account(),
             &instrument(),
@@ -240,7 +240,7 @@ fn query_found_becomes_order_observation() {
         key: order_key("buy-920"),
     };
     let events = runner
-        .run(
+        .run_strict(
             &adapter,
             &account(),
             &instrument(),
@@ -268,7 +268,7 @@ fn query_not_found_stays_isolated_without_new_id() {
         key: order_key("buy-920"),
     };
     let events = runner
-        .run(
+        .run_strict(
             &adapter,
             &account(),
             &instrument(),
@@ -301,7 +301,7 @@ fn cancel_result_marks_fees_incomplete() {
         key: order_key("buy-920"),
     };
     let events = runner
-        .run(
+        .run_strict(
             &adapter,
             &account(),
             &instrument(),
@@ -331,7 +331,7 @@ fn adapter_error_is_surfaced_not_faked() {
         key: order_key("buy-920"),
     };
     assert!(matches!(
-        runner.run(
+        runner.run_strict(
             &adapter,
             &account(),
             &instrument(),
@@ -363,7 +363,7 @@ fn refresh_balance_becomes_environment_event() {
         account: account(),
     };
     let events = runner
-        .run(
+        .run_strict(
             &adapter,
             &account(),
             &instrument(),
@@ -389,7 +389,7 @@ fn task_queue_is_bounded() {
         account: account(),
     };
     assert!(matches!(
-        runner.run(
+        runner.run_strict(
             &adapter,
             &account(),
             &instrument(),
@@ -402,10 +402,20 @@ fn task_queue_is_bounded() {
 
 // ---------- 已知订单恢复 ----------
 
+/// 已核实的终态查单回执；NotFound 会保持隔离并禁止 RecoverComplete。
+fn verified_canceled() -> QueryObservation {
+    QueryObservation::Found(OrderSnapshot {
+        key: order_key("buy-920"),
+        status: OrderStatus::Canceled,
+        filled_qty: qty("0"),
+        cumulative_quote: quote("0"),
+    })
+}
+
 fn prime_recovery(adapter: &MockAdapter, query_count: usize, fill_count: usize) {
     adapter.push_subscription(Ok(health_stream(3)));
     for _ in 0..query_count {
-        adapter.push_query(Ok(QueryObservation::NotFound));
+        adapter.push_query(Ok(verified_canceled()));
     }
     for _ in 0..fill_count {
         adapter.push_fills(Ok(exchange_api::FillPage {
@@ -488,7 +498,7 @@ fn recovery_does_not_release_when_balance_unavailable() {
     let adapter = MockAdapter::new();
     adapter.push_subscription(Ok(health_stream(1)));
     for _ in 0..16 {
-        adapter.push_query(Ok(QueryObservation::NotFound));
+        adapter.push_query(Ok(verified_canceled()));
         adapter.push_fills(Ok(exchange_api::FillPage {
             fills: Vec::new(),
             next_cursor: None,
@@ -567,7 +577,7 @@ fn incomplete_fill_page_blocks_release() {
     let adapter = MockAdapter::new();
     adapter.push_subscription(Ok(health_stream(1)));
     for _ in 0..16 {
-        adapter.push_query(Ok(QueryObservation::NotFound));
+        adapter.push_query(Ok(verified_canceled()));
     }
     adapter.push_fills(Ok(exchange_api::FillPage {
         fills: Vec::new(),
