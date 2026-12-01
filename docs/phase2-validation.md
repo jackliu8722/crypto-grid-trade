@@ -21,7 +21,7 @@
 | 命令 | 结果 |
 | --- | --- |
 | `cargo fmt --all -- --check` | 退出码 0，无差异 |
-| `cargo test --workspace --locked --offline` | 退出码 0；274 passed / 0 failed |
+| `cargo test --workspace --locked --offline` | 退出码 0；276 passed / 0 failed |
 | `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` | 退出码 0，无 warning / error |
 | `cargo build --workspace --locked --offline` | 退出码 0 |
 | `cargo +1.89.0 check --workspace --all-targets --locked --offline` | 退出码 0 |
@@ -33,7 +33,7 @@
 
 ## 3. 测试清单
 
-数量来自最终整仓测试实际输出与 `cargo test --workspace --locked --offline -- --list`（274 项一致）。时间、标识、成交与 Adapter 响应全部显式注入，不用 `sleep`、真实凭证或交易所。
+数量来自最终整仓测试实际输出与 `cargo test --workspace --locked --offline -- --list`（276 项一致）。时间、标识、成交与 Adapter 响应全部显式注入，不用 `sleep`、真实凭证或交易所。
 
 | 测试文件（均位于 crates/ 下） | 数量 | 阶段 |
 | --- | --- | --- |
@@ -51,12 +51,12 @@
 | `exchange-api/tests/closed_loop.rs` | 32 | 第一阶段 |
 | `grid-store/tests/store.rs` | 15 | Task 1 |
 | `grid-store/tests/locks_rotation_recovery.rs` | 15 | Task 2 |
-| `grid-runtime/tests/commit_gate.rs` | 13 | Task 3 |
-| `grid-runtime/tests/recovery.rs` | 16 | Task 4 / Task 5 回归 |
+| `grid-runtime/tests/commit_gate.rs` | 14 | Task 3 / 审阅回归 |
+| `grid-runtime/tests/recovery.rs` | 17 | Task 4 / Task 5 / 审阅回归 |
 | `grid-runtime/tests/crash_windows.rs` | 10 | Task 5 |
-| **合计** | **274** | |
+| **合计** | **276** | |
 
-另有各 crate 的 lib / doc-test，各 0 项。较第一阶段基线（205 项）新增 69 项，未删除或放宽任何既有断言；未改动 `grid-core`/`exchange-api` 公共接口。Task 5 编写崩溃窗口证据时发现「重启后未决计划动作未纳入查询」缺口，已补 `restart_queries_unresolved_planned_actions_by_original_client_id` 失败优先回归。
+另有各 crate 的 lib / doc-test，各 0 项。较第一阶段基线（205 项）新增 71 项，未删除或放宽任何既有断言；未改动 `grid-core`/`exchange-api` 公共接口。Task 5 编写崩溃窗口证据时发现「重启后未决计划动作未纳入查询」缺口，已补 `restart_queries_unresolved_planned_actions_by_original_client_id` 失败优先回归；合并前独立审阅又发现两处确定性缺陷并各补一项失败优先回归（见 §9）。
 
 ## 4. 崩溃窗口与重启证据（Task 5）
 
@@ -115,4 +115,21 @@
 
 ## 8. Git / PR 状态
 
-Task 1–6 的本地提交均位于 `feat/task1-grid-store-journal`；阶段 2 计划、设计补遗与验收记录均已纳入版本控制，仅在本分支。无 push、无 PR、无合并、无部署。合并须按 AGENTS.md §7 单独授权并满足目标仓库检查。
+Task 1–6 的本地提交与合并前独立审阅的 2 个修复提交均位于 `feat/task1-grid-store-journal`；阶段 2 计划、设计补遗与验收记录均已纳入版本控制，仅在本分支。无 push、无 PR、无合并、无部署。合并须按 AGENTS.md §7 单独授权并满足目标仓库检查。
+
+## 9. 合并前独立审阅（只读复核 + 已修缺陷）
+
+用户要求「先补独立审阅再合并」。本轮重新读取当前源码（不复用之前结论），审查 `main..HEAD` 的提交闸门、恢复编排、持久化格式与守恒断言。结论：未发现 🔴 High；发现 2 处 🟡 Medium 确定性缺陷并已按失败优先回归修复；另列 2 项需设计决策的 🟡 Medium 与若干 🟢 Low（未擅自修改）。
+
+| 级别 | 问题 / 证据 | 处理 |
+| --- | --- | --- |
+| 🟡 Medium | `Coordinator::step` 取队首输入，核心明确拒绝（如重复 `Start` 的 `StateConflict`）或持久化映射失败时以 `?` 上抛且输入不出队，后续每个 `submit` 反复处理同一失败，事件队列永久阻塞 | **已修**：`fix(runtime): do not block the event queue on rejected inputs`。回归 `rejected_core_input_does_not_permanently_block_the_event_queue` 先失败后转绿 |
+| 🟡 Medium | `recover_known_orders` 用 `submit` 发 `ManualRecover`/`RecoverComplete`，而 `submit` 处理队首；恢复前队列非空时控制事件错位，恢复返回 `released=true` 但生命周期仍停在 `Recovering`（虚假放行） | **已修**：`fix(runtime): refuse known-order recovery while inputs are queued`。回归 `recovery_refuses_to_release_with_pending_queued_inputs` 先失败后转绿 |
+| 🟡 Medium | `pre_send_check` 只校验单笔名义额 ≤ `strategy_budget`，未串接 `grid-core::funds::AccountFunds` 的 `available()`/`reserve()` 累计共享资金占用；技术设计 §11.3 阶段 2 含「资金预占」，第一阶段 `TestDriver` 有该语义 | **未修，需设计决策**：`AccountFunds` 当前不实现 Serde，接入需决定资金状态的持久化位置与格式（存储格式/公共接口变更）。按 AGENTS.md §2/§3.3 应先形成可审阅方案并批准，不在只读审阅中擅自扩范围。建议作为独立后续任务 |
+| 🟡 Medium | 账户级 `journal_barrier` 仅内存态，重启后 `Coordinator::open` 置 false；若调用方不先走 `recover_known_orders` 即可提交新输入。账本写失败时屏障本身无法落盘（写不进去），故只能内存态 | **未修，已登记边界**：生产运行入口与流程编排属阶段 4；阶段 2 由测试驱动负责先恢复后提交。真实账户/实盘未授权，见 §6 |
+| 🟢 Low | `journal_barrier` 置位后进程内无显式解除路径（仅重启），`ControlCommand::JournalFault { repaired: true }` 只清策略级屏障 | 保守方向、不造成资金风险；不修改 |
+| 🟢 Low | `Ledger::take_snapshot` 若在无新提交时被重复调用，会覆盖 `snapshot.previous.json` 并 `File::create` 同名空段；`Coordinator::maybe_snapshot` 已有 `commits == 0` 保护 | 正常流程不触发，恢复链仍自洽；不修改 |
+| 🟢 Low | `quarantine_tail` 同名隔离文件会被后续残段覆盖；旧残段为未提交字节、无状态意义 | 不影响恢复；不修改 |
+| 🟢 Low | `TaskRunner` 的 `attempt_id` 与 `event_id` 共用计数后缀，仅用于标识 | 无正确性影响；不修改 |
+
+审阅后全套验证重新执行：fmt / 276 项测试 / clippy `-D warnings` / build / MSRV 1.89 / `git diff --check` 全部退出码 0；生产路径无 `unwrap`/`expect`/`panic!`/`#[allow]`。`docs` 未因审阅改动业务规则或公共接口。
