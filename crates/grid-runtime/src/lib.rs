@@ -8,6 +8,8 @@ pub mod clock;
 pub mod coordinator;
 pub mod error;
 pub mod persist;
+pub mod recovery;
+pub mod tasks;
 
 pub use clock::Clock;
 pub use coordinator::{
@@ -16,3 +18,5 @@ pub use coordinator::{
 };
 pub use error::RuntimeError;
 pub use persist::{PersistedBatch, PersistedEvent, recover_state, unresolved_actions};
+pub use recovery::{RecoveryOutcome, recover_known_orders};
+pub use tasks::TaskRunner;
