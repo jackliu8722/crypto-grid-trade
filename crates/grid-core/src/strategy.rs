@@ -325,6 +325,7 @@ fn dispatch(
                                 cell.round = Some(CellRound {
                                     round_id: round_id.clone(),
                                     batch_qty,
+                                    remaining_qty: batch_qty,
                                     sell_price,
                                     sell_key: Some(sell_key),
                                     sell_terminal: false,
@@ -515,6 +516,8 @@ fn dispatch(
                             round.sell_terminal = true;
                             round.fee_complete = *fee_complete;
                             round.residual = *residual;
+                            // 卖单终结后仍受管理的持币只剩无法合法卖出的残余。
+                            round.remaining_qty = *residual;
                             round.slices_settled = round.slices_settled.max(*settled_slices);
                             emit(
                                 events,
@@ -927,7 +930,8 @@ fn dispatch(
                             exited += b.filled_qty.get();
                         }
                         if let Some(r) = &c.round {
-                            exited += r.batch_qty.get();
+                            // 按剩余待售数量归档，不按买入总量重复计入已卖出的币。
+                            exited += r.remaining_qty.get();
                             if !r.fee_complete {
                                 unsettled_fees += 1;
                             }
@@ -1162,6 +1166,7 @@ fn create_residual_round(
         cell.round = Some(CellRound {
             round_id: round_id.clone(),
             batch_qty: residual_qty,
+            remaining_qty: residual_qty,
             sell_price,
             sell_key: Some(sell_key),
             sell_terminal: false,
@@ -1712,6 +1717,8 @@ fn apply_full_fill(
             round.fee_complete = true;
             round.slices_settled = round.slices_total;
             round.residual = zero_qty()?;
+            // 完全成交：买入基础币已全部卖出，不再留下退出管理的持币。
+            round.remaining_qty = zero_qty()?;
         }
     }
     maybe_close_round(rt, run, grid_id, event_id, events, plan, allow_close);

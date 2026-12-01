@@ -169,7 +169,11 @@ pub struct CellBuy {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CellRound {
     pub round_id: RoundId,
+    /// 本轮买入的基础币总量（不变）。
     pub batch_qty: BaseQty,
+    /// 仍受策略管理、尚未卖出的基础币；主动结束旧运行时按此量退出管理。
+    /// 与 `residual` 不同：`residual` 是不足最小下单要求的残余记录。
+    pub remaining_qty: BaseQty,
     pub sell_price: Price,
     pub sell_key: Option<OrderKey>,
     pub sell_terminal: bool,

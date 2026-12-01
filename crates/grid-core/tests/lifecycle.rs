@@ -520,6 +520,8 @@ fn end_and_rebuild_requires_settled_orders_then_archives_old_run() {
             .unwrap();
         round.sell_terminal = true;
         round.fee_complete = false;
+        // 买入 0.1，已卖出 0.06，仍持有 0.04 才是退出管理的旧持币。
+        round.remaining_qty = qty("0.04");
     }
     let t = apply(&s, &rebuild);
     let st = state_of(&t.next);
@@ -529,13 +531,15 @@ fn end_and_rebuild_requires_settled_orders_then_archives_old_run() {
     assert_eq!(st.archived_runs.len(), 1, "原记录留历史");
     let archived = &st.archived_runs[0];
     assert_eq!(archived.run_id, RunId::new("run-1"));
-    assert!(
-        archived.exited_base_qty.get() > rust_decimal::Decimal::ZERO,
-        "旧持币退出管理"
+    assert_eq!(
+        archived.exited_base_qty,
+        qty("0.04"),
+        "只把仍持有的旧币计入退出管理，不按买入总量高估"
     );
     assert_eq!(archived.unsettled_fee_records, 1, "旧费用缺失如实保留");
-    assert!(
-        st.protected.exited_managed.get() > rust_decimal::Decimal::ZERO,
+    assert_eq!(
+        st.protected.exited_managed,
+        qty("0.04"),
         "旧持币不计为已完成收益"
     );
     assert_eq!(
@@ -561,6 +565,49 @@ fn end_and_rebuild_requires_settled_orders_then_archives_old_run() {
         }),
         "新运行只用计价币挂买单，不混卖旧持仓"
     );
+}
+
+#[test]
+fn fully_sold_round_is_not_counted_as_exited_holdings() {
+    let s = apply(&started(), &filled("f1")).next;
+    // 卖单完全成交：剩余待售数量归零，只剩结算。
+    let s = apply(
+        &s,
+        &InputEvent::Observation {
+            event_id: ev("sell-done"),
+            strategy: strat(),
+            observation: Observation::SellTerminal {
+                grid_id: gid("95"),
+                round_id: rid("r-1"),
+                fee_complete: true,
+                residual: qty("0"),
+                settled_slices: 1,
+            },
+        },
+    )
+    .next;
+    // 结束前确认其余买单已终结。
+    let s = apply(&s, &order_obs("c1", "buy-90", OrderStatus::Canceled, None)).next;
+    let s = apply(&s, &order_obs("c2", "buy-85", OrderStatus::Canceled, None)).next;
+    let t = apply(
+        &s,
+        &control(
+            "rebuild",
+            ControlCommand::EndAndRebuild {
+                run_id: RunId::new("run-2"),
+                prices: prices(),
+                initial_buy_levels: 3,
+            },
+        ),
+    );
+    let st = state_of(&t.next);
+    assert_eq!(st.archived_runs.len(), 1);
+    assert_eq!(
+        st.archived_runs[0].exited_base_qty,
+        qty("0"),
+        "已全部卖出的批次不再留下退出管理的旧持币"
+    );
+    assert_eq!(st.protected.exited_managed, qty("0"));
 }
 
 // ---------------------------------------------------------------- 复选框 6：状态往返
