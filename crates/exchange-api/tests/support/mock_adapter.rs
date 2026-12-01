@@ -1,5 +1,7 @@
 //! 可控模拟 Adapter：显式安排每个接口的返回值与事件，记录全部调用。
 
+#![allow(dead_code)]
+
 use exchange_api::*;
 use grid_core::fees::FeeEstimate;
 use grid_core::model::ids::{InstrumentId, OrderKey};
