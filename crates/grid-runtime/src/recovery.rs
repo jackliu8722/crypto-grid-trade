@@ -77,19 +77,48 @@ pub fn recover_known_orders(
     }
 
     // 2) 进入 Recovering，核心产出已知订单查询动作（有效卖单保留）。
+    let account = coord.state().account.clone();
     let receipt = coord.submit(InputEvent::Control {
         event_id: EventId::new(format!("recover-manual-{now_ms}")),
         strategy: strategy.clone(),
         command: ControlCommand::ManualRecover,
     })?;
-    let query_actions = receipt.map(|r| r.actions).unwrap_or_default();
+    let mut query_actions = receipt.map(|r| r.actions).unwrap_or_default();
+
+    // 重启时账本中仍未收到回执的计划动作：只按稳定客户端 ID 查询原请求，
+    // 不直接重复下单（A14）；撤单/查单动作按其原身份重查。
+    for action in coord.recovered_unresolved() {
+        let query = match action {
+            ExternalAction::PlaceMakerOrder {
+                action_key,
+                client_order_id,
+                ..
+            } => ExternalAction::QueryOrder {
+                action_key: action_key.clone(),
+                key: OrderKey::new(
+                    account.clone(),
+                    instrument.clone(),
+                    client_order_id.clone(),
+                    None,
+                ),
+            },
+            ExternalAction::QueryOrder { .. } | ExternalAction::CancelOrder { .. } => {
+                action.clone()
+            }
+            _ => continue,
+        };
+        query_actions.push(QueuedAction {
+            strategy: strategy.clone(),
+            action: query,
+            prepared_at_ms: now_ms,
+        });
+    }
     let mut queried_orders = query_actions
         .iter()
         .filter(|q| matches!(q.action, ExternalAction::QueryOrder { .. }))
         .count();
 
     // 3) 查询已知订单，结果重新进入协调器；查询异常不放行。
-    let account = coord.state().account.clone();
     let observed = match runner.run(adapter, &account, instrument, &query_actions, now_ms) {
         Ok(events) => events,
         Err(e) => return Ok(blocked(format!("known-order query failed: {e}"))),

@@ -582,6 +582,36 @@ fn incomplete_fill_page_blocks_release() {
 }
 
 #[test]
+fn restart_queries_unresolved_planned_actions_by_original_client_id() {
+    // 崩溃前已提交计划下单动作但未发送；恢复必须按稳定客户端 ID 查询原请求，
+    // 而不是把 PlaceMakerOrder 直接重发。查询队列为空时恢复必须不放行。
+    let dir = TestDir::new("unresolved-query");
+    {
+        let (mut coord, _) = Coordinator::open(config(&dir)).unwrap();
+        coord.submit(start_input()).unwrap().unwrap();
+    }
+    let (mut coord, _) = Coordinator::open(config(&dir)).unwrap();
+    assert_eq!(coord.recovered_unresolved().len(), 3);
+
+    let adapter = MockAdapter::new();
+    adapter.push_subscription(Ok(health_stream(0)));
+    adapter.push_balances(Ok(balances()));
+    // 故意不提供 query_order 响应：若实现重发下单或跳过查询，会误判恢复完成。
+    let runner = TaskRunner::new(64).unwrap();
+    let outcome = recover_known_orders(
+        &runner,
+        &adapter,
+        &mut coord,
+        &strategy(),
+        &instrument(),
+        1_000,
+    )
+    .unwrap();
+    assert!(!outcome.released);
+    assert!(outcome.blocked_reason.unwrap().contains("query"));
+}
+
+#[test]
 fn time_is_injected_never_wall_clock() {
     let dir = TestDir::new("clock");
     let (mut coord, _) = Coordinator::open(config(&dir)).unwrap();
