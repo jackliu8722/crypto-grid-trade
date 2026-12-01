@@ -172,6 +172,9 @@ pub struct RepriceContext {
     /// maker 明确拒单后等待新鲜盘口再原价重试。
     pub maker_rejected: bool,
     pub rejected_at_ms: Option<u64>,
+    /// Stop 后显式恢复允许按当前合法候选重挂，不受旧价追价门槛限制。
+    #[serde(default)]
+    pub replacement_after_stop: bool,
     /// 提交结果未知时持续 NotFound 的次数，用于隔离而非重发。
     pub not_found_queries: u32,
     /// 终结后补录的成交键，避免重复累计、不重算已结算份额。

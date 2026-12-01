@@ -126,6 +126,16 @@ pub fn decide(
             &mut actions,
             &mut plan,
         )?;
+        let resumed = current
+            .strategies
+            .get(&strategy)
+            .is_some_and(|old| old.lifecycle != Lifecycle::Running)
+            && st.lifecycle == Lifecycle::Running
+            && !st.barrier.stop
+            && !st.barrier.journal_failure;
+        if resumed {
+            restore_missing_sells(st, &account, &event_id, &mut events, &mut actions);
+        }
         // 只有本次允许输出的卖单才登记发送身份；恢复时重新生成实际身份。
         for action in &actions {
             if let ExternalAction::PlaceMakerOrder {
@@ -158,14 +168,7 @@ pub fn decide(
         // 完全成交产生的轮次关闭可进入同批次的返买合并。
         reprice_transition(st, input, now, &mut events, &mut actions, &mut plan)?;
         // 屏障内完成的事实已经保存；显式恢复到 Running 时补齐关闭与唯一返买。
-        if current
-            .strategies
-            .get(&strategy)
-            .is_some_and(|old| old.lifecycle != Lifecycle::Running)
-            && st.lifecycle == Lifecycle::Running
-            && !st.barrier.stop
-            && !st.barrier.journal_failure
-        {
+        if resumed {
             let grids: Vec<_> = st.runtime.cells.keys().cloned().collect();
             for grid in grids {
                 maybe_close_round(
@@ -849,11 +852,16 @@ fn dispatch(
                 for (grid, ctx) in &mut rt.reprice {
                     ctx.maker_rejected = false;
                     ctx.rejected_at_ms = None;
+                    ctx.replacement_after_stop = true;
                     if rt
                         .cells
                         .get(grid)
                         .and_then(|c| c.round.as_ref())
                         .is_some_and(|round| !round.sell_terminal)
+                        && !matches!(
+                            ctx.state,
+                            RepriceState::TerminalConfirmed | RepriceState::ReadyToReplace
+                        )
                     {
                         ctx.state = RepriceState::CancelPrepared;
                     }
@@ -869,6 +877,12 @@ fn dispatch(
                         && !r.closed
                         && !r.sell_terminal
                         && let Some(k) = &r.sell_key
+                        && rt.reprice.get(&c.grid_id).is_none_or(|ctx| {
+                            !matches!(
+                                ctx.state,
+                                RepriceState::TerminalConfirmed | RepriceState::ReadyToReplace
+                            )
+                        })
                     {
                         cancels.push((c.grid_id.clone(), k.clone()));
                     }
@@ -1027,49 +1041,6 @@ fn dispatch(
                     ));
                 }
                 st.lifecycle = Lifecycle::Running;
-                let rt = &mut st.runtime;
-                // 补齐停机期间已完成但缺少卖单意图的批次；不虚构连续底部补单。
-                let missing: Vec<(GridId, Price, BaseQty, RoundId)> = rt
-                    .cells
-                    .values()
-                    .filter_map(|c| {
-                        let r = c.round.as_ref()?;
-                        if r.closed || r.sell_terminal {
-                            return None;
-                        }
-                        if !r.sell_attempts.is_empty() {
-                            return None;
-                        }
-                        Some((
-                            c.grid_id.clone(),
-                            r.sell_price,
-                            r.batch_qty,
-                            r.round_id.clone(),
-                        ))
-                    })
-                    .collect();
-                for (g, price, q, rid) in missing {
-                    let akey = key_of(&run, &g, &rid, ActionKind::SourceSell);
-                    rt.emitted_actions.insert(akey.clone());
-                    emit(events, event_id, &akey, DomainEventKind::SellIntentCreated);
-                    let client_order_id = next_client_id(rt, "sell-recover", &g);
-                    if let Some(round) = rt.cells.get_mut(&g).and_then(|c| c.round.as_mut()) {
-                        round.sell_key = Some(OrderKey::new(
-                            account.clone(),
-                            instr.clone(),
-                            client_order_id.clone(),
-                            None,
-                        ));
-                    }
-                    actions.push(ExternalAction::PlaceMakerOrder {
-                        action_key: akey,
-                        side: OrderSide::Sell,
-                        price,
-                        qty: q,
-                        client_order_id,
-                        maker_only: true,
-                    });
-                }
                 // 按当前盘口合并返买/初始候选，只补当前缺口。
                 plan.run = true;
                 emit(
@@ -2026,6 +1997,7 @@ fn register_sell_attempt(
             attempt_id: crate::model::ids::AttemptId::new(client),
             maker_rejected: false,
             rejected_at_ms: None,
+            replacement_after_stop: false,
             not_found_queries: 0,
             seen_fill_keys: BTreeSet::new(),
             order_progress: BTreeMap::from([(
@@ -2068,6 +2040,7 @@ fn prepare_sell_attempt(
     );
     ctx.client_order_id = client.to_owned();
     ctx.attempt_id = crate::model::ids::AttemptId::new(client);
+    ctx.replacement_after_stop = false;
     ctx.listed_price = price;
     ctx.state = RepriceState::AwaitingListing;
     ctx.order_progress.insert(
@@ -2103,6 +2076,61 @@ fn next_client_id(rt: &mut StrategyRuntime, prefix: &str, grid: &GridId) -> Stri
         rt.client_id_namespace,
         grid = grid.as_str()
     )
+}
+
+fn restore_missing_sells(
+    st: &mut StrategyState,
+    account: &AccountKey,
+    event_id: &EventId,
+    events: &mut Vec<DomainEvent>,
+    actions: &mut Vec<ExternalAction>,
+) {
+    let run = st.run_id.clone();
+    let instrument = st.instrument.clone();
+    let rt = &mut st.runtime;
+    let missing: Vec<(GridId, Price, BaseQty, RoundId)> = rt
+        .cells
+        .values()
+        .filter_map(|cell| {
+            let round = cell.round.as_ref()?;
+            if round.closed || round.sell_terminal || !round.sell_attempts.is_empty() {
+                return None;
+            }
+            Some((
+                cell.grid_id.clone(),
+                round.sell_price,
+                round.batch_qty,
+                round.round_id.clone(),
+            ))
+        })
+        .collect();
+    for (grid, price, qty, round_id) in missing {
+        let action_key = key_of(&run, &grid, &round_id, ActionKind::SourceSell);
+        rt.emitted_actions.insert(action_key.clone());
+        emit(
+            events,
+            event_id,
+            &action_key,
+            DomainEventKind::SellIntentCreated,
+        );
+        let client_order_id = next_client_id(rt, "sell-recover", &grid);
+        if let Some(round) = rt.cells.get_mut(&grid).and_then(|cell| cell.round.as_mut()) {
+            round.sell_key = Some(OrderKey::new(
+                account.clone(),
+                instrument.clone(),
+                client_order_id.clone(),
+                None,
+            ));
+        }
+        actions.push(ExternalAction::PlaceMakerOrder {
+            action_key,
+            side: OrderSide::Sell,
+            price,
+            qty,
+            client_order_id,
+            maker_only: true,
+        });
+    }
 }
 
 /// 每格固定计价币金额：按候选买价与数量步长重算基础币数量。
@@ -2336,8 +2364,9 @@ fn try_place_replacement(
         return Ok(());
     }
     let candidate = sell_candidate(ctx.target_price, ask, r.price_tick)?;
-    // 不因卖一上涨主动抬价；等待合法候选，不私改传入价格。
-    if candidate.get() >= ctx.listed_price.get() {
+    // 旧单已确认终结后，正常追价仍不主动抬价；
+    // Stop 后显式恢复则按当前合法候选重新挂出剩余来源。
+    if candidate.get() >= ctx.listed_price.get() && !ctx.replacement_after_stop {
         emit(
             events,
             event_id,

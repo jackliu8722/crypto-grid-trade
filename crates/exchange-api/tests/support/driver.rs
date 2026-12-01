@@ -192,6 +192,17 @@ impl TestDriver {
 
     /// 测试脚本显式把动作放入已确认队列。
     pub fn enqueue(&mut self, strategy: &StrategyId, action: ExternalAction) {
+        if let ExternalAction::QueryOrder { key, .. } = &action
+            && self.action_queue.iter().any(|queued| {
+                queued.strategy == *strategy
+                    && matches!(
+                        &queued.action,
+                        ExternalAction::QueryOrder { key: existing, .. } if existing == key
+                    )
+            })
+        {
+            return;
+        }
         self.action_queue.push_back(QueuedAction {
             strategy: strategy.clone(),
             action,
@@ -287,13 +298,7 @@ impl TestDriver {
             }
         }
         for action in transition.actions {
-            self.action_queue.push_back(QueuedAction {
-                strategy: strategy.clone(),
-                action,
-                prepared_at_ms: self.now.0,
-                seq: self.committed_seq,
-                ready_at_ms: self.now.0,
-            });
+            self.enqueue(&strategy, action);
         }
         Ok(())
     }

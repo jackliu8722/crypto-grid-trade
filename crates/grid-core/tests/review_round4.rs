@@ -2165,3 +2165,319 @@ fn round6_buy_ws_identity_survives_ack_without_exchange_id() {
     assert_eq!(buy.key, real);
     assert_eq!(buy.filled_qty, qty("0.04"));
 }
+
+#[test]
+fn round7_stop_preserves_already_known_cancel_and_late_fees() {
+    let (state, sell) = first_sell();
+    let (action, key) = order_identity(&sell);
+    let state = apply(&state, &listed("listed", &sell, 0, 0), 0).next;
+    let state = apply(&state, &book("lower", "100.5", 60_000), 60_000).next;
+    let state = apply(
+        &state,
+        &environment("timeout", EnvironmentChange::Time(TimestampMillis(60_000))),
+        60_000,
+    )
+    .next;
+    let state = apply(
+        &state,
+        &observe(
+            "cancel-final",
+            Observation::CancelOutcome {
+                order_key: key.clone(),
+                grid_id: action.grid_id.clone(),
+                round_id: action.round_id.clone(),
+                terminal: true,
+                final_filled_qty: qty("0.04"),
+                fees_complete: false,
+            },
+        ),
+        60_001,
+    )
+    .next;
+    assert_eq!(
+        state.strategies[&strategy()].runtime.reprice[&action.grid_id].state,
+        grid_core::model::order::RepriceState::TerminalConfirmed,
+    );
+    let fees = observe(
+        "fees",
+        Observation::FeeCompleted {
+            run_id: action.run_id.clone(),
+            grid_id: action.grid_id.clone(),
+            round_id: action.round_id.clone(),
+            order_key: key.clone(),
+            slice_id: SliceId::new("partial"),
+            qty: qty("0.04"),
+        },
+    );
+    assert_eq!(sell_count(&apply(&state, &fees, 60_003)), 1);
+    let stopped = apply(&state, &control("stop", ControlCommand::Stop), 60_002);
+    assert!(
+        !stopped
+            .actions
+            .iter()
+            .any(|a| matches!(a, ExternalAction::CancelOrder { key: k, .. } if *k == key)),
+        "已知终态不重复撤单"
+    );
+    let fee_done = apply(&stopped.next, &fees, 60_003);
+    assert_eq!(sell_count(&fee_done), 0);
+    let settled = apply(
+        &fee_done.next,
+        &observe(
+            "settlement",
+            Observation::SettlementCompleted {
+                run_id: action.run_id.clone(),
+                grid_id: action.grid_id.clone(),
+                round_id: action.round_id.clone(),
+                order_key: key.clone(),
+                slice_id: SliceId::new("partial"),
+                qty: qty("0.04"),
+            },
+        ),
+        60_004,
+    );
+    assert_eq!(sell_count(&settled), 0);
+    let state = apply(
+        &settled.next,
+        &control(
+            "stopped",
+            ControlCommand::StopProgress {
+                all_orders_terminal: true,
+                no_unknown_requests: true,
+            },
+        ),
+        60_005,
+    )
+    .next;
+    let resumed = apply(&state, &control("resume", ControlCommand::Resume), 60_006);
+    assert_eq!(sell_count(&resumed), 1);
+    let replacement = placed_sell(&resumed);
+    assert!(matches!(&replacement, ExternalAction::PlaceMakerOrder {
+        qty: q, price: p, maker_only: true, ..
+    } if *q == qty("0.06") && *p == price("100.5")));
+    assert_ne!(
+        order_identity(&replacement).1.client_order_id,
+        key.client_order_id
+    );
+    let round = resumed.next.strategies[&strategy()].runtime.cells[&action.grid_id]
+        .round
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        round.sell_attempts[&key.client_order_id].filled_qty,
+        qty("0.04")
+    );
+    let fresh = apply(&resumed.next, &book("fresh", "100.5", 60_007), 60_007);
+    let minimum = apply(
+        &fresh.next,
+        &control("minimum", ControlCommand::CheckMinimum),
+        60_008,
+    );
+    assert_eq!(sell_count(&fresh) + sell_count(&minimum), 0);
+}
+
+#[test]
+fn round7_stopped_cancelled_target_sell_must_resume_its_batch() {
+    for ask in ["100", "101", "99.99"] {
+        let (state, initial) = started();
+        let state = apply(&state, &book("target-book", "100", 1), 1).next;
+        let (buy_action, buy_key) = order_identity(&initial);
+        let bought = apply(
+            &state,
+            &order_status(
+                "buy-at-target",
+                &buy_action,
+                &buy_key,
+                OrderStatus::Filled,
+                "0.1",
+            ),
+            2,
+        );
+        let sell = placed_sell(&bought);
+        let (action, key) = order_identity(&sell);
+        let state = apply(&bought.next, &listed("listed-target", &sell, 0, 3), 3).next;
+        let stop = apply(&state, &control("stop-target", ControlCommand::Stop), 4);
+        assert!(
+            stop.actions
+                .iter()
+                .any(|a| matches!(a, ExternalAction::CancelOrder { key: k, .. } if *k == key))
+        );
+        let canceled = apply(
+            &stop.next,
+            &observe(
+                "cancel-target",
+                Observation::CancelOutcome {
+                    grid_id: action.grid_id.clone(),
+                    round_id: action.round_id.clone(),
+                    order_key: key.clone(),
+                    terminal: true,
+                    final_filled_qty: qty("0"),
+                    fees_complete: true,
+                },
+            ),
+            5,
+        );
+        assert_eq!(sell_count(&canceled), 0);
+        let state = apply(
+            &canceled.next,
+            &control(
+                "stopped-target",
+                ControlCommand::StopProgress {
+                    all_orders_terminal: true,
+                    no_unknown_requests: true,
+                },
+            ),
+            6,
+        )
+        .next;
+        let before_resume = apply(&state, &book("resume-book", ask, 7), 7);
+        assert_eq!(sell_count(&before_resume), 0);
+        let resume = apply(
+            &before_resume.next,
+            &control("resume-target", ControlCommand::Resume),
+            8,
+        );
+        assert_eq!(sell_count(&resume), 1, "旧单已撤，卖一 {ask} 应恢复卖出");
+        let replacement = placed_sell(&resume);
+        assert!(
+            !resume.next.strategies[&strategy()].runtime.reprice[&action.grid_id]
+                .replacement_after_stop,
+            "新代次不能继承停止恢复例外"
+        );
+        assert!(matches!(&replacement, ExternalAction::PlaceMakerOrder {
+            price: p, qty: q, maker_only: true, ..
+        } if *p == price(ask).max(price("100")) && *q == qty("0.1")));
+        assert_ne!(
+            order_identity(&replacement).1.client_order_id,
+            key.client_order_id
+        );
+        let fresh = apply(&resume.next, &book("future-book", ask, 9), 9);
+        assert_eq!(sell_count(&fresh), 0);
+        assert_eq!(
+            fresh.next.strategies[&strategy()].runtime.cells[&action.grid_id]
+                .round
+                .as_ref()
+                .unwrap()
+                .remaining_qty,
+            qty("0.1")
+        );
+    }
+}
+
+#[test]
+fn round7_buy_filled_while_stopping_must_get_sell_on_resume() {
+    for (status, filled) in [
+        (OrderStatus::Filled, "0.1"),
+        (OrderStatus::Canceled, "0.04"),
+    ] {
+        let (state, initial) = started();
+        let stop = apply(
+            &state,
+            &control("stop-before-buy-fill", ControlCommand::Stop),
+            1,
+        );
+        let (action, key) = order_identity(&initial);
+        let bought = apply(
+            &stop.next,
+            &order_status("race-buy-filled", &action, &key, status, filled),
+            2,
+        );
+        assert_eq!(sell_count(&bought), 0);
+        let state = apply(
+            &bought.next,
+            &control(
+                "race-stop-done",
+                ControlCommand::StopProgress {
+                    all_orders_terminal: true,
+                    no_unknown_requests: true,
+                },
+            ),
+            3,
+        )
+        .next;
+        let resumed = apply(&state, &control("race-resume", ControlCommand::Resume), 4);
+        assert_eq!(sell_count(&resumed), 1);
+        assert!(
+            matches!(placed_sell(&resumed), ExternalAction::PlaceMakerOrder {
+            qty: q, maker_only: true, ..
+        } if q == qty(filled))
+        );
+        let fresh = apply(&resumed.next, &book("race-new-book", "101", 5), 5);
+        let min = apply(
+            &fresh.next,
+            &control("race-min", ControlCommand::CheckMinimum),
+            6,
+        );
+        assert_eq!(sell_count(&fresh) + sell_count(&min), 0);
+        let recovering = apply(
+            &min.next,
+            &control("race-recover", ControlCommand::ManualRecover),
+            7,
+        );
+        let recovered = apply(
+            &recovering.next,
+            &control("race-recovered", ControlCommand::RecoverComplete),
+            8,
+        );
+        assert_eq!(sell_count(&recovered), 0, "重复恢复不能重复卖同一来源");
+    }
+}
+
+#[test]
+fn round7_reprice_context_without_resume_flag_remains_readable() {
+    let (state, sell) = first_sell();
+    let (action, _) = order_identity(&sell);
+    let ctx = &state.strategies[&strategy()].runtime.reprice[&action.grid_id];
+    let mut legacy = serde_json::to_value(ctx).unwrap();
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("replacement_after_stop");
+    let restored = serde_json::from_value::<grid_core::model::order::RepriceContext>(legacy);
+    assert!(restored.is_ok(), "缺少新增标记的状态仍须可读: {restored:?}");
+    assert!(!restored.unwrap().replacement_after_stop);
+}
+
+#[test]
+fn round7_normal_reprice_still_waits_when_ask_rises_during_cancel() {
+    let (state, sell) = first_sell();
+    let (action, key) = order_identity(&sell);
+    let state = apply(&state, &listed("normal-listed", &sell, 0, 0), 0).next;
+    let state = apply(&state, &book("normal-lower", "100.5", 60_000), 60_000).next;
+    let cancel = apply(
+        &state,
+        &environment(
+            "normal-timeout",
+            EnvironmentChange::Time(TimestampMillis(60_000)),
+        ),
+        60_000,
+    );
+    assert!(
+        cancel
+            .actions
+            .iter()
+            .any(|a| matches!(a, ExternalAction::CancelOrder { .. }))
+    );
+    let state = apply(&cancel.next, &book("normal-risen", "102", 60_001), 60_001).next;
+    let confirmed = apply(
+        &state,
+        &observe(
+            "normal-cancel-done",
+            Observation::CancelOutcome {
+                grid_id: action.grid_id.clone(),
+                round_id: action.round_id.clone(),
+                order_key: key,
+                terminal: true,
+                final_filled_qty: qty("0"),
+                fees_complete: true,
+            },
+        ),
+        60_002,
+    );
+    assert_eq!(sell_count(&confirmed), 0, "普通追价不主动抬价");
+    let lower = apply(
+        &confirmed.next,
+        &book("normal-lower-again", "100.5", 60_003),
+        60_003,
+    );
+    assert_eq!(sell_count(&lower), 1);
+}
