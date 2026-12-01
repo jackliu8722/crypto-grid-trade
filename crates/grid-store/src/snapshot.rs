@@ -117,7 +117,7 @@ fn read_snapshot_file(path: &Path) -> Result<Snapshot, StoreError> {
     Ok(snapshot)
 }
 
-fn sync_dir(dir: &Path) -> Result<(), StoreError> {
+pub(crate) fn sync_dir(dir: &Path) -> Result<(), StoreError> {
     File::open(dir)
         .map_err(|e| StoreError::Io(format!("open snapshot dir: {e}")))?
         .sync_all()

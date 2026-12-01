@@ -21,6 +21,12 @@ pub enum StoreError {
     MissingSnapshot,
     /// 快照解析或校验失败。
     SnapshotCorrupt(String),
+    /// 独占文件锁已被其它进程/句柄持有。
+    LockHeld(String),
+    /// 目录标识非法（字符、长度或路径穿越）。
+    InvalidIdentifier(String),
+    /// 日志段文件名或长度不符合布局约定。
+    InvalidSegment(String),
 }
 
 impl fmt::Display for StoreError {
@@ -38,6 +44,9 @@ impl fmt::Display for StoreError {
             }
             Self::MissingSnapshot => write!(f, "no current or previous snapshot available"),
             Self::SnapshotCorrupt(s) => write!(f, "snapshot corrupt: {s}"),
+            Self::LockHeld(s) => write!(f, "lock held: {s}"),
+            Self::InvalidIdentifier(s) => write!(f, "invalid identifier: {s}"),
+            Self::InvalidSegment(s) => write!(f, "invalid segment: {s}"),
         }
     }
 }
