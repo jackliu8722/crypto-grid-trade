@@ -664,11 +664,21 @@ fn rejected_retry_restores_placeholder_and_tracks_confirmed_order() {
         2000,
     );
     assert_eq!(new_orders(&retry).len(), 1, "新鲜盘口触发一笔拒单重试动作");
+    let retry_qty = new_orders(&retry)
+        .into_iter()
+        .find_map(|a| match a {
+            ExternalAction::PlaceMakerOrder { qty, .. } => Some(*qty),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(retry_qty, qty("0.1"), "重试必须沿用原挂单数量，不得为 0");
     let rt = &state_of(&retry.next).runtime;
     assert!(!rt.rejected_intents.contains_key(&grid), "重试消费拒单意图");
     assert!(
-        rt.pending_buys.values().any(|p| p.grid_id == grid),
-        "重试必须恢复 pending_buys 占位，否则确认后无法跟踪该在途买单"
+        rt.pending_buys
+            .values()
+            .any(|p| p.grid_id == grid && p.qty == qty("0.1")),
+        "重试必须以原数量恢复占位，否则确认后无法跟踪该在途买单"
     );
 
     // 再次检查最低数量：重试占位只计一次，不得为同一缺口重复挂单。
@@ -711,6 +721,11 @@ fn rejected_retry_restores_placeholder_and_tracks_confirmed_order() {
     assert!(
         cell.buy.is_some(),
         "确认后的重试买单必须登记为活动买单，避免丢失跟踪"
+    );
+    assert_eq!(
+        cell.buy.as_ref().unwrap().planned_qty,
+        qty("0.1"),
+        "确认后的活动买单数量必须与原挂单一致"
     );
 }
 

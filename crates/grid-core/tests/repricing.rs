@@ -385,6 +385,15 @@ fn retry_rejected_is_blocked_when_not_running() {
         &action_result("rej2", ActionOutcome::DefinitivelyRejected),
     )
     .next;
+    assert!(
+        !s.strategies
+            .get(&strat())
+            .unwrap()
+            .runtime
+            .rejected_intents
+            .is_empty(),
+        "初始买单拒单意图已登记，守卫测试才有意义"
+    );
     let s = not_running(s, Lifecycle::Stopping);
     let t = apply_at(&s, &book("100.5", 2000, "b3"), 2000);
     assert!(
@@ -569,6 +578,25 @@ fn full_fill_closes_round_without_replacement() {
 }
 
 // ---------------------------------------------------------------- maker 拒单与未知结果
+
+#[test]
+fn duplicate_or_stale_sell_listed_does_not_erase_maker_rejection() {
+    let s = with_context("101", "101", 0);
+    let rejected = apply(
+        &s,
+        &action_result("rej1", ActionOutcome::DefinitivelyRejected),
+    )
+    .next;
+    // 同代次的重复/迟到挂单确认（不同 event_id）不得覆盖上下文、抹除拒单重试意图。
+    let stale = apply(&rejected, &sell_listed("101", 1, 0, "sell-95-g0")).next;
+    let fresh = apply_at(&stale, &book("100.5", 2000, "b2"), 2000);
+    assert_eq!(
+        sell_prices(&fresh),
+        vec!["101"],
+        "拒单重试意图仍生效，按原价重挂"
+    );
+    assert!(all_maker_only(&fresh));
+}
 
 #[test]
 fn maker_rejection_waits_fresh_book_then_retries_original_price() {

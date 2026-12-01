@@ -146,6 +146,10 @@ impl AccountFunds {
             .reservations
             .remove(id)
             .ok_or_else(|| CoreError::StateConflict("reservation not found".to_owned()))?;
+        // 锁款已反映在交易所 free 中时不再计入本地占用，避免 free 下调与占用二次扣减。
+        if reservation.state == ReservationState::Reflected {
+            return Ok(());
+        }
         let current = self
             .strategy_costs
             .get(&reservation.strategy_id)

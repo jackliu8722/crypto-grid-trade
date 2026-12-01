@@ -177,5 +177,7 @@ pub struct RejectedIntent {
     pub price: Price,
     pub qty: BaseQty,
     pub client_order_id: String,
+    /// 原挂单的幂等键；重试沿用同一键，避免 rebuy 与启动意图键不一致。
+    pub action_key: ActionKey,
     pub rejected_at_ms: u64,
 }

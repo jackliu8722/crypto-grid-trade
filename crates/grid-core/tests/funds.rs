@@ -112,6 +112,26 @@ fn partial_settlement_releases_only_consumed_cost() {
 }
 
 #[test]
+fn reflected_reservation_to_cost_does_not_double_count_occupancy() {
+    let mut f = AccountFunds::new(amt("150"), 1).unwrap();
+    reserve(&mut f, "r1", "A", "100").unwrap();
+    // 交易所确认锁款：free 下调，预占反映在余额中，不再重复本地扣减。
+    assert_eq!(
+        f.observe_balance(amt("50"), 2, &[rid("r1")]).unwrap(),
+        BalanceObservation::Applied
+    );
+    assert_eq!(f.available().unwrap().get(), d("50"));
+    // 成交：预占转成本。锁款已反映在 free，不得再次计入占用。
+    f.to_cost(&rid("r1")).unwrap();
+    assert_eq!(f.occupied().unwrap().get(), d("0"), "不得二次计入占用");
+    assert_eq!(f.available().unwrap().get(), d("50"), "可用额不应被腰斩");
+    assert!(
+        reserve(&mut f, "r2", "B", "40").is_ok(),
+        "共享余额的第二个策略不应被误拒"
+    );
+}
+
+#[test]
 fn balance_observation_requires_proof() {
     let mut f = AccountFunds::new(amt("150"), 1).unwrap();
     reserve(&mut f, "r1", "A", "100").unwrap();

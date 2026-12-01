@@ -1028,7 +1028,44 @@ fn dispatch(
                         }
                     }
                     ActionOutcome::DefinitivelyRejected => {
-                        rt.pending_buys.remove(action_key);
+                        // 买单明确拒单：等待新鲜盘口后按原价、原量、maker-only 重试。
+                        // 补买/底补/返买占位只在 pending_buys；初始买单已确认落在 cell.buy。
+                        // 两条路径都必须保存真实数量与原幂等键，否则重试会挂出 0 数量单。
+                        let intent = if let Some(p) = rt.pending_buys.remove(action_key) {
+                            Some(RejectedIntent {
+                                grid_id: p.grid_id.clone(),
+                                side: OrderSide::Buy,
+                                price: p.price,
+                                qty: p.qty,
+                                client_order_id: format!("buy-{}", p.grid_id.as_str()),
+                                action_key: action_key.clone(),
+                                rejected_at_ms: now.0,
+                            })
+                        } else if rt.reprice.contains_key(&action_key.grid_id) {
+                            // 卖单追价上下文：由 reprice_transition 记录 maker 拒单标志，
+                            // 不在此登记买单重试意图。
+                            None
+                        } else {
+                            rt.cells.get(&action_key.grid_id).and_then(|cell| {
+                                cell.buy.as_ref().map(|b| RejectedIntent {
+                                    grid_id: cell.grid_id.clone(),
+                                    side: OrderSide::Buy,
+                                    price: cell.price,
+                                    qty: b.planned_qty,
+                                    client_order_id: b.key.client_order_id.clone(),
+                                    action_key: key_of(
+                                        &run,
+                                        &cell.grid_id,
+                                        &r0(),
+                                        ActionKind::NewBuy,
+                                    ),
+                                    rejected_at_ms: now.0,
+                                })
+                            })
+                        };
+                        if let Some(intent) = intent {
+                            rt.rejected_intents.insert(intent.grid_id.clone(), intent);
+                        }
                     }
                     ActionOutcome::SentUnknown | ActionOutcome::StillNotFound => {
                         if let Some(p) = rt.pending_buys.get_mut(action_key) {
@@ -1643,7 +1680,8 @@ fn try_retry_rejected(
         .collect();
     for r in ready {
         rt.rejected_intents.remove(&r.grid_id);
-        let akey = key_of(run, &r.grid_id, &RoundId::new("r-0"), ActionKind::NewBuy);
+        // 沿用原挂单的幂等键，保持与 rebuy / 启动意图及补买去重口径一致。
+        let akey = r.action_key.clone();
         // 重试发出一笔新的在途买单：恢复占位，确认后才能登记为活动买单，
         // 并让 replenish 的缺口统计计入该格，避免为同一缺口重复补买。
         rt.pending_buys.insert(
@@ -1789,7 +1827,23 @@ fn reprice_transition(
                     seen_fill_keys: BTreeSet::new(),
                 };
                 if let Some(existing) = rt.reprice.get_mut(grid_id) {
-                    // 替换单确认：保留已确认成交与去重集合，从新单确认时重新计时。
+                    // 同一挂单的重复投递（同轮次同 client_order_id）或旧代次迟到通知，
+                    // 不得覆盖上下文：否则会抹除 maker 拒单重试意图、回退状态机并把
+                    // old_order_key 指回已终结旧单。代次在发出替换单时已预递增，因此
+                    // 正常的新代次确认 generation 相等但 client_order_id 不同。
+                    if existing.round_id == *round_id
+                        && (existing.client_order_id.as_str() == client_order_id.as_str()
+                            || *generation < existing.generation)
+                    {
+                        emit(
+                            events,
+                            event_id,
+                            &key_of(&run, grid_id, round_id, ActionKind::Query),
+                            DomainEventKind::StaleObservation,
+                        );
+                        return Ok(());
+                    }
+                    // 新代次替换单确认：保留已确认成交与去重集合，从新单确认时重新计时。
                     let confirmed = existing.confirmed_filled_qty;
                     let seen = existing.seen_fill_keys.clone();
                     *existing = ctx;
@@ -1983,28 +2037,11 @@ fn reprice_transition(
             let grid = action_key.grid_id.clone();
             match outcome {
                 ActionOutcome::DefinitivelyRejected => {
+                    // 买单拒单意图已在 dispatch 中用完整 PendingBuy 信息登记（含数量与幂等键）；
+                    // 此处只处理卖单追价上下文的 maker 拒单标志。
                     if let Some(ctx) = rt.reprice.get_mut(&grid) {
                         ctx.maker_rejected = true;
                         ctx.rejected_at_ms = Some(now.0);
-                    } else if let Some(cell) = rt.cells.get(&grid) {
-                        // 买单明确拒单：记录原网格价意图，等待新鲜盘口后原价重试。
-                        let price = cell.price;
-                        let buy = cell.buy.as_ref();
-                        let q = buy.map(|b| b.planned_qty).unwrap_or(zero_qty()?);
-                        let cid = buy
-                            .map(|b| b.key.client_order_id.clone())
-                            .unwrap_or_else(|| format!("buy-{}", grid.as_str()));
-                        rt.rejected_intents.insert(
-                            grid.clone(),
-                            RejectedIntent {
-                                grid_id: grid.clone(),
-                                side: OrderSide::Buy,
-                                price,
-                                qty: q,
-                                client_order_id: cid,
-                                rejected_at_ms: now.0,
-                            },
-                        );
                     }
                     emit(events, event_id, action_key, DomainEventKind::MakerRejected);
                     emit(
