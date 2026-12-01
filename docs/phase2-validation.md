@@ -9,7 +9,7 @@
 | 日期 | 2026-12-01 |
 | 分支 | `feat/task1-grid-store-journal`（Task 1–5 各一个本地提交；未 push、未建 PR、未合并） |
 | 基线 | `b362b27`（第一阶段收口，`main`/`origin/main` 同点） |
-| 工作区 | 阶段 2 文档（计划/设计补遗）仍为未跟踪；两份文档未提交、未合并 |
+| 工作区 | 阶段 2 计划与设计补遗已在 Task 6 作为独立本地提交纳入版本控制；本分支未 push、未合并到 `main` |
 | 工具链 | cargo / rustc 1.94.1；额外检查 MSRV 1.89.0 |
 | workspace | 新增 `grid-store`、`grid-runtime`；既有 `grid-core`、`exchange-api` 公共接口未改动 |
 | 生产路径 | 无真实账户、网络、真实凭证、墙上时钟；测试用临时目录真实文件 IO + 模拟 Adapter |
@@ -115,4 +115,4 @@
 
 ## 8. Git / PR 状态
 
-Task 1–5 各一个本地提交，位于 `feat/task1-grid-store-journal`；阶段 2 计划与补遗文档为未跟踪文件。无 push、无 PR、无合并、无部署。合并须按 AGENTS.md §7 单独授权并满足目标仓库检查。
+Task 1–6 的本地提交均位于 `feat/task1-grid-store-journal`；阶段 2 计划、设计补遗与验收记录均已纳入版本控制，仅在本分支。无 push、无 PR、无合并、无部署。合并须按 AGENTS.md §7 单独授权并满足目标仓库检查。

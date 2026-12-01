@@ -6,7 +6,7 @@
 
 ## 1. 项目依据
 
-当前仓库为 Rust 2024 edition 的 Cargo workspace，包含 `crates/grid-core`（纯领域状态转换）与 `crates/exchange-api`（标准 Adapter 契约及测试内确定性模拟实现）两个 crate；`rust-toolchain.toml` 使用 `stable`，`Cargo.toml` 的 `rust-version = "1.89"` 为最低支持版本（MSRV），不是每日必须使用的编译器。`exchange-api` 单向依赖 `grid-core`，生产路径不含网络、文件 IO、墙上时钟与真实凭证；模拟实现不作为生产运行时交付。实施进度以第一阶段实施计划的复选框为准，规划中尚未实现的模块、命令与运行能力不得描述为已经实现。
+当前仓库为 Rust 2024 edition 的 Cargo workspace，包含四个 crate：`crates/grid-core`（纯领域状态转换）、`crates/exchange-api`（标准 Adapter 契约及测试内确定性模拟实现）、`crates/grid-store`（本地文件账本：追加日志、原子快照、SHA-256 校验和、文件锁与恢复）、`crates/grid-runtime`（每账户串行协调器、生产提交闸门、确定性定时任务与已知订单恢复）。依赖方向：`grid-runtime` 依赖 `grid-core`/`grid-store`/`exchange-api`，`exchange-api` 依赖 `grid-core`，`grid-store` 不依赖其它 workspace crate。`grid-core` 生产路径不含网络、文件 IO、墙上时钟与真实凭证；`grid-store` 只做本地文件 IO；`grid-runtime` 生产路径不接入真实账户、不读取墙上时钟，模拟 Adapter 仅在测试支持。`rust-toolchain.toml` 使用 `stable`，`Cargo.toml` 的 `rust-version = "1.89"` 为最低支持版本（MSRV），不是每日必须使用的编译器。实施进度以对应阶段实施计划的复选框为准，规划中尚未实现的模块、命令与运行能力不得描述为已经实现。
 
 | 内容 | 依据 |
 | --- | --- |
@@ -18,6 +18,9 @@
 | 技术设计 | [现货网格技术设计](docs/superpowers/specs/2026-11-30-spot-grid-technical-design.md)；已整体审阅并同意进入第一阶段实施计划 |
 | 第一阶段实施计划 | [核心与模拟 Adapter](docs/superpowers/plans/2026-11-30-phase1-core-and-adapter.md)；复选框为待实施任务，不代表实现或验证结果 |
 | 第一阶段验收与实际验证记录 | [阶段验证记录](docs/phase1-validation.md)；仅登记实际执行的命令与结果，不等同于实盘或运行入口验证 |
+| 第二阶段范围与实现契约 | [阶段 2 技术设计补遗](docs/superpowers/specs/2026-12-01-phase2-reliable-runtime-design.md)；已批准，4 类契约锁定值见 §9 |
+| 第二阶段实施计划 | [可靠运行实施计划](docs/superpowers/plans/2026-12-01-phase2-reliable-runtime.md)；复选框为待实施任务，不代表实现或验证结果 |
+| 第二阶段验收与实际验证记录 | [阶段验证记录](docs/phase2-validation.md)；仅登记实际执行的命令与结果、证据强度与未验证边界 |
 
 - 实现依据是用户已确认的需求和方案。不得把“建议”“待确认”或示例数值悄悄变成默认行为。
 - 已批准的范围和方案无需逐个实现步骤重复确认；发现新的业务、接口、资产或安全影响时，先说明差异并解决歧义。
@@ -85,7 +88,7 @@
 
 测试应验证外部可观察行为和资产不变量，不机械复刻实现；纯文档不要求新增程序测试。模拟时间和事件应可控，随机测试记录 seed，不用不稳定的 `sleep` 代替确定性同步。
 
-以下为当前两个 crate 的实际验证入口，需结合实际 workspace 与 CI 配置选择适用范围：
+以下为当前四个 crate 的 workspace 实际验证入口，需结合实际 workspace 与 CI 配置选择适用范围：
 
 ```bash
 cargo fmt --all -- --check
