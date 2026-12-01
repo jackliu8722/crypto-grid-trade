@@ -6,7 +6,7 @@
 
 ## 1. 项目依据
 
-当前仓库已进入第一阶段实施：已建立 Cargo workspace 与 `grid-core` crate；实施进度以第一阶段实施计划的复选框为准，规划中尚未实现的模块、命令与运行能力不得描述为已经实现。
+当前仓库为 Rust 2024 edition 的 Cargo workspace，包含 `crates/grid-core`（纯领域状态转换）与 `crates/exchange-api`（标准 Adapter 契约及测试内确定性模拟实现）两个 crate；`rust-toolchain.toml` 使用 `stable`，`Cargo.toml` 的 `rust-version = "1.89"` 为最低支持版本（MSRV），不是每日必须使用的编译器。`exchange-api` 单向依赖 `grid-core`，生产路径不含网络、文件 IO、墙上时钟与真实凭证；模拟实现不作为生产运行时交付。实施进度以第一阶段实施计划的复选框为准，规划中尚未实现的模块、命令与运行能力不得描述为已经实现。
 
 | 内容 | 依据 |
 | --- | --- |
@@ -17,6 +17,7 @@
 | 需求确认状态与后续设计边界 | 同文档第 13 节 |
 | 技术设计 | [现货网格技术设计](docs/superpowers/specs/2026-11-30-spot-grid-technical-design.md)；已整体审阅并同意进入第一阶段实施计划 |
 | 第一阶段实施计划 | [核心与模拟 Adapter](docs/superpowers/plans/2026-11-30-phase1-core-and-adapter.md)；复选框为待实施任务，不代表实现或验证结果 |
+| 第一阶段验收与实际验证记录 | [阶段验证记录](docs/phase1-validation.md)；仅登记实际执行的命令与结果，不等同于实盘或运行入口验证 |
 
 - 实现依据是用户已确认的需求和方案。不得把“建议”“待确认”或示例数值悄悄变成默认行为。
 - 已批准的范围和方案无需逐个实现步骤重复确认；发现新的业务、接口、资产或安全影响时，先说明差异并解决歧义。
@@ -84,16 +85,18 @@
 
 测试应验证外部可观察行为和资产不变量，不机械复刻实现；纯文档不要求新增程序测试。模拟时间和事件应可控，随机测试记录 seed，不用不稳定的 `sleep` 代替确定性同步。
 
-以下仅是建立 Cargo 工程后的验证入口，需结合实际 workspace 与 CI 配置选择适用范围：
+以下为当前两个 crate 的实际验证入口，需结合实际 workspace 与 CI 配置选择适用范围：
 
 ```bash
 cargo fmt --all -- --check
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
-cargo build --workspace
+cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo build --workspace --locked
+cargo +1.89.0 check --workspace --all-targets --locked
+git diff --check
 ```
 
-存在并维护 `Cargo.lock` 时按工程要求使用 `--locked`；依赖已缓存且不需网络时才使用 `--offline`。当前无 `Cargo.toml` 时，Rust 验证记录为 `Not Applicable`，不得声称已运行或通过。
+存在并维护 `Cargo.lock` 时按工程要求使用 `--locked`；依赖已缓存且不需网络时才使用 `--offline`。`rust-version = "1.89"` 为 MSRV 下界，实现期间使用其他工具链时须额外执行 `cargo +1.89.0 check --workspace --all-targets --locked`；因依赖网络或工具链缺失失败如实记录，未检查不写兼容。
 
 普通文档差异检查使用 `git diff --check`；新增未跟踪文件不会被该命令覆盖，须单独检查文件内容或使用 `git diff --no-index --check /dev/null <文件>`。
 
