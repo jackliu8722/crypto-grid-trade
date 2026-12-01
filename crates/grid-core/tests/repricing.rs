@@ -222,12 +222,11 @@ fn action_result(eid: &str, outcome: ActionOutcome) -> InputEvent {
     }
 }
 
-fn control_cmd(eid: &str, command: ControlCommand) -> InputEvent {
-    InputEvent::Control {
-        event_id: ev(eid),
-        strategy: strat(),
-        command,
-    }
+/// 测试驱动器显式构造非 Running 生命周期，保留 reprice/拒单上下文以验证守卫本身。
+/// 不调用 ControlCommand::Stop，因为停止会按需求使待卖意图失效。
+fn not_running(mut s: AccountState, lifecycle: Lifecycle) -> AccountState {
+    s.strategies.get_mut(&strat()).unwrap().lifecycle = lifecycle;
+    s
 }
 
 fn sell_prices(t: &Transition) -> Vec<String> {
@@ -333,7 +332,7 @@ fn replacement_is_blocked_when_not_running() {
     let base = with_context("101", "101", 0);
     let s = apply_at(&base, &book("100.5", 60_000, "b2"), 60_000).next;
     let s = apply_at(&s, &time(60_000), 60_000).next;
-    let s = apply(&s, &control_cmd("stop1", ControlCommand::Stop)).next;
+    let s = not_running(s, Lifecycle::Stopping);
     let t = apply(&s, &cancel("c1", true, "0", true));
     assert!(sell_prices(&t).is_empty(), "Stopping 不挂替换单");
     let ctx = t
@@ -361,7 +360,7 @@ fn replacement_is_blocked_when_not_running() {
     let s = apply_at(&base, &book("100.5", 60_000, "b4"), 60_000).next;
     let s = apply_at(&s, &time(60_000), 60_000).next;
     let s = apply(&s, &cancel("c2", true, "0", false)).next;
-    let s = apply(&s, &control_cmd("stop2", ControlCommand::Stop)).next;
+    let s = not_running(s, Lifecycle::Stopping);
     let t4 = apply(&s, &fee_completed("fee2"));
     assert!(sell_prices(&t4).is_empty());
 }
@@ -375,7 +374,7 @@ fn retry_rejected_is_blocked_when_not_running() {
         &action_result("rej1", ActionOutcome::DefinitivelyRejected),
     )
     .next;
-    let s = apply(&s, &control_cmd("stop1", ControlCommand::Stop)).next;
+    let s = not_running(s, Lifecycle::Stopping);
     let t = apply_at(&s, &book("100.5", 2000, "b2"), 2000);
     assert!(sell_prices(&t).is_empty(), "Stopping 不重挂被拒卖单");
 
@@ -386,7 +385,7 @@ fn retry_rejected_is_blocked_when_not_running() {
         &action_result("rej2", ActionOutcome::DefinitivelyRejected),
     )
     .next;
-    let s = apply(&s, &control_cmd("stop2", ControlCommand::Stop)).next;
+    let s = not_running(s, Lifecycle::Stopping);
     let t = apply_at(&s, &book("100.5", 2000, "b3"), 2000);
     assert!(
         t.actions
@@ -409,8 +408,7 @@ fn retry_rejected_is_blocked_when_not_running() {
 #[test]
 fn timer_does_not_reprice_when_not_running() {
     // 停止中：计时器满 60 秒且有更低合法候选，也不撤改。
-    let s = with_context("101", "101", 0);
-    let s = apply(&s, &control_cmd("stop1", ControlCommand::Stop)).next;
+    let s = not_running(with_context("101", "101", 0), Lifecycle::Stopping);
     let s = apply_at(&s, &book("100.5", 60_000, "b2"), 60_000).next;
     let t = apply_at(&s, &time(60_000), 60_000);
     assert_eq!(cancel_count(&t), 0, "Stopping 不因追价计时器新增订单");
@@ -421,9 +419,7 @@ fn timer_does_not_reprice_when_not_running() {
     )));
 
     // 已停止：测试驱动器显式构造 Stopped 状态。
-    let s = with_context("101", "101", 0);
-    let mut s = apply(&s, &control_cmd("stop2", ControlCommand::Stop)).next;
-    s.strategies.get_mut(&strat()).unwrap().lifecycle = Lifecycle::Stopped;
+    let s = not_running(with_context("101", "101", 0), Lifecycle::Stopped);
     let s = apply_at(&s, &book("100.5", 60_000, "b3"), 60_000).next;
     let t = apply_at(&s, &time(60_000), 60_000);
     assert_eq!(cancel_count(&t), 0, "Stopped 不因追价计时器新增订单");

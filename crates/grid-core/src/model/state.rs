@@ -101,6 +101,28 @@ pub struct ProtectedAssets {
     pub exited_managed: BaseQty,
 }
 
+/// 停止/错误屏障：显式置位，普通重连、行情恢复或自动解除故障都不能清除。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StrategyBarrier {
+    /// 停止屏障：进入 Stopping 时置位，显式 Resume/新运行才解除。
+    pub stop: bool,
+    /// 账本/校验错误屏障：仅修复校验后由显式 Resume 解除。
+    pub journal_failure: bool,
+    /// 仍有未知请求或订单待核实：不能宣称停止完成。
+    pub pending_verification: bool,
+}
+
+/// 主动新运行归档的旧记录：旧持币退出策略管理，未结算项如实保留。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchivedRun {
+    pub run_id: RunId,
+    /// 旧持币转入 protected.exited_managed，不作为新运行的卖单来源。
+    pub exited_base_qty: BaseQty,
+    /// 旧费用/结算未完成项如实标记，未卖出持仓不计为已完成收益。
+    pub unsettled_fee_records: u32,
+    pub unresolved_slices: u32,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StrategyState {
     pub instrument: InstrumentId,
@@ -110,6 +132,9 @@ pub struct StrategyState {
     pub protected: ProtectedAssets,
     /// 网格运行事实：候选状态随 Transition 一起安装。
     pub runtime: StrategyRuntime,
+    pub barrier: StrategyBarrier,
+    /// 已结束的历史运行，供查询；不参与当前网格交易。
+    pub archived_runs: Vec<ArchivedRun>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -174,6 +199,7 @@ pub struct StrategyRuntime {
     pub buy_qty: Option<BaseQty>,
     pub cells: BTreeMap<GridId, GridCell>,
     /// 有效待买意图与未知在途单：键为幂等动作键，占位只计一次。
+    #[serde(with = "pending_buys_serde")]
     pub pending_buys: BTreeMap<ActionKey, PendingBuy>,
     /// 事件处理前保存的最低活动/占位买点索引；全部撤单后仍沿用。
     pub bottom_index: Option<usize>,
@@ -192,4 +218,32 @@ pub struct StrategyRuntime {
     pub reprice: BTreeMap<GridId, RepriceContext>,
     /// 明确 maker 拒单后等待新鲜盘口重试的原意图。
     pub rejected_intents: BTreeMap<GridId, RejectedIntent>,
+}
+
+/// `BTreeMap<ActionKey, _>` 的结构体键不能作为 JSON map key；
+/// 用键值对数组保持状态可往返，不改变 `ActionKey` 本身的序列化语义。
+mod pending_buys_serde {
+    use crate::model::event::ActionKey;
+    use crate::model::state::PendingBuy;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::collections::BTreeMap;
+
+    pub fn serialize<S>(
+        map: &BTreeMap<ActionKey, PendingBuy>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let entries: Vec<(&ActionKey, &PendingBuy)> = map.iter().collect();
+        entries.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<BTreeMap<ActionKey, PendingBuy>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let entries: Vec<(ActionKey, PendingBuy)> = Vec::deserialize(deserializer)?;
+        Ok(entries.into_iter().collect())
+    }
 }

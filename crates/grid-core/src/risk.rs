@@ -24,6 +24,20 @@ pub fn check_permission(
         .ok_or_else(|| CoreError::StateConflict("strategy state is missing".to_owned()))?;
     let reasons = &strategy.restrictions;
 
+    // 屏障独立于 lifecycle：普通重连、行情恢复或自动解除故障都不能绕过。
+    if strategy.barrier.journal_failure {
+        return Ok(match action {
+            ActionKind::Query | ActionKind::Cancel => Permission::Allowed,
+            _ => Permission::Denied(WaitReason::JournalFailure),
+        });
+    }
+    if strategy.barrier.stop {
+        return Ok(match action {
+            ActionKind::Query | ActionKind::Cancel => Permission::Allowed,
+            _ => Permission::Denied(WaitReason::Lifecycle),
+        });
+    }
+
     // 账本故障是账户级屏障，不能通过重连解除；查询与撤单按未完成事项允许。
     if reasons.contains(&RestrictionReason::JournalFailure) {
         return Ok(match action {

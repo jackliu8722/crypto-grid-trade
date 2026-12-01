@@ -10,13 +10,14 @@ use crate::model::event::{
     EnvironmentChange, EventId, ExternalAction, InputEvent, Observation,
 };
 use crate::model::ids::{
-    AccountKey, GridId, InstrumentId, OrderKey, RoundId, RunId, TimestampMillis,
+    AccountKey, FillKey, GridId, InstrumentId, OrderKey, RoundId, RunId, TimestampMillis,
 };
 use crate::model::market::InstrumentRules;
 use crate::model::order::{OrderSide, RejectedIntent, RepriceContext, RepriceState};
 use crate::model::state::{
-    AccountState, CellBuy, CellRound, GridCell, Lifecycle, OrderStatus, PendingBuy, PendingTrust,
-    ProtectedAssets, RestrictionReason, StrategyRuntime, StrategyState, WaitReason,
+    AccountState, ArchivedRun, CellBuy, CellRound, GridCell, Lifecycle, OrderStatus, PendingBuy,
+    PendingTrust, ProtectedAssets, RestrictionReason, StrategyBarrier, StrategyRuntime,
+    StrategyState, WaitReason,
 };
 use rust_decimal::Decimal;
 use std::collections::{BTreeMap, BTreeSet};
@@ -64,6 +65,8 @@ pub fn decide(
                 restrictions: BTreeSet::new(),
                 protected: zero_protected()?,
                 runtime: StrategyRuntime::default(),
+                barrier: StrategyBarrier::default(),
+                archived_runs: Vec::new(),
             },
         );
     }
@@ -110,6 +113,20 @@ pub fn decide(
         reprice_transition(st, input, now, &mut events, &mut actions, &mut plan)?;
     }
 
+    // 停止/错误屏障：状态事实照常记录，但不输出新增交易动作、不跑合并补买。
+    // 闸门在 dispatch 之后判定，能覆盖本次输入刚置位屏障的情形（如 Stop）。
+    let orders_blocked = {
+        let st = next
+            .strategies
+            .get(&strategy)
+            .ok_or_else(|| CoreError::StateConflict("strategy state missing".to_owned()))?;
+        st.lifecycle != Lifecycle::Running || st.barrier.stop || st.barrier.journal_failure
+    };
+    if orders_blocked {
+        plan = ReplenishPlan::default();
+        actions.retain(|a| !matches!(a, ExternalAction::PlaceMakerOrder { .. }));
+    }
+
     if plan.run {
         let st = next
             .strategies
@@ -144,6 +161,9 @@ fn dispatch(
     let instr = st.instrument.clone();
     let event_id = input.event_id();
     let r0 = || RoundId::new("r-0");
+    // 转换前的屏障状态：用于本批次内是否产生新订单/关闭轮次。
+    let orders_blocked =
+        st.lifecycle != Lifecycle::Running || st.barrier.stop || st.barrier.journal_failure;
 
     match input {
         InputEvent::Start {
@@ -310,31 +330,36 @@ fn dispatch(
                                     rebuy_emitted: false,
                                 });
                             }
-                            let sell_akey = key_of(&run, &grid, &round_id, ActionKind::SourceSell);
-                            rt.emitted_actions.insert(sell_akey.clone());
-                            emit(
-                                events,
-                                event_id,
-                                &sell_akey,
-                                DomainEventKind::SellIntentCreated,
-                            );
-                            emit(
-                                events,
-                                event_id,
-                                &key_of(&run, &grid, &round_id, ActionKind::NewBuy),
-                                DomainEventKind::BuyFilled,
-                            );
-                            actions.push(ExternalAction::PlaceMakerOrder {
-                                action_key: sell_akey,
-                                side: OrderSide::Sell,
-                                price: sell_price,
-                                qty: batch_qty,
-                                client_order_id: sell_client,
-                                maker_only: true,
-                            });
-                            // 卖出与底部补买是两个独立任务，不互相等待资金。
-                            plan.run = true;
-                            plan.force_bottom = true;
+                            // 停止/错误屏障期间只记录批次事实：不发卖单、不占已发意图键，
+                            // 恢复完成后由 RecoverComplete 补齐缺失的闭环动作。
+                            if !orders_blocked {
+                                let sell_akey =
+                                    key_of(&run, &grid, &round_id, ActionKind::SourceSell);
+                                rt.emitted_actions.insert(sell_akey.clone());
+                                emit(
+                                    events,
+                                    event_id,
+                                    &sell_akey,
+                                    DomainEventKind::SellIntentCreated,
+                                );
+                                emit(
+                                    events,
+                                    event_id,
+                                    &key_of(&run, &grid, &round_id, ActionKind::NewBuy),
+                                    DomainEventKind::BuyFilled,
+                                );
+                                actions.push(ExternalAction::PlaceMakerOrder {
+                                    action_key: sell_akey,
+                                    side: OrderSide::Sell,
+                                    price: sell_price,
+                                    qty: batch_qty,
+                                    client_order_id: sell_client,
+                                    maker_only: true,
+                                });
+                                // 卖出与底部补买是两个独立任务，不互相等待资金。
+                                plan.run = true;
+                                plan.force_bottom = true;
+                            }
                         }
                         OrderStatus::PartiallyFilled => {
                             let cell = rt.cells.get_mut(&grid).ok_or_else(|| {
@@ -494,7 +519,7 @@ fn dispatch(
                         }
                     }
                     plan.run = true;
-                    maybe_close_round(rt, &run, grid_id, event_id, events, plan);
+                    maybe_close_round(rt, &run, grid_id, event_id, events, plan, !orders_blocked);
                 }
                 Observation::SettlementCompleted { grid_id, round_id } => {
                     let rt = &mut st.runtime;
@@ -523,7 +548,7 @@ fn dispatch(
                         }
                     }
                     plan.run = true;
-                    maybe_close_round(rt, &run, grid_id, event_id, events, plan);
+                    maybe_close_round(rt, &run, grid_id, event_id, events, plan, !orders_blocked);
                 }
                 Observation::FeeCompleted { grid_id, round_id } => {
                     let rt = &mut st.runtime;
@@ -549,7 +574,7 @@ fn dispatch(
                         }
                     }
                     plan.run = true;
-                    maybe_close_round(rt, &run, grid_id, event_id, events, plan);
+                    maybe_close_round(rt, &run, grid_id, event_id, events, plan, !orders_blocked);
                 }
                 // Task 7 的挂单确认与撤单结果由 reprice_transition 处理；此处只登记观察。
                 Observation::SellListed {
@@ -618,18 +643,46 @@ fn dispatch(
 
         InputEvent::Control { command, .. } => match command {
             ControlCommand::Stop => {
+                if matches!(
+                    st.lifecycle,
+                    Lifecycle::Stopping | Lifecycle::Stopped | Lifecycle::Ended
+                ) {
+                    return Err(CoreError::StateConflict(
+                        "strategy is already stopping, stopped or ended".to_owned(),
+                    ));
+                }
                 st.lifecycle = Lifecycle::Stopping;
+                st.barrier.stop = true;
+                st.barrier.pending_verification = true;
                 let rt = &mut st.runtime;
-                let keys: Vec<ActionKey> = rt.pending_buys.keys().cloned().collect();
-                for k in keys {
+                // 待买意图失效：Prepared 移除，结果未知的保留待核实。
+                let invalidated: Vec<ActionKey> = rt
+                    .pending_buys
+                    .iter()
+                    .filter(|(_, p)| p.trust == PendingTrust::Prepared)
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for k in invalidated {
+                    rt.pending_buys.remove(&k);
                     rt.manual_invalidated.insert(k);
                 }
-                rt.pending_buys.clear();
-                let cancels: Vec<(GridId, OrderKey)> = rt
-                    .cells
-                    .values()
-                    .filter_map(|c| c.buy.as_ref().map(|b| (c.grid_id.clone(), b.key.clone())))
-                    .collect();
+                // 待卖/追价/拒单重试意图全部失效，旧意图不再执行。
+                rt.reprice.clear();
+                rt.rejected_intents.clear();
+                // 只撤本地可证明归属的买单与有效卖单。
+                let mut cancels: Vec<(GridId, OrderKey)> = Vec::new();
+                for c in rt.cells.values() {
+                    if let Some(b) = &c.buy {
+                        cancels.push((c.grid_id.clone(), b.key.clone()));
+                    }
+                    if let Some(r) = &c.round
+                        && !r.closed
+                        && !r.sell_terminal
+                        && let Some(k) = &r.sell_key
+                    {
+                        cancels.push((c.grid_id.clone(), k.clone()));
+                    }
+                }
                 for (g, key) in cancels {
                     actions.push(ExternalAction::CancelOrder {
                         action_key: key_of(&run, &g, &r0(), ActionKind::Cancel),
@@ -643,26 +696,121 @@ fn dispatch(
                     DomainEventKind::LifecycleChanged(Lifecycle::Stopping),
                 );
             }
-            ControlCommand::Resume => {
-                st.lifecycle = Lifecycle::Running;
-                emit(
-                    events,
-                    event_id,
-                    &key_of(&run, &GridId::new("g-ctrl"), &r0(), ActionKind::Query),
-                    DomainEventKind::LifecycleChanged(Lifecycle::Running),
-                );
+            ControlCommand::StopProgress {
+                all_orders_terminal,
+                no_unknown_requests,
+            } => {
+                if st.lifecycle != Lifecycle::Stopping {
+                    return Err(CoreError::StateConflict(
+                        "strategy is not stopping".to_owned(),
+                    ));
+                }
+                if *all_orders_terminal && *no_unknown_requests {
+                    st.lifecycle = Lifecycle::Stopped;
+                    st.barrier.pending_verification = false;
+                    emit(
+                        events,
+                        event_id,
+                        &key_of(&run, &GridId::new("g-ctrl"), &r0(), ActionKind::Query),
+                        DomainEventKind::LifecycleChanged(Lifecycle::Stopped),
+                    );
+                } else {
+                    // 撤单失败或结果未知：保持停止处理中，不宣称全部订单已撤销。
+                    emit(
+                        events,
+                        event_id,
+                        &key_of(&run, &GridId::new("g-ctrl"), &r0(), ActionKind::Query),
+                        DomainEventKind::Waiting(WaitReason::QueryOutcome),
+                    );
+                }
             }
+            ControlCommand::Resume => match st.lifecycle {
+                Lifecycle::Stopped => {
+                    st.lifecycle = Lifecycle::Running;
+                    st.barrier.stop = false;
+                    st.barrier.pending_verification = false;
+                    emit(
+                        events,
+                        event_id,
+                        &key_of(&run, &GridId::new("g-ctrl"), &r0(), ActionKind::Query),
+                        DomainEventKind::LifecycleChanged(Lifecycle::Running),
+                    );
+                }
+                Lifecycle::Error => {
+                    if st.barrier.journal_failure {
+                        return Err(CoreError::StateConflict(
+                            "journal barrier requires repair before resume".to_owned(),
+                        ));
+                    }
+                    st.lifecycle = Lifecycle::Running;
+                    emit(
+                        events,
+                        event_id,
+                        &key_of(&run, &GridId::new("g-ctrl"), &r0(), ActionKind::Query),
+                        DomainEventKind::LifecycleChanged(Lifecycle::Running),
+                    );
+                }
+                _ => {
+                    return Err(CoreError::StateConflict(
+                        "explicit resume is not allowed in the current lifecycle".to_owned(),
+                    ));
+                }
+            },
             ControlCommand::ManualRecover => {
+                // 主动 Stopped/Ended 不自动恢复；仅异常停机前仍在运行的策略进入 Recovering。
+                if !matches!(st.lifecycle, Lifecycle::Running | Lifecycle::Recovering) {
+                    return Err(CoreError::StateConflict(
+                        "stopped/ended strategies do not auto-recover".to_owned(),
+                    ));
+                }
+                st.lifecycle = Lifecycle::Recovering;
                 let rt = &mut st.runtime;
-                let queries: Vec<(GridId, OrderKey)> = rt
-                    .cells
-                    .values()
-                    .filter_map(|c| c.buy.as_ref().map(|b| (c.grid_id.clone(), b.key.clone())))
-                    .collect();
+                // 查询已知订单终态；有效卖单保留，不生成撤单动作。
+                let mut queries: Vec<(GridId, OrderKey)> = Vec::new();
+                for c in rt.cells.values() {
+                    if let Some(b) = &c.buy {
+                        queries.push((c.grid_id.clone(), b.key.clone()));
+                    }
+                    if let Some(r) = &c.round
+                        && !r.closed
+                        && let Some(k) = &r.sell_key
+                    {
+                        queries.push((c.grid_id.clone(), k.clone()));
+                    }
+                }
                 for (g, key) in queries {
                     actions.push(ExternalAction::QueryOrder {
                         action_key: key_of(&run, &g, &r0(), ActionKind::Query),
                         key,
+                    });
+                }
+                // 已终结但费用/结算未完成的已知订单，按需查询成交明细，不扩展为全账户扫描。
+                let missing_fees: Vec<(GridId, RoundId, String)> = rt
+                    .cells
+                    .values()
+                    .filter_map(|c| {
+                        let r = c.round.as_ref()?;
+                        if r.fee_complete && r.slices_settled >= r.slices_total {
+                            return None;
+                        }
+                        let cid = r
+                            .sell_key
+                            .as_ref()
+                            .map(|k| k.client_order_id.clone())
+                            .unwrap_or_else(|| format!("sell-{}", c.grid_id.as_str()));
+                        Some((c.grid_id.clone(), r.round_id.clone(), cid))
+                    })
+                    .collect();
+                for (g, rid, cid) in missing_fees {
+                    let fill = FillKey::new(
+                        account.clone(),
+                        instr.clone(),
+                        cid,
+                        format!("fee-{}", rid.as_str()),
+                    );
+                    actions.push(ExternalAction::QueryFillDetails {
+                        action_key: key_of(&run, &g, &rid, ActionKind::Query),
+                        fill,
                     });
                 }
                 emit(
@@ -672,16 +820,137 @@ fn dispatch(
                     DomainEventKind::Waiting(WaitReason::QueryOutcome),
                 );
             }
+            ControlCommand::RecoverComplete => {
+                if st.lifecycle != Lifecycle::Recovering {
+                    return Err(CoreError::StateConflict(
+                        "strategy is not recovering".to_owned(),
+                    ));
+                }
+                st.lifecycle = Lifecycle::Running;
+                let rt = &mut st.runtime;
+                let emitted = rt.emitted_actions.clone();
+                // 补齐停机期间已完成但缺少卖单意图的批次；不虚构连续底部补单。
+                let missing: Vec<(GridId, Price, BaseQty, RoundId)> = rt
+                    .cells
+                    .values()
+                    .filter_map(|c| {
+                        let r = c.round.as_ref()?;
+                        if r.closed || r.sell_terminal {
+                            return None;
+                        }
+                        let key = key_of(&run, &c.grid_id, &r.round_id, ActionKind::SourceSell);
+                        if emitted.contains(&key) {
+                            return None;
+                        }
+                        Some((
+                            c.grid_id.clone(),
+                            r.sell_price,
+                            r.batch_qty,
+                            r.round_id.clone(),
+                        ))
+                    })
+                    .collect();
+                for (g, price, q, rid) in missing {
+                    let akey = key_of(&run, &g, &rid, ActionKind::SourceSell);
+                    rt.emitted_actions.insert(akey.clone());
+                    emit(events, event_id, &akey, DomainEventKind::SellIntentCreated);
+                    actions.push(ExternalAction::PlaceMakerOrder {
+                        action_key: akey,
+                        side: OrderSide::Sell,
+                        price,
+                        qty: q,
+                        client_order_id: format!("sell-recover-{}", g.as_str()),
+                        maker_only: true,
+                    });
+                }
+                // 按当前盘口合并返买/初始候选，只补当前缺口。
+                plan.run = true;
+                emit(
+                    events,
+                    event_id,
+                    &key_of(&run, &GridId::new("g-ctrl"), &r0(), ActionKind::Query),
+                    DomainEventKind::LifecycleChanged(Lifecycle::Running),
+                );
+            }
+            ControlCommand::JournalFault { repaired } => {
+                if *repaired {
+                    st.barrier.journal_failure = false;
+                    st.restrictions.remove(&RestrictionReason::JournalFailure);
+                } else {
+                    st.lifecycle = Lifecycle::Error;
+                    st.barrier.journal_failure = true;
+                    st.restrictions.insert(RestrictionReason::JournalFailure);
+                }
+                emit(
+                    events,
+                    event_id,
+                    &key_of(&run, &GridId::new("g-ctrl"), &r0(), ActionKind::Query),
+                    DomainEventKind::LifecycleChanged(Lifecycle::Error),
+                );
+            }
             ControlCommand::EndAndRebuild {
                 run_id,
                 prices,
                 initial_buy_levels,
             } => {
-                st.lifecycle = Lifecycle::Ended;
+                // 先核实旧订单及未知请求全部终结。
+                let (exited, unsettled_fees, unresolved_slices, buy_qty) = {
+                    let rt = &st.runtime;
+                    let has_active = rt.cells.values().any(|c| {
+                        c.buy.is_some()
+                            || c.round.as_ref().is_some_and(|r| {
+                                // 未闭环批次是资产事实，不是活动订单；只有未终结的卖单才算。
+                                r.sell_key.is_some() && !r.sell_terminal && !r.closed
+                            })
+                    });
+                    let has_unknown = rt
+                        .pending_buys
+                        .values()
+                        .any(|p| p.trust == PendingTrust::SentUnknown)
+                        || st.barrier.pending_verification;
+                    if has_active || has_unknown {
+                        return Err(CoreError::StateConflict(
+                            "old orders and unknown requests must be settled first".to_owned(),
+                        ));
+                    }
+                    let mut exited = Decimal::ZERO;
+                    let mut unsettled_fees = 0u32;
+                    let mut unresolved_slices = 0u32;
+                    for c in rt.cells.values() {
+                        if let Some(b) = &c.buy {
+                            exited += b.filled_qty.get();
+                        }
+                        if let Some(r) = &c.round {
+                            exited += r.batch_qty.get();
+                            if !r.fee_complete {
+                                unsettled_fees += 1;
+                            }
+                            unresolved_slices += r.slices_total.saturating_sub(r.slices_settled);
+                        }
+                    }
+                    (exited, unsettled_fees, unresolved_slices, rt.buy_qty)
+                };
+                // 归档旧运行：旧持币退出管理，未结算项如实保留，不计为已完成收益。
+                let exited_qty = BaseQty::new(exited)?;
+                st.protected.exited_managed =
+                    st.protected.exited_managed.checked_add(exited_qty)?;
+                st.archived_runs.push(ArchivedRun {
+                    run_id: st.run_id.clone(),
+                    exited_base_qty: exited_qty,
+                    unsettled_fee_records: unsettled_fees,
+                    unresolved_slices,
+                });
+                // 新运行：新 run_id、全新 runtime，只使用计价币，旧意图不继承。
                 st.run_id = run_id.clone();
+                st.lifecycle = Lifecycle::Running;
+                st.barrier.stop = false;
+                st.barrier.journal_failure = false;
+                st.barrier.pending_verification = false;
+                st.restrictions.clear();
                 let mut fresh = StrategyRuntime {
                     prices: prices.clone(),
                     initial_buy_levels: *initial_buy_levels,
+                    buy_qty,
                     ..Default::default()
                 };
                 for (i, p) in prices.iter().enumerate() {
@@ -697,12 +966,22 @@ fn dispatch(
                         },
                     );
                 }
+                if !prices.is_empty() {
+                    fresh.bottom_index = Some(prices.len() - 1);
+                }
                 st.runtime = fresh;
+                plan.run = true;
                 emit(
                     events,
                     event_id,
                     &key_of(run_id, &GridId::new("g-ctrl"), &r0(), ActionKind::NewBuy),
                     DomainEventKind::LifecycleChanged(Lifecycle::Ended),
+                );
+                emit(
+                    events,
+                    event_id,
+                    &key_of(run_id, &GridId::new("g-ctrl"), &r0(), ActionKind::NewBuy),
+                    DomainEventKind::LifecycleChanged(Lifecycle::Running),
                 );
             }
             ControlCommand::ActionResult {
@@ -898,7 +1177,12 @@ fn maybe_close_round(
     event_id: &EventId,
     events: &mut Vec<DomainEvent>,
     plan: &mut ReplenishPlan,
+    allow_close: bool,
 ) {
+    // 停止/错误屏障期间不关闭轮次、不登记返买意图；事实保留，恢复后补齐。
+    if !allow_close {
+        return;
+    }
     let cell = match rt.cells.get_mut(grid_id) {
         Some(c) => c,
         None => return,
@@ -1406,6 +1690,7 @@ fn apply_full_fill(
     event_id: &EventId,
     events: &mut Vec<DomainEvent>,
     plan: &mut ReplenishPlan,
+    allow_close: bool,
 ) -> Result<(), CoreError> {
     {
         let cell = rt
@@ -1423,7 +1708,7 @@ fn apply_full_fill(
             round.residual = zero_qty()?;
         }
     }
-    maybe_close_round(rt, run, grid_id, event_id, events, plan);
+    maybe_close_round(rt, run, grid_id, event_id, events, plan, allow_close);
     Ok(())
 }
 
@@ -1439,6 +1724,8 @@ fn reprice_transition(
     let event_id = input.event_id();
     let run = st.run_id.clone();
     let lifecycle = st.lifecycle;
+    let orders_blocked =
+        lifecycle != Lifecycle::Running || st.barrier.stop || st.barrier.journal_failure;
     let rt = &mut st.runtime;
 
     match input {
@@ -1561,7 +1848,7 @@ fn reprice_transition(
                 };
                 if fully_filled {
                     rt.reprice.remove(grid_id);
-                    apply_full_fill(rt, &run, grid_id, event_id, events, plan)?;
+                    apply_full_fill(rt, &run, grid_id, event_id, events, plan, !orders_blocked)?;
                 } else if ready {
                     try_place_replacement(rt, &run, lifecycle, grid_id, event_id, events, actions)?;
                 }
@@ -1588,7 +1875,15 @@ fn reprice_transition(
                                 ctx.confirmed_filled_qty = ctx.planned_qty;
                             }
                             rt.reprice.remove(&grid);
-                            apply_full_fill(rt, &run, &grid, event_id, events, plan)?;
+                            apply_full_fill(
+                                rt,
+                                &run,
+                                &grid,
+                                event_id,
+                                events,
+                                plan,
+                                !orders_blocked,
+                            )?;
                         }
                         OrderStatus::PartiallyFilled => {
                             // 部分成交只累计已确认量，不重置计时。

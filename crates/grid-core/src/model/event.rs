@@ -212,8 +212,19 @@ pub enum EnvironmentChange {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ControlCommand {
     Stop,
+    /// 停止进度确认：本策略订单全部终结、无未知请求时才允许进入 Stopped。
+    StopProgress {
+        all_orders_terminal: bool,
+        no_unknown_requests: bool,
+    },
     Resume,
     ManualRecover,
+    /// 异常停机恢复完成：核实已知订单与费用后转 Running，并按当前盘口合并候选。
+    RecoverComplete,
+    /// 账本/校验错误屏障：repaired=false 置位，true 表示校验已修复（仍需显式 Resume）。
+    JournalFault {
+        repaired: bool,
+    },
     EndAndRebuild {
         run_id: RunId,
         prices: Vec<Price>,
