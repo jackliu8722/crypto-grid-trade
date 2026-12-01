@@ -930,6 +930,173 @@ fn unavailable_submit_keeps_reservation_and_queries_original_id() {
 }
 
 #[test]
+fn independent_sell_query_error_retains_one_delayed_chain() {
+    use exchange_api::AdapterError;
+
+    let mut d = driver(base_state(), "1000", 1000);
+    d.step(&start(&strat(), "independent-start")).unwrap();
+    d.action_queue.truncate(1);
+    let buy = accept_next(&mut d);
+    d.buy_fill(
+        &strat(),
+        &trade(&buy.1, "independent-buy", buy.2, buy.3, "0"),
+    )
+    .unwrap();
+    d.action_queue.retain(|queued| {
+        matches!(
+            queued.action,
+            ExternalAction::PlaceMakerOrder {
+                side: OrderSide::Sell,
+                ..
+            }
+        )
+    });
+    assert_eq!(d.action_queue.len(), 1);
+
+    d.adapter
+        .arrange_submit(Err(AdapterError::Unavailable("lost sell ack".into())));
+    assert!(matches!(
+        d.dispatch_next(&strat()),
+        SendOutcome::Failed {
+            error: DriverError::Adapter(AdapterError::Unavailable(_)),
+            ..
+        }
+    ));
+    assert_eq!(
+        d.action_queue
+            .iter()
+            .filter(|queued| matches!(queued.action, ExternalAction::QueryOrder { .. }))
+            .count(),
+        1,
+        "sell unknown must retain one query chain"
+    );
+    assert_eq!(d.funds.source_reserved, buy.2);
+    let funds = d.funds.clone();
+    let original = d.action_queue.front().unwrap().clone();
+    let ExternalAction::QueryOrder { action_key, key } = &original.action else {
+        unreachable!()
+    };
+    assert_eq!(
+        d.adapter
+            .calls()
+            .iter()
+            .filter(|call| matches!(call, Call::PlaceMaker { request } if request.draft.side == OrderSide::Sell))
+            .count(),
+        1
+    );
+
+    for (error, delay) in [
+        (AdapterError::RateLimited { retry_after_ms: 25 }, 25),
+        (
+            AdapterError::Unavailable("temporary query failure".into()),
+            1,
+        ),
+        (AdapterError::RateLimited { retry_after_ms: 0 }, 1),
+        (AdapterError::OutcomeUnknown, 1),
+    ] {
+        let failed_at = d.now.0;
+        let state = d.state.clone();
+        d.adapter.arrange_query(Err(error.clone()));
+        assert_eq!(
+            d.dispatch_next(&strat()),
+            SendOutcome::Failed {
+                action_key: action_key.clone(),
+                error: DriverError::Adapter(error),
+            }
+        );
+        assert_eq!(d.action_queue.len(), 1);
+        assert_eq!(d.state, state);
+        assert_eq!(d.funds, funds);
+        let mut expected = original.clone();
+        expected.ready_at_ms = failed_at + delay;
+        assert_eq!(d.action_queue.front(), Some(&expected));
+
+        // 重复业务结果会再次产生 Query，但不能重置已有的查询退避期限。
+        d.step(&control(
+            &format!("duplicate-sell-unknown-{failed_at}"),
+            &strat(),
+            ControlCommand::ActionResult {
+                action_key: action_key.clone(),
+                outcome: ActionOutcome::SentUnknown,
+                order_key: key.clone(),
+            },
+        ))
+        .unwrap();
+        assert_eq!(d.action_queue.len(), 1);
+        assert_eq!(d.action_queue.front(), Some(&expected));
+        let calls = d.adapter.calls();
+        assert_eq!(d.dispatch_next(&strat()), SendOutcome::Empty);
+        d.advance_time(failed_at + delay - 1);
+        assert_eq!(d.dispatch_next(&strat()), SendOutcome::Empty);
+        assert_eq!(d.adapter.calls(), calls);
+        d.advance_time(failed_at + delay);
+    }
+
+    d.adapter
+        .arrange_query(Ok(exchange_api::QueryObservation::NotFound));
+    assert!(matches!(
+        d.dispatch_next(&strat()),
+        SendOutcome::Unknown { .. }
+    ));
+    assert_eq!(d.action_queue.len(), 1);
+    assert_eq!(d.funds, funds);
+    assert_eq!(d.dispatch_next(&strat()), SendOutcome::Empty);
+    d.advance_time(d.now.0 + 1);
+
+    d.adapter
+        .arrange_query(Ok(exchange_api::QueryObservation::Found(
+            exchange_api::OrderSnapshot {
+                key: OrderKey::new(
+                    account(),
+                    instrument(),
+                    key.client_order_id.clone(),
+                    Some("found-original-sell".into()),
+                ),
+                status: OrderStatus::Open,
+                filled_qty: qty("0"),
+                cumulative_quote: amt("0"),
+            },
+        )));
+    assert!(matches!(
+        d.dispatch_next(&strat()),
+        SendOutcome::Sent { .. }
+    ));
+    assert!(d.action_queue.is_empty());
+    assert_eq!(d.funds, funds);
+    assert_eq!(
+        d.state.strategies[&strat()].runtime.cells[&action_key.grid_id]
+            .round
+            .as_ref()
+            .unwrap()
+            .sell_key
+            .as_ref()
+            .unwrap()
+            .exchange_order_id
+            .as_deref(),
+        Some("found-original-sell")
+    );
+    assert_eq!(
+        d.adapter
+            .calls()
+            .iter()
+            .filter(|call| matches!(call, Call::PlaceMaker { request } if request.draft.side == OrderSide::Sell))
+            .count(),
+        1
+    );
+    let calls = d.adapter.calls();
+    let queried: Vec<_> = calls
+        .iter()
+        .filter_map(|call| match call {
+            Call::QueryOrder { key } => Some(key),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(queried.len(), 6);
+    assert!(queried.iter().all(|actual| *actual == key));
+    d.assert_invariants();
+}
+
+#[test]
 fn unknown_query_recovers_after_temporary_failures_without_resubmitting() {
     use exchange_api::{AdapterError, OrderSnapshot, QueryObservation};
 
