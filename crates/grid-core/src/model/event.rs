@@ -4,8 +4,8 @@
 
 use crate::model::amount::{BaseQty, Price, QuoteAmount};
 use crate::model::ids::{
-    AccountKey, AttemptId, FillKey, GridId, InstrumentId, OrderKey, RoundId, RunId, StrategyId,
-    TimestampMillis,
+    AccountKey, AttemptId, FillKey, GridId, InstrumentId, OrderKey, RoundId, RunId, SliceId,
+    StrategyId, TimestampMillis,
 };
 use crate::model::market::{BookSnapshot, InstrumentRules};
 use crate::model::order::{FillObservation, OrderSide, StatusObservation};
@@ -162,19 +162,25 @@ pub enum Observation {
         run_id: RunId,
         grid_id: GridId,
         round_id: RoundId,
-        fee_complete: bool,
+        order_key: OrderKey,
+        final_filled_qty: BaseQty,
         residual: BaseQty,
-        settled_slices: u32,
     },
     SettlementCompleted {
         run_id: RunId,
         grid_id: GridId,
         round_id: RoundId,
+        order_key: OrderKey,
+        slice_id: SliceId,
+        qty: BaseQty,
     },
     FeeCompleted {
         run_id: RunId,
         grid_id: GridId,
         round_id: RoundId,
+        order_key: OrderKey,
+        slice_id: SliceId,
+        qty: BaseQty,
     },
     /// 卖单确认挂出（maker-only）：携带目标价、实际挂价、确认时间与新代次标识。
     SellListed {

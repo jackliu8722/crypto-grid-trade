@@ -580,6 +580,13 @@ fn end_and_rebuild_requires_settled_orders_then_archives_old_run() {
 #[test]
 fn fully_sold_round_is_not_counted_as_exited_holdings() {
     let s = apply(&started(), &filled("f1")).next;
+    let sell_key = state_of(&s).runtime.cells[&gid("95")]
+        .round
+        .as_ref()
+        .unwrap()
+        .sell_key
+        .clone()
+        .unwrap();
     // 卖单完全成交：剩余待售数量归零，只剩结算。
     let s = apply(
         &s,
@@ -590,9 +597,9 @@ fn fully_sold_round_is_not_counted_as_exited_holdings() {
                 run_id: run(),
                 grid_id: gid("95"),
                 round_id: rid("r-1"),
-                fee_complete: true,
+                order_key: sell_key,
+                final_filled_qty: qty("0.1"),
                 residual: qty("0"),
-                settled_slices: 1,
             },
         },
     )

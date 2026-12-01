@@ -1,15 +1,15 @@
 # 第一阶段验收与实际验证记录
 
-本记录只登记实际检查和本地模拟验证。历史记录保存在 Git 中；第三轮曾有 132 个测试通过，但第四轮继续复现了缺陷，旧的完成结论不能作为当前正确性的证明。
+本记录只登记实际检查和本地模拟验证。历史记录保存在 Git 中；第四轮曾有 161 个测试通过，合并后审查仍复现七项缺陷；旧的完成结论不能作为当前正确性的证明。
 
 ## 1. 本轮对象
 
 | 项目 | 实际状态 |
 | --- | --- |
 | 日期 | 2026-12-01 |
-| 分支 | `fix/phase1-review-round4` |
-| 基线 | `862f903`，本地 `main` / `origin/main` 引用相同；未向远端查询新状态 |
-| 工作区 | 本轮修改和新增文件已提交（`539aab8`）；推送、PR、合并与部署均需单独授权，实际 Git 状态以提交历史为准 |
+| 分支 | `fix/phase1-review-round5` |
+| 基线 | `0c9488f`，本地 main 的第四轮修复合并提交；未向远端查询新状态 |
+| 工作区 | 本轮修改和新增文件已按用户授权提交；推送、PR、合并与部署需单独授权，实际 Git 状态以提交历史为准 |
 | 工具链 | cargo / rustc 1.94.1；额外检查 MSRV 1.89.0 |
 | workspace | `grid-core`、`exchange-api`；无真实交易所、账户或网络访问 |
 
@@ -19,19 +19,19 @@
 
 | 命令 | 结果 |
 | --- | --- |
-| `cargo test --workspace --locked` | 退出码 0；161 passed / 0 failed |
+| `cargo test --workspace --locked --offline` | 退出码 0；186 passed / 0 failed |
 | `cargo fmt --all -- --check` | 退出码 0，无差异 |
-| `cargo clippy --workspace --all-targets --locked -- -D warnings` | 退出码 0，无 warning / error |
-| `cargo build --workspace --locked` | 退出码 0 |
-| `cargo +1.89.0 check --workspace --all-targets --locked` | 退出码 0 |
+| `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` | 退出码 0，无 warning / error |
+| `cargo build --workspace --locked --offline` | 退出码 0 |
+| `cargo +1.89.0 check --workspace --all-targets --locked --offline` | 退出码 0 |
 | `git diff --check` | 无空白错误 |
-| 新增文件单独空白检查 | 回归文件与第四轮计划使用 `git diff --no-index --check /dev/null <文件>` 检查 |
+| 新增文件单独空白检查 | 第五轮新增计划使用 `git diff --no-index --check /dev/null <文件>` 检查 |
 
-修复过程：原 9 个定向回归先观察到失败；独立复核另补 14 个边界用例，其中错误交易所 ID 拒单也观察到修复前失败、修复后通过。最后一次格式检查发现末次编辑未格式化，执行 `cargo fmt --all` 后复查通过。早先中途失败保留为修复证据，不表述为全程无失败。
+修复过程：核心原症状定向回归先观察到 5 项失败、1 项对照通过；驱动器的资金等待、原 ID 查询和成交身份回归也观察到失败。独立复核及自审增加乱序、历史份额恢复、早到身份和组装原子性回归。中途恢复 fixture、格式和 lint 问题已处理，最后检查结果以上表为准，不表述为全程无失败。
 
 ## 3. 测试清单
 
-数量来自实际测试输出及 `cargo test --workspace --locked -- --list`。所有时间、标识和成交事实显式注入，不依赖 sleep、真实凭证或交易所。
+数量来自最终整仓测试的实际输出。所有时间、标识和成交事实显式注入，不依赖 sleep、真实凭证或交易所。
 
 | 测试文件（均位于 crates/ 下） | 数量 |
 | --- | --- |
@@ -41,17 +41,35 @@
 | `grid-core/tests/lifecycle.rs` | 11 |
 | `grid-core/tests/orders.rs` | 7 |
 | `grid-core/tests/repricing.rs` | 23 |
-| `grid-core/tests/review_round4.rs` | 14 |
+| `grid-core/tests/review_round4.rs` | 27 |
 | `grid-core/tests/risk.rs` | 7 |
 | `grid-core/tests/settlement.rs` | 9 |
 | `grid-core/tests/strategy.rs` | 35 |
 | `exchange-api/tests/adapter_contract.rs` | 13 |
-| `exchange-api/tests/closed_loop.rs` | 17 |
-| **合计** | **161** |
+| `exchange-api/tests/closed_loop.rs` | 29 |
+| **合计** | **186** |
 
-另有两个 lib 测试和两个 doc-test，各 0 项。较本轮基线增加 29 项：strategy 5、repricing 2、closed_loop 8、review_round4 14。
+另有两个 lib 测试和两个 doc-test，各 0 项。较基线新增 25 项回归（核心 13、跨层 12）。本轮新增回归集中在 review_round4 与 closed_loop；既有测试按具体份额事件契约同步，未增加依赖。
 
-## 4. 第四轮修复与证据
+## 4. 第五轮修复与证据
+
+| 问题 | 本轮处理与回归 |
+| --- | --- |
+| 补买 WS 成交早于 REST ACK 丢失 | 首个可信观察将 pending 转为活动买单，保留累计；覆盖早到完全/部分成交与迟到 ACK |
+| 恢复屏障过滤卖单留下错误代次 | 被过滤动作不登记 reprice，恢复后只登记实际输出身份 |
+| 替换单沿用旧费用/结算完成 | 具体 OrderKey + SliceId + qty 独立完成覆盖；重复、乱序、冲突份额及多代次回归 |
+| 旧卖单迟到 ACK 错报资产异常 | 已知历史代次幂等合并身份，不覆盖当前代次；冲突 ID 仍拒绝 |
+| driver 成交事件 ID 碰撞 | 完整 FillKey 长度编码，买卖跨订单相同 trade ID 回归，核心批次与资金来源双向逐项核对 |
+| driver 资金不足丢动作 | 资金与盘口等待分别保留，余额/新鲜行情唤醒后重验；停止/人工取消不复活 |
+| driver 未知买单首次 NotFound 后断链 | 持续原 ID 查询并显式时间推进；查询屏障延后保留，不释放预占、不重新提交 |
+
+独立复核继续发现并修复：费用早于撤单终态不能推进、完成通知及早到 WS 状态的首个交易所 ID 未保存、恢复只查最新卖单而漏旧代次份额。自审修复具体部分卖出终态后的替换单活动标记，以及 driver 多观察成交组装的原子提交。
+
+独立 agent 在分离上下文中重新读取最终差异，执行核心专项 27 项、跨层闭环 29 项及外置独立探针 4 项，均通过；最终结论为 `No issues found in the inspected scope.`。这是 agent 独立复核，不是人类审批或远端 CI；整仓 186 项及其余检查由主代理实际执行并登记在第 2 节。
+
+原闭环测试曾把旧单 `.04` 完成后直接关闭替换单 `.06` 作为预期，已纠正为新旧代次分别费用和结算完整后才返买；依据是需求中的逐笔独立结算。没有删除有效资产断言。
+
+### 第四轮历史处理
 
 | 问题 | 最终处理与回归 |
 | --- | --- |
@@ -64,9 +82,7 @@
 | 初始确认丢交易所 ID | 启动、补买与卖单保存真实身份；缺字段回报不清空已知 ID；冲突身份不能作为成交或拒单依据 |
 | 驱动器没有接通资金与回灌 | 发送前预占；明确拒绝释放、未知保留并查原 ID；实际 FillRecord 连接数值结算和成本释放，连续两轮核对数量、成本、费用及现金 |
 
-独立 agent 在分离上下文中审阅核心，发现并复现了旧回报、交易所 ID 冲突/降级、撤单代次和重建预算问题，修复后新增 14 项回归并重新阅读最终差异，结论为 `No issues found in the inspected scope.`。这是 agent 独立上下文复核，不是人类第三方审批。驱动器另外自审了错误分类、队列归属、预占及结算路径。
-
-旧测试修正依据：最终累计 0.04 已包含的迟到 0.01 明细不能再加一次；替换挂单确认必须使用实际输出的新 ID；FILLED 只证明成交终结，不能代替费用齐全和结算完成。以上均保留外部行为断言，没有通过删断言掩盖问题。
+第四轮审阅结论仅代表当时范围；第五轮以本轮确定性回归和最终独立复核为准。
 
 ## 5. 验收追踪与边界
 
@@ -94,23 +110,22 @@ Query Found 当前只确认订单身份，成交状态和明细仍须另外输�
 
 ## 6. 完成判据
 
-本轮已确认缺陷完成修复，适用的本地测试、lint、构建和 MSRV 检查通过。整体阶段仍以实施计划及上表实际覆盖边界为准：不能把 161 个测试通过表述为全部需求、全部跨层路径、真实交易、持久化或运行系统已经完成。
+本轮已确认缺陷完成修复，适用的本地测试、lint、构建和 MSRV 检查通过。整体阶段仍以实施计划及上表实际覆盖边界为准：不能把 186 个测试通过表述为全部需求、全部跨层路径、真实交易、持久化或运行系统已经完成。
 
-本地检查不能替代远端 CI、人类审阅或生产验收。本轮没有访问账户、真实下单、撤单、推送、合并或部署。
+本地检查不能替代远端 CI、人类审阅或生产验收。截至本次提交，没有访问账户、真实下单、撤单、推送、合并或部署。
 
 ## 7. 复现
 
 在包含本轮提交的分支或合并后的 `main` 上执行：
 
 ```bash
-cargo test --workspace --locked
+cargo test --workspace --locked --offline
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo build --workspace --locked
-cargo +1.89.0 check --workspace --all-targets --locked
+cargo clippy --workspace --all-targets --locked --offline -- -D warnings
+cargo build --workspace --locked --offline
+cargo +1.89.0 check --workspace --all-targets --locked --offline
 git diff --check
-git diff --no-index --check /dev/null crates/grid-core/tests/review_round4.rs
-git diff --no-index --check /dev/null docs/superpowers/plans/2026-12-01-phase1-review-round4.md
+git diff --no-index --check /dev/null docs/superpowers/plans/2026-12-01-phase1-review-round5.md
 ```
 
 `--no-index` 检查的退出码可能表示文件有差异；应结合输出判断是否存在空白错误。

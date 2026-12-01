@@ -21,12 +21,13 @@ use grid_core::funds::AccountFunds;
 use grid_core::model::CoreError;
 use grid_core::model::amount::{BaseQty, QuoteAmount, RetentionRatio};
 use grid_core::model::event::{
-    ActionKey, ActionKind, ActionOutcome, ControlCommand, DomainEvent, EventId, ExternalAction,
-    InputEvent, Observation,
+    ActionKey, ActionKind, ActionOutcome, ControlCommand, DomainEvent, EnvironmentChange, EventId,
+    ExternalAction, InputEvent, Observation,
 };
 use grid_core::model::ids::{
-    AttemptId, FillKey, OrderKey, ReservationId, StrategyId, TimestampMillis,
+    AttemptId, FillKey, OrderKey, ReservationId, SliceId, StrategyId, TimestampMillis,
 };
+use grid_core::model::market::BookSnapshot;
 use grid_core::model::order::OrderSide;
 use grid_core::model::state::{AccountState, Lifecycle, OrderStatus, WaitReason};
 use grid_core::risk::{Permission, check_permission};
@@ -44,6 +45,8 @@ pub struct QueuedAction {
     pub action: ExternalAction,
     pub prepared_at_ms: u64,
     pub seq: u64,
+    /// 查询重试仅由显式时间推进；队列耗尽不能造成即时重查循环。
+    pub ready_at_ms: u64,
 }
 
 /// 发送前检查后的观察结果；`NotSent` 不是交易所拒单。
@@ -106,11 +109,16 @@ pub struct TestDriver {
     /// 模拟 Adapter 实际返回的下单观察；串接证据，不伪造成功。
     pub adapter_results: Vec<SubmitObservation>,
     pub adapter_errors: Vec<AdapterError>,
-    candidate: Option<(StrategyId, Transition)>,
+    candidate: Option<(InputEvent, Transition)>,
+    funds_waiting: VecDeque<QueuedAction>,
+    book_waiting: VecDeque<QueuedAction>,
+    validated_books: BTreeMap<StrategyId, BookSnapshot>,
+    invalidated_unsent: BTreeSet<(StrategyId, String)>,
     sent_attempts: BTreeSet<(StrategyId, String)>,
     placed: BTreeMap<(StrategyId, String), (ActionKey, OrderDraft)>,
     sources: BTreeMap<(StrategyId, ActionKey), (BaseQty, QuoteAmount)>,
     seen_fills: BTreeSet<FillKey>,
+    assembled_strategies: BTreeSet<StrategyId>,
     source_orders: BTreeMap<(StrategyId, ActionKey), String>,
     pub bought: Decimal,
     pub sold: Decimal,
@@ -143,10 +151,15 @@ impl TestDriver {
             adapter_results: Vec::new(),
             adapter_errors: Vec::new(),
             candidate: None,
+            funds_waiting: VecDeque::new(),
+            book_waiting: VecDeque::new(),
+            validated_books: BTreeMap::new(),
+            invalidated_unsent: BTreeSet::new(),
             sent_attempts: BTreeSet::new(),
             placed: BTreeMap::new(),
             sources: BTreeMap::new(),
             seen_fills: BTreeSet::new(),
+            assembled_strategies: BTreeSet::new(),
             source_orders: BTreeMap::new(),
             bought: Decimal::ZERO,
             sold: Decimal::ZERO,
@@ -184,13 +197,14 @@ impl TestDriver {
             action,
             prepared_at_ms: self.now.0,
             seq: self.committed_seq,
+            ready_at_ms: self.now.0,
         });
     }
 
     /// 只产生候选：不安装状态、不执行任何网络动作。
     pub fn prepare(&mut self, input: &InputEvent) -> Result<Transition, DriverError> {
         let transition = decide(&self.state, input, self.now)?;
-        self.candidate = Some((input.strategy().clone(), transition.clone()));
+        self.candidate = Some((input.clone(), transition.clone()));
         Ok(transition)
     }
 
@@ -201,16 +215,84 @@ impl TestDriver {
             self.candidate = None;
             return Err(DriverError::JournalCommitFailed);
         }
-        let (strategy, transition) = self.candidate.take().ok_or(DriverError::NoCandidate)?;
+        let (input, transition) = self.candidate.take().ok_or(DriverError::NoCandidate)?;
+        let strategy = input.strategy().clone();
         self.state = transition.next;
         self.committed_seq = self.committed_seq.saturating_add(1);
         self.events.extend(transition.events);
+        if matches!(
+            input,
+            InputEvent::Control {
+                command: ControlCommand::Stop,
+                ..
+            }
+        ) {
+            for queued in self
+                .action_queue
+                .iter()
+                .chain(&self.funds_waiting)
+                .chain(&self.book_waiting)
+            {
+                let identity = (queued.strategy.clone(), Self::attempt(&queued.action));
+                if queued.strategy == strategy
+                    && matches!(queued.action, ExternalAction::PlaceMakerOrder { .. })
+                    && !self.sent_attempts.contains(&identity)
+                {
+                    self.invalidated_unsent.insert(identity);
+                }
+            }
+        }
+        if matches!(
+            input,
+            InputEvent::Environment {
+                change: EnvironmentChange::Balance,
+                ..
+            }
+        ) {
+            // 共享余额恢复唤醒所有策略；发送时仍重新核对原意图和生命周期。
+            while let Some(queued) = self.funds_waiting.pop_back() {
+                self.action_queue.push_front(queued);
+            }
+        }
+        if let InputEvent::Environment {
+            change: EnvironmentChange::Book(book),
+            ..
+        } = &input
+            && self
+                .state
+                .strategies
+                .get(&strategy)
+                .is_some_and(|state| state.instrument == book.instrument)
+            && book.received_at <= self.now
+            && self.now.0.saturating_sub(book.received_at.0) <= self.max_age_ms
+            && self
+                .validated_books
+                .get(&strategy)
+                .is_none_or(|previous| book.received_at > previous.received_at)
+        {
+            self.validated_books.insert(strategy.clone(), book.clone());
+            let mut remaining = VecDeque::new();
+            let mut resumed = VecDeque::new();
+            while let Some(mut queued) = self.book_waiting.pop_front() {
+                if queued.strategy == strategy && book.received_at.0 > queued.prepared_at_ms {
+                    queued.prepared_at_ms = book.received_at.0;
+                    resumed.push_back(queued);
+                } else {
+                    remaining.push_back(queued);
+                }
+            }
+            self.book_waiting = remaining;
+            while let Some(queued) = resumed.pop_back() {
+                self.action_queue.push_front(queued);
+            }
+        }
         for action in transition.actions {
             self.action_queue.push_back(QueuedAction {
                 strategy: strategy.clone(),
                 action,
                 prepared_at_ms: self.now.0,
                 seq: self.committed_seq,
+                ready_at_ms: self.now.0,
             });
         }
         Ok(())
@@ -281,6 +363,126 @@ impl TestDriver {
         }
     }
 
+    fn queued_intent_is_current(&self, queued: &QueuedAction) -> bool {
+        let ExternalAction::PlaceMakerOrder {
+            action_key,
+            side,
+            price,
+            qty,
+            client_order_id,
+            ..
+        } = &queued.action
+        else {
+            return true;
+        };
+        let identity = (queued.strategy.clone(), client_order_id.clone());
+        if self.invalidated_unsent.contains(&identity) {
+            return false;
+        }
+        let Some(strategy) = self.state.strategies.get(&queued.strategy) else {
+            return false;
+        };
+        let runtime = &strategy.runtime;
+        if runtime.manual_invalidated.contains(action_key) {
+            return false;
+        }
+        match side {
+            OrderSide::Buy => {
+                runtime.pending_buys.get(action_key).is_some_and(|pending| {
+                    pending.client_order_id == *client_order_id
+                        && pending.price == *price
+                        && pending.qty == *qty
+                }) || runtime.cells.get(&action_key.grid_id).is_some_and(|cell| {
+                    cell.buy.as_ref().is_some_and(|buy| {
+                        buy.key.client_order_id == *client_order_id
+                            && buy.planned_qty == *qty
+                            && cell.price == *price
+                            && !buy.status.is_terminal()
+                    })
+                })
+            }
+            OrderSide::Sell => runtime
+                .cells
+                .get(&action_key.grid_id)
+                .and_then(|cell| cell.round.as_ref())
+                .is_some_and(|round| {
+                    round.round_id == action_key.round_id
+                        && !round.closed
+                        && !round.sell_terminal
+                        && round
+                            .sell_key
+                            .as_ref()
+                            .is_some_and(|key| key.client_order_id == *client_order_id)
+                }),
+        }
+    }
+
+    fn check_order_rules_and_book(&self, queued: &QueuedAction) -> Result<(), WaitReason> {
+        let ExternalAction::PlaceMakerOrder {
+            side,
+            price,
+            qty,
+            maker_only,
+            ..
+        } = &queued.action
+        else {
+            return Ok(());
+        };
+        let rules = self
+            .state
+            .strategies
+            .get(&queued.strategy)
+            .and_then(|strategy| strategy.runtime.rules.as_ref())
+            .ok_or(WaitReason::Rules)?;
+        let notional = price
+            .get()
+            .checked_mul(qty.get())
+            .ok_or(WaitReason::Rules)?;
+        if !maker_only
+            || rules.price_tick.get() <= Decimal::ZERO
+            || rules.qty_step.get() <= Decimal::ZERO
+            || price.get().checked_rem(rules.price_tick.get()) != Some(Decimal::ZERO)
+            || qty.get().checked_rem(rules.qty_step.get()) != Some(Decimal::ZERO)
+            || qty.get() <= Decimal::ZERO
+            || qty < &rules.min_qty
+            || qty > &rules.max_qty
+            || notional < rules.min_quote_amount.get()
+            || notional > rules.max_quote_amount.get()
+        {
+            return Err(WaitReason::Rules);
+        }
+        if let Some(book) = self.validated_books.get(&queued.strategy)
+            && (book.received_at > self.now
+                || self.now.0.saturating_sub(book.received_at.0) > self.max_age_ms
+                || match side {
+                    OrderSide::Buy => *price >= book.best_ask,
+                    OrderSide::Sell => *price <= book.best_bid,
+                })
+        {
+            return Err(WaitReason::FreshBook);
+        }
+        Ok(())
+    }
+
+    /// 稳定、无分隔符歧义地编码完整成交身份；事件类型另加前缀。
+    fn fill_identity(fill: &FillKey) -> String {
+        let account_market = format!("{:?}", fill.account.market);
+        let instrument_market = format!("{:?}", fill.instrument.market);
+        [
+            fill.account.exchange_id.as_str(),
+            fill.account.account_id.as_str(),
+            account_market.as_str(),
+            fill.instrument.base_asset.as_str(),
+            fill.instrument.quote_asset.as_str(),
+            instrument_market.as_str(),
+            fill.client_order_id.as_str(),
+            fill.exchange_fill_id.as_str(),
+        ]
+        .iter()
+        .map(|part| format!("{}:{part}", part.len()))
+        .collect()
+    }
+
     fn feed_result(
         &mut self,
         strategy: &StrategyId,
@@ -303,9 +505,14 @@ impl TestDriver {
     /// 同步测试中先检查提交屏障，再预占和发送；回执提交成功后安装核心与资金状态。
     /// 未知请求只查原 ID；不验证预占写盘与外部发送之间的崩溃窗口。
     pub fn dispatch_next(&mut self, strategy: &StrategyId) -> SendOutcome {
-        let Some(queued) = self.action_queue.pop_front() else {
+        let Some(position) = self
+            .action_queue
+            .iter()
+            .position(|queued| queued.ready_at_ms <= self.now.0)
+        else {
             return SendOutcome::Empty;
         };
+        let mut queued = self.action_queue.remove(position).unwrap();
         let action_key = queued.action.action_key().clone();
         let attempt = Self::attempt(&queued.action);
         let identity = (queued.strategy.clone(), attempt.clone());
@@ -340,12 +547,38 @@ impl TestDriver {
             self.send_log.push(outcome.clone());
             return outcome;
         }
-        let check = self.pre_send_check(strategy, &action_key, queued.prepared_at_ms, notional);
+        let mut permission_key = action_key.clone();
+        let checked_at = if matches!(queued.action, ExternalAction::QueryOrder { .. }) {
+            // 关联的业务键仍是原提交；查询本身使用查询权限且不因原报价过期停止核实。
+            permission_key.action = ActionKind::Query;
+            self.now.0
+        } else {
+            queued.prepared_at_ms
+        };
+        let check = self
+            .pre_send_check(strategy, &permission_key, checked_at, notional)
+            .and_then(|()| {
+                if self.queued_intent_is_current(&queued) {
+                    Ok(())
+                } else {
+                    Err(WaitReason::Lifecycle)
+                }
+            })
+            .and_then(|()| self.check_order_rules_and_book(&queued));
         let outcome = if let Err(reason) = check {
-            if self.sent_attempts.contains(&identity) {
+            if matches!(queued.action, ExternalAction::QueryOrder { .. }) {
+                queued.ready_at_ms = self.now.0.saturating_add(1);
+                self.action_queue.push_back(queued);
+                SendOutcome::UnknownRetained { action_key, reason }
+            } else if self.sent_attempts.contains(&identity) {
                 self.action_queue.push_front(queued);
                 SendOutcome::UnknownRetained { action_key, reason }
             } else {
+                if reason == WaitReason::Funds {
+                    self.funds_waiting.push_back(queued);
+                } else if matches!(reason, WaitReason::FreshBook | WaitReason::Rules) {
+                    self.book_waiting.push_back(queued);
+                }
                 SendOutcome::NotSent { action_key, reason }
             }
         } else if matches!(&queued.action, ExternalAction::PlaceMakerOrder { .. })
@@ -388,6 +621,18 @@ impl TestDriver {
                         ActionOutcome::StillNotFound,
                         key.clone(),
                     )?;
+                    // 核心卖单路径可能已经产生下一次查询；统一延后并补齐买单路径。
+                    if let Some(queued) = self.action_queue.iter_mut().find(|queued| {
+                        queued.strategy == *strategy
+                            && matches!(&queued.action, ExternalAction::QueryOrder { key: existing, .. } if existing == key)
+                    }) {
+                        queued.ready_at_ms = self.now.0.saturating_add(1);
+                    } else {
+                        self.enqueue(strategy, action.clone());
+                        if let Some(queued) = self.action_queue.back_mut() {
+                            queued.ready_at_ms = self.now.0.saturating_add(1);
+                        }
+                    }
                     Ok(SendOutcome::Unknown { action_key })
                 }
                 Err(error) => Err(DriverError::Adapter(error)),
@@ -618,7 +863,10 @@ impl TestDriver {
             fill.fill_key.client_order_id
         )))?;
         self.step(&InputEvent::Observation {
-            event_id: EventId::new(format!("driver-buy-{}", fill.fill_key.exchange_fill_id)),
+            event_id: EventId::new(format!(
+                "driver-buy-{}",
+                Self::fill_identity(&fill.fill_key)
+            )),
             strategy: strategy.clone(),
             observation: Observation::Order(grid_core::model::order::StatusObservation {
                 key: OrderKey::new(
@@ -636,6 +884,7 @@ impl TestDriver {
         self.sources
             .insert((strategy.clone(), action_key), (fill.qty, fill.quote));
         self.seen_fills.insert(fill.fill_key.clone());
+        self.assembled_strategies.insert(strategy.clone());
         self.bought += fill.qty.get();
         self.quote_spent += fill.quote.get();
         Ok(())
@@ -716,19 +965,61 @@ impl TestDriver {
             .retained_profit
             .checked_add(result.retained)
             .map_err(CoreError::from)?;
-        // 所有终态字段均来自本次实际成交与 settle_slice 的结果。
-        self.step(&InputEvent::Observation {
-            event_id: EventId::new(format!("driver-sell-{}", fill.fill_key.exchange_fill_id)),
+        let fill_identity = Self::fill_identity(&fill.fill_key);
+        let order_key = OrderKey::new(
+            fill.fill_key.account.clone(),
+            fill.fill_key.instrument.clone(),
+            fill.fill_key.client_order_id.clone(),
+            None,
+        );
+        let slice_id = SliceId::new(fill_identity.clone());
+        // 终态与具体份额的费用、结算分别回灌，不用汇总完成标记关闭轮次。
+        let terminal = InputEvent::Observation {
+            event_id: EventId::new(format!("driver-sell-terminal-{fill_identity}")),
             strategy: strategy.clone(),
             observation: Observation::SellTerminal {
                 run_id: action_key.run_id.clone(),
+                grid_id: action_key.grid_id.clone(),
+                round_id: action_key.round_id.clone(),
+                order_key: order_key.clone(),
+                final_filled_qty: fill.qty,
+                residual: result.remaining_qty,
+            },
+        };
+        let fee_completed = InputEvent::Observation {
+            event_id: EventId::new(format!("driver-sell-fee-{fill_identity}")),
+            strategy: strategy.clone(),
+            observation: Observation::FeeCompleted {
+                run_id: action_key.run_id.clone(),
+                grid_id: action_key.grid_id.clone(),
+                round_id: action_key.round_id.clone(),
+                order_key: order_key.clone(),
+                slice_id: slice_id.clone(),
+                qty: fill.qty,
+            },
+        };
+        let settlement_completed = InputEvent::Observation {
+            event_id: EventId::new(format!("driver-sell-settlement-{fill_identity}")),
+            strategy: strategy.clone(),
+            observation: Observation::SettlementCompleted {
+                run_id: action_key.run_id,
                 grid_id: action_key.grid_id,
                 round_id: action_key.round_id,
-                fee_complete: true,
-                residual: result.remaining_qty,
-                settled_slices: 1,
+                order_key,
+                slice_id,
+                qty: fill.qty,
             },
-        })?;
+        };
+        // 测试内一笔完整成交仍只提交一次；任何后续观察错误都不安装部分候选。
+        let mut combined = decide(&self.state, &terminal, self.now)?;
+        for input in [&fee_completed, &settlement_completed] {
+            let transition = decide(&combined.next, input, self.now)?;
+            combined.next = transition.next;
+            combined.events.extend(transition.events);
+            combined.actions.extend(transition.actions);
+        }
+        self.candidate = Some((settlement_completed, combined));
+        self.commit()?;
         self.funds = funds;
         self.sources.remove(&(strategy.clone(), source_key.clone()));
         self.source_orders.remove(&(strategy.clone(), source_key));
@@ -764,6 +1055,48 @@ impl TestDriver {
             .map(|cost| cost.get())
             .sum::<Decimal>();
         assert_eq!(source_cost, occupied_cost, "已确认批次成本与资金模型一致");
+        for (strategy_id, cost) in &self.funds.strategy_costs {
+            let source_cost = self
+                .sources
+                .iter()
+                .filter(|((source_strategy, _), _)| source_strategy == strategy_id)
+                .map(|(_, (_, cost))| cost.get())
+                .sum::<Decimal>();
+            assert_eq!(source_cost, cost.get(), "各策略的来源成本独立对应");
+        }
+        for ((strategy_id, source_key), (quantity, _)) in &self.sources {
+            let strategy = &self.state.strategies[strategy_id];
+            assert_eq!(strategy.run_id, source_key.run_id, "来源属于当前运行");
+            let round = strategy.runtime.cells[&source_key.grid_id]
+                .round
+                .as_ref()
+                .expect("每个已记账来源必须有核心活动轮次");
+            assert_eq!(round.round_id, source_key.round_id, "来源轮次身份一致");
+            assert!(!round.closed, "已结算关闭轮次不得继续占用来源");
+            assert_eq!(round.batch_qty, *quantity, "批次总量与来源逐项一致");
+            assert_eq!(round.remaining_qty, *quantity, "未售来源与核心逐项一致");
+        }
+        // 直接 step 输入的状态机用例没有组装资金；仅对成交组装的策略做反向核对。
+        for strategy_id in &self.assembled_strategies {
+            let strategy = &self.state.strategies[strategy_id];
+            for cell in strategy.runtime.cells.values() {
+                if let Some(round) = &cell.round
+                    && !round.closed
+                {
+                    let source_key = ActionKey {
+                        run_id: strategy.run_id.clone(),
+                        grid_id: cell.grid_id.clone(),
+                        round_id: round.round_id.clone(),
+                        action: ActionKind::NewBuy,
+                    };
+                    assert!(
+                        self.sources
+                            .contains_key(&(strategy_id.clone(), source_key)),
+                        "每个核心活动轮次必须有独立已记账来源"
+                    );
+                }
+            }
+        }
         assert_eq!(
             self.funds.free.get(),
             self.initial_free + self.quote_returned - self.quote_spent + source_cost,

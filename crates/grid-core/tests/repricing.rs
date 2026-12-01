@@ -10,7 +10,7 @@ use grid_core::model::event::{
     EventId, ExternalAction, InputEvent, Observation,
 };
 use grid_core::model::ids::{
-    AttemptId, GridId, OrderKey, RoundId, RunId, StrategyId, TimestampMillis,
+    AttemptId, GridId, OrderKey, RoundId, RunId, SliceId, StrategyId, TimestampMillis,
 };
 use grid_core::model::market::{BookSnapshot, InstrumentRules};
 use grid_core::model::order::{OrderSide, RepriceState, StatusObservation};
@@ -211,6 +211,9 @@ fn fee_completed(eid: &str) -> InputEvent {
             run_id: run(),
             grid_id: gid("95"),
             round_id: rid("r-1"),
+            order_key: order_key("sell-5-run-1-95-1"),
+            slice_id: SliceId::new("original-sell-fill"),
+            qty: qty("0.04"),
         },
     }
 }
@@ -338,7 +341,7 @@ fn replacement_is_blocked_when_not_running() {
     let s = apply_at(&base, &book("100.5", 60_000, "b2"), 60_000).next;
     let s = apply_at(&s, &time(60_000), 60_000).next;
     let s = not_running(s, Lifecycle::Stopping);
-    let t = apply(&s, &cancel("c1", true, "0", true));
+    let t = apply(&s, &cancel("c1", true, "0.04", true));
     assert!(sell_prices(&t).is_empty(), "Stopping 不挂替换单");
     let ctx = t
         .next
@@ -364,7 +367,7 @@ fn replacement_is_blocked_when_not_running() {
     // (c) 费用补齐从 TerminalConfirmed 转 ReadyToReplace 时同样被拦。
     let s = apply_at(&base, &book("100.5", 60_000, "b4"), 60_000).next;
     let s = apply_at(&s, &time(60_000), 60_000).next;
-    let s = apply(&s, &cancel("c2", true, "0", false)).next;
+    let s = apply(&s, &cancel("c2", true, "0.04", false)).next;
     let s = not_running(s, Lifecycle::Stopping);
     let t4 = apply(&s, &fee_completed("fee2"));
     assert!(sell_prices(&t4).is_empty());
@@ -571,7 +574,7 @@ fn missing_fees_block_replacement_until_completed() {
     let s = with_context("101", "101", 0);
     let s = apply_at(&s, &book("100.5", 60_000, "b2"), 60_000).next;
     let t = apply_at(&s, &time(60_000), 60_000);
-    let no_fees = apply(&t.next, &cancel("c1", true, "0", false));
+    let no_fees = apply(&t.next, &cancel("c1", true, "0.04", false));
     assert!(sell_prices(&no_fees).is_empty(), "费用缺失不替换");
     let with_fees = apply(&no_fees.next, &fee_completed("fee1"));
     assert_eq!(sell_prices(&with_fees), vec!["100.5"]);
@@ -594,12 +597,37 @@ fn full_fill_closes_round_without_replacement() {
     let done = apply(
         &done.next,
         &InputEvent::Observation {
+            event_id: ev("full-fee"),
+            strategy: strat(),
+            observation: Observation::FeeCompleted {
+                run_id: run(),
+                grid_id: gid("95"),
+                round_id: rid("r-1"),
+                order_key: order_key("sell-5-run-1-95-1"),
+                slice_id: SliceId::new("full-sell-fill"),
+                qty: qty("0.1"),
+            },
+        },
+    );
+    assert!(
+        !done
+            .events
+            .iter()
+            .any(|e| e.kind == DomainEventKind::RoundClosed),
+        "费用齐全仍须等待对应份额结算"
+    );
+    let done = apply(
+        &done.next,
+        &InputEvent::Observation {
             event_id: ev("full-settle"),
             strategy: strat(),
             observation: Observation::SettlementCompleted {
                 run_id: run(),
                 grid_id: gid("95"),
                 round_id: rid("r-1"),
+                order_key: order_key("sell-5-run-1-95-1"),
+                slice_id: SliceId::new("full-sell-fill"),
+                qty: qty("0.1"),
             },
         },
     );
