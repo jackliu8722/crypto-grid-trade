@@ -1168,11 +1168,17 @@ fn remaining_qty(ctx: &RepriceContext) -> Result<BaseQty, CoreError> {
 fn check_timeouts(
     rt: &mut StrategyRuntime,
     run: &RunId,
+    lifecycle: Lifecycle,
     now_ms: u64,
     event_id: &EventId,
     events: &mut Vec<DomainEvent>,
     actions: &mut Vec<ExternalAction>,
 ) -> Result<(), CoreError> {
+    // 需求第 3.8 节：停止中或已停止时不因追价计时器新增订单。
+    // 保守处理：只有 Running 才允许超时追价，Starting/Recovering/Error/Ended 同样不触发。
+    if lifecycle != Lifecycle::Running {
+        return Ok(());
+    }
     let best_ask = rt.best_ask;
     let rules = rt.rules.clone();
     let grids: Vec<GridId> = rt.reprice.keys().cloned().collect();
@@ -1422,6 +1428,7 @@ fn reprice_transition(
 ) -> Result<(), CoreError> {
     let event_id = input.event_id();
     let run = st.run_id.clone();
+    let lifecycle = st.lifecycle;
     let rt = &mut st.runtime;
 
     match input {
@@ -1624,7 +1631,7 @@ fn reprice_transition(
                 }
             }
             EnvironmentChange::Time(ts) => {
-                check_timeouts(rt, &run, ts.0, event_id, events, actions)?;
+                check_timeouts(rt, &run, lifecycle, ts.0, event_id, events, actions)?;
             }
             _ => {}
         },

@@ -14,7 +14,7 @@ use grid_core::model::ids::{
 };
 use grid_core::model::market::{BookSnapshot, InstrumentRules};
 use grid_core::model::order::{OrderSide, StatusObservation};
-use grid_core::model::state::{AccountState, OrderStatus, WaitReason};
+use grid_core::model::state::{AccountState, Lifecycle, OrderStatus, WaitReason};
 use grid_core::strategy::{Transition, decide};
 use support::*;
 
@@ -222,6 +222,14 @@ fn action_result(eid: &str, outcome: ActionOutcome) -> InputEvent {
     }
 }
 
+fn control_cmd(eid: &str, command: ControlCommand) -> InputEvent {
+    InputEvent::Control {
+        event_id: ev(eid),
+        strategy: strat(),
+        command,
+    }
+}
+
 fn sell_prices(t: &Transition) -> Vec<String> {
     t.actions
         .iter()
@@ -317,6 +325,39 @@ fn no_reprice_before_wait_elapsed() {
     let t = apply_at(&s, &time(30_000), 30_000);
     assert_eq!(cancel_count(&t), 0, "60 秒前不追价");
     assert!(sell_prices(&t).is_empty());
+}
+
+#[test]
+fn timer_does_not_reprice_when_not_running() {
+    // 停止中：计时器满 60 秒且有更低合法候选，也不撤改。
+    let s = with_context("101", "101", 0);
+    let s = apply(&s, &control_cmd("stop1", ControlCommand::Stop)).next;
+    let s = apply_at(&s, &book("100.5", 60_000, "b2"), 60_000).next;
+    let t = apply_at(&s, &time(60_000), 60_000);
+    assert_eq!(cancel_count(&t), 0, "Stopping 不因追价计时器新增订单");
+    assert!(sell_prices(&t).is_empty());
+    assert!(!t.events.iter().any(|e| matches!(
+        e.kind,
+        DomainEventKind::RepriceRequested | DomainEventKind::CancelPrepared
+    )));
+
+    // 已停止：测试驱动器显式构造 Stopped 状态。
+    let s = with_context("101", "101", 0);
+    let mut s = apply(&s, &control_cmd("stop2", ControlCommand::Stop)).next;
+    s.strategies.get_mut(&strat()).unwrap().lifecycle = Lifecycle::Stopped;
+    let s = apply_at(&s, &book("100.5", 60_000, "b3"), 60_000).next;
+    let t = apply_at(&s, &time(60_000), 60_000);
+    assert_eq!(cancel_count(&t), 0, "Stopped 不因追价计时器新增订单");
+    assert!(!t.events.iter().any(|e| matches!(
+        e.kind,
+        DomainEventKind::RepriceRequested | DomainEventKind::CancelPrepared
+    )));
+
+    // 对照：Running 下同样的输入仍按规则触发撤单。
+    let s = with_context("101", "101", 0);
+    let s = apply_at(&s, &book("100.5", 60_000, "b4"), 60_000).next;
+    let t = apply_at(&s, &time(60_000), 60_000);
+    assert_eq!(cancel_count(&t), 1, "Running 仍允许超时追价");
 }
 
 #[test]
