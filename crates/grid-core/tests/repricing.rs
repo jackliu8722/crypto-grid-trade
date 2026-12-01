@@ -78,6 +78,8 @@ fn rules(max_notional: &str) -> InstrumentRules {
 
 fn start() -> InputEvent {
     InputEvent::Start {
+        rules: test_rules(),
+        grid_quote_amount: "9.5".parse().unwrap(),
         event_id: ev("ev-start"),
         strategy: strat(),
         run_id: run(),
@@ -191,6 +193,7 @@ fn cancel(eid: &str, terminal: bool, filled_qty: &str, fees: bool) -> InputEvent
         event_id: ev(eid),
         strategy: strat(),
         observation: Observation::CancelOutcome {
+            order_key: order_key("sell-5-run-1-95-1"),
             grid_id: gid("95"),
             round_id: rid("r-1"),
             terminal,
@@ -205,6 +208,7 @@ fn fee_completed(eid: &str) -> InputEvent {
         event_id: ev(eid),
         strategy: strat(),
         observation: Observation::FeeCompleted {
+            run_id: run(),
             grid_id: gid("95"),
             round_id: rid("r-1"),
         },
@@ -216,7 +220,7 @@ fn action_result(eid: &str, outcome: ActionOutcome) -> InputEvent {
         event_id: ev(eid),
         strategy: strat(),
         command: ControlCommand::ActionResult {
-            order_key: None,
+            order_key: order_key("sell-5-run-1-95-1"),
             action_key: ak("95", ActionKind::ReplaceSell),
             outcome,
         },
@@ -271,7 +275,7 @@ fn with_context(price: &str, ask: &str, at: u64) -> AccountState {
     let s = apply_at(&s, &book(ask, at, "b1"), at).next;
     // 完全买入建立 CellRound，使完全成交可转整轮结算。
     let s = apply_at(&s, &filled("f0"), at).next;
-    apply_at(&s, &sell_listed(price, at, 0, "sell-95-g0"), at).next
+    apply_at(&s, &sell_listed(price, at, 0, "sell-5-run-1-95-1"), at).next
 }
 
 // ---------------------------------------------------------------- 价格与 maker
@@ -381,11 +385,16 @@ fn retry_rejected_is_blocked_when_not_running() {
 
     // 买单 maker 拒单（无 reprice 上下文）后停止：新鲜盘口不重挂。
     let s = started();
-    let s = apply(
-        &s,
-        &action_result("rej2", ActionOutcome::DefinitivelyRejected),
-    )
-    .next;
+    let buy_result = InputEvent::Control {
+        event_id: ev("rej2"),
+        strategy: strat(),
+        command: ControlCommand::ActionResult {
+            action_key: ak("95", ActionKind::NewBuy),
+            outcome: ActionOutcome::DefinitivelyRejected,
+            order_key: order_key("buy-95"),
+        },
+    };
+    let s = apply(&s, &buy_result).next;
     assert!(
         !s.strategies
             .get(&strat())
@@ -507,7 +516,7 @@ fn partial_fill_does_not_reset_timer() {
             event_id: ev("partial"),
             strategy: strat(),
             observation: Observation::Order(StatusObservation {
-                key: OrderKey::new(account(), instrument("BTC"), "sell-95-g0", None),
+                key: OrderKey::new(account(), instrument("BTC"), "sell-5-run-1-95-1", None),
                 status: OrderStatus::PartiallyFilled,
                 cumulative_qty: Some(qty("0.04")),
                 action_key: ak("95", ActionKind::SourceSell),
@@ -527,9 +536,13 @@ fn replacement_listing_resets_timer() {
     let s = with_context("101", "101", 0);
     let s = apply_at(&s, &book("100.5", 60_000, "b2"), 60_000).next;
     let t = apply_at(&s, &time(60_000), 60_000);
-    let s = apply(&t.next, &cancel("c1", true, "0", true)).next;
+    let replacement = apply(&t.next, &cancel("c1", true, "0", true));
+    let s = replacement.next;
+    let client = s.strategies[&strat()].runtime.reprice[&gid("95")]
+        .client_order_id
+        .clone();
     // 新代次确认挂出时间 60_000 后重新计时。
-    let s = apply_at(&s, &sell_listed("100.5", 60_000, 1, "sell-95-g1"), 60_000).next;
+    let s = apply_at(&s, &sell_listed("100.5", 60_000, 1, &client), 60_000).next;
     let s = apply_at(&s, &book("100.2", 90_000, "b3"), 90_000).next;
     assert_eq!(cancel_count(&apply_at(&s, &time(90_000), 90_000)), 0);
     let t2 = apply_at(&s, &time(120_000), 120_000);
@@ -572,6 +585,25 @@ fn full_fill_closes_round_without_replacement() {
     let done = apply(&t.next, &cancel("c1", true, "0.1", true));
     assert!(sell_prices(&done).is_empty(), "完全成交不再挂替换单");
     assert!(
+        !done
+            .events
+            .iter()
+            .any(|e| e.kind == DomainEventKind::RoundClosed),
+        "成交终结不代表结算完成"
+    );
+    let done = apply(
+        &done.next,
+        &InputEvent::Observation {
+            event_id: ev("full-settle"),
+            strategy: strat(),
+            observation: Observation::SettlementCompleted {
+                run_id: run(),
+                grid_id: gid("95"),
+                round_id: rid("r-1"),
+            },
+        },
+    );
+    assert!(
         done.events
             .iter()
             .any(|e| e.kind == DomainEventKind::RoundClosed)
@@ -589,7 +621,7 @@ fn duplicate_or_stale_sell_listed_does_not_erase_maker_rejection() {
     )
     .next;
     // 同代次的重复/迟到挂单确认（不同 event_id）不得覆盖上下文、抹除拒单重试意图。
-    let stale = apply(&rejected, &sell_listed("101", 1, 0, "sell-95-g0")).next;
+    let stale = apply(&rejected, &sell_listed("101", 1, 0, "sell-5-run-1-95-1")).next;
     let fresh = apply_at(&stale, &book("100.5", 2000, "b2"), 2000);
     assert_eq!(
         sell_prices(&fresh),
@@ -671,11 +703,11 @@ fn late_fill_after_cancel_is_recorded_once_without_recomputing() {
     let done = apply(&t.next, &cancel("c1", true, "0.04", true));
     assert_eq!(sell_prices(&done), vec!["100.5"]);
 
-    // 先收到取消、再补录一笔此前遗漏的成交：不重算已结算份额，不发第二个替换单。
+    // 最终累计已包含这笔迟到明细：只补明细，不把同一成交再次累加。
     let late = InputEvent::Observation {
         event_id: ev("late-fill"),
         strategy: strat(),
-        observation: Observation::Fill(fill("sell-95-g0", "fill-1", "0.01", "1", "0")),
+        observation: Observation::Fill(fill("sell-5-run-1-95-1", "fill-1", "0.01", "1", "0")),
     };
     let t2 = apply(&done.next, &late);
     assert!(sell_prices(&t2).is_empty());
@@ -690,7 +722,7 @@ fn late_fill_after_cancel_is_recorded_once_without_recomputing() {
         .reprice
         .get(&gid("95"))
         .unwrap();
-    assert_eq!(ctx.confirmed_filled_qty, qty("0.05"));
+    assert_eq!(ctx.confirmed_filled_qty, qty("0.04"));
 }
 
 #[test]
@@ -698,7 +730,8 @@ fn dynamic_rules_block_reprice_without_changing_price() {
     // max_quote_amount 很小，候选 100.5 * 0.1 = 10.05 超出上限。
     let s = apply(&started(), &rules_input("5", "r1")).next;
     let s = apply_at(&s, &book("101", 0, "b1"), 0).next;
-    let s = apply_at(&s, &sell_listed("101", 0, 0, "sell-95-g0"), 0).next;
+    let s = apply_at(&s, &filled("dynamic-fill"), 0).next;
+    let s = apply_at(&s, &sell_listed("101", 0, 0, "sell-5-run-1-95-1"), 0).next;
     let s = apply_at(&s, &book("100.5", 60_000, "b2"), 60_000).next;
     let t = apply_at(&s, &time(60_000), 60_000);
     assert_eq!(cancel_count(&t), 0, "动态规则不满足则不撤改");
@@ -718,7 +751,7 @@ fn every_external_order_is_maker_only() {
         rules_input("100000", "r1"),
         book("101", 1000, "b1"),
         filled("f1"),
-        sell_listed("101", 1000, 0, "sell-95-g0"),
+        sell_listed("101", 1000, 0, "sell-5-run-1-95-1"),
         book("100.5", 61_000, "b2"),
         time(61_000),
         cancel("c1", true, "0", true),
@@ -748,5 +781,80 @@ fn every_external_order_is_maker_only() {
     assert!(
         all.iter()
             .all(|a| matches!(a, ExternalAction::PlaceMakerOrder { .. }))
+    );
+}
+
+// 第四轮独立复核回归。
+#[test]
+fn recheck_sell_retry_unknown_queries_latest_id() {
+    let s = with_context("101", "101", 0);
+    let rej = apply(
+        &s,
+        &action_result("review-rejected", ActionOutcome::DefinitivelyRejected),
+    );
+    let retry = apply_at(&rej.next, &book("100.5", 2000, "review-new-book"), 2000);
+    let cid = retry
+        .actions
+        .iter()
+        .find_map(|a| match a {
+            ExternalAction::PlaceMakerOrder {
+                side: OrderSide::Sell,
+                client_order_id,
+                ..
+            } => Some(client_order_id.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let mut unknown_event = action_result("review-unknown", ActionOutcome::SentUnknown);
+    if let InputEvent::Control {
+        command: ControlCommand::ActionResult { order_key: key, .. },
+        ..
+    } = &mut unknown_event
+    {
+        *key = order_key(&cid);
+    }
+    let unknown = apply_at(&retry.next, &unknown_event, 2000);
+    let queried = unknown
+        .actions
+        .iter()
+        .find_map(|a| match a {
+            ExternalAction::QueryOrder { key, .. } => Some(key.client_order_id.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        queried, cid,
+        "unknown retry must query the new request, not definitively rejected previous id"
+    );
+}
+#[test]
+fn recheck_sell_status_and_fill_must_not_double_count() {
+    let s = with_context("101", "101", 0);
+    let status = InputEvent::Observation {
+        event_id: ev("review-partial"),
+        strategy: strat(),
+        observation: Observation::Order(obs(
+            "sell-5-run-1-95-1",
+            OrderStatus::PartiallyFilled,
+            Some("0.04"),
+        )),
+    };
+    let t1 = apply(&s, &status);
+    let fill_input = InputEvent::Observation {
+        event_id: ev("review-fill"),
+        strategy: strat(),
+        observation: Observation::Fill(fill(
+            "sell-5-run-1-95-1",
+            "review-trade",
+            "0.04",
+            "4.04",
+            "0",
+        )),
+    };
+    let t2 = apply(&t1.next, &fill_input);
+    assert_eq!(
+        t2.next.strategies[&strat()].runtime.reprice[&gid("95")].confirmed_filled_qty,
+        qty("0.04"),
+        "same sell trade must not be added twice"
     );
 }

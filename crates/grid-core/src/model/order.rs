@@ -8,7 +8,7 @@ use crate::model::ids::{
 };
 use crate::model::state::{OrderStatus, SubmissionTrust};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OrderSide {
@@ -116,6 +116,15 @@ impl OrderRecord {
 
 // ---------------------------------------------------------------- Task 7：卖单撤改状态机
 
+/// 每次外部卖单独立归并累计量；旧代次保留用于迟到成交去重。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SellProgress {
+    pub order_key: OrderKey,
+    pub planned_qty: BaseQty,
+    pub fill_cumulative: BaseQty,
+    pub status_cumulative: BaseQty,
+}
+
 /// 撤改流程：只有旧单终结确认、费用齐全、旧单不再活动后才允许新代次。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RepriceState {
@@ -167,6 +176,7 @@ pub struct RepriceContext {
     pub not_found_queries: u32,
     /// 终结后补录的成交键，避免重复累计、不重算已结算份额。
     pub seen_fill_keys: BTreeSet<FillKey>,
+    pub order_progress: BTreeMap<String, SellProgress>,
 }
 
 /// 明确 maker 拒单的原意图：等待新鲜盘口后按原价、原量、maker-only 重试。

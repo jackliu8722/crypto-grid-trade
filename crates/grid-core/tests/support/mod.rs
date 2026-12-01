@@ -113,3 +113,15 @@ pub fn status(
         action_key: action_key(),
     }
 }
+
+/// 测试显式提供的已核实交易规则；不是生产默认值。
+pub fn test_rules() -> grid_core::model::market::InstrumentRules {
+    grid_core::model::market::InstrumentRules {
+        price_tick: "0.01".parse().unwrap(),
+        qty_step: "0.1".parse().unwrap(),
+        min_qty: "0.001".parse().unwrap(),
+        max_qty: "10000".parse().unwrap(),
+        min_quote_amount: "1".parse().unwrap(),
+        max_quote_amount: "1000000".parse().unwrap(),
+    }
+}

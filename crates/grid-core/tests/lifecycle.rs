@@ -64,6 +64,8 @@ fn prices() -> Vec<Price> {
 
 fn start_for(strategy: StrategyId, eid: &str) -> InputEvent {
     InputEvent::Start {
+        rules: test_rules(),
+        grid_quote_amount: "9.5".parse().unwrap(),
         event_id: ev(eid),
         strategy,
         run_id: run(),
@@ -190,8 +192,14 @@ fn stop_sets_barrier_invalidates_intents_and_cancels_only_owned_orders() {
     assert_eq!(cancel_count(&t), 3, "撤本策略 2 笔买单 + 1 笔卖单");
     assert!(new_orders(&t).is_empty(), "停止转换不新增订单");
     assert!(t.actions.iter().all(|a| match a {
-        ExternalAction::CancelOrder { key, .. } =>
-            key.client_order_id.starts_with("buy-") || key.client_order_id.starts_with("sell-"),
+        ExternalAction::CancelOrder { key, .. } => before.runtime.cells.values().any(|cell| {
+            cell.buy.as_ref().is_some_and(|buy| buy.key.matches(key))
+                || cell
+                    .round
+                    .as_ref()
+                    .and_then(|round| round.sell_key.as_ref())
+                    .is_some_and(|sell| sell.matches(key))
+        }),
         _ => true,
     }));
     assert!(
@@ -499,6 +507,7 @@ fn end_and_rebuild_requires_settled_orders_then_archives_old_run() {
     let rebuild = control(
         "rebuild-reject",
         ControlCommand::EndAndRebuild {
+            grid_quote_amount: "9.5".parse().unwrap(),
             run_id: RunId::new("run-2"),
             prices: prices(),
             initial_buy_levels: 3,
@@ -578,6 +587,7 @@ fn fully_sold_round_is_not_counted_as_exited_holdings() {
             event_id: ev("sell-done"),
             strategy: strat(),
             observation: Observation::SellTerminal {
+                run_id: run(),
                 grid_id: gid("95"),
                 round_id: rid("r-1"),
                 fee_complete: true,
@@ -595,6 +605,7 @@ fn fully_sold_round_is_not_counted_as_exited_holdings() {
         &control(
             "rebuild",
             ControlCommand::EndAndRebuild {
+                grid_quote_amount: "9.5".parse().unwrap(),
                 run_id: RunId::new("run-2"),
                 prices: prices(),
                 initial_buy_levels: 3,
@@ -632,7 +643,9 @@ fn rejected_retry_restores_placeholder_and_tracks_confirmed_order() {
         &control(
             "reject-1",
             ControlCommand::ActionResult {
-                order_key: None,
+                order_key: order_key(
+                    &state_of(&s).runtime.pending_buys[&pending_key].client_order_id,
+                ),
                 action_key: pending_key.clone(),
                 outcome: ActionOutcome::DefinitivelyRejected,
             },
@@ -713,7 +726,9 @@ fn rejected_retry_restores_placeholder_and_tracks_confirmed_order() {
         &control(
             "confirm-retry",
             ControlCommand::ActionResult {
-                order_key: None,
+                order_key: order_key(
+                    &state_of(&recheck.next).runtime.pending_buys[&retry_key].client_order_id,
+                ),
                 action_key: retry_key,
                 outcome: ActionOutcome::Confirmed,
             },

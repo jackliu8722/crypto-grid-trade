@@ -80,6 +80,8 @@ fn prices() -> Vec<Price> {
 
 fn start(points: &[(&str, &str)], levels: u32) -> InputEvent {
     InputEvent::Start {
+        rules: test_rules(),
+        grid_quote_amount: "99".parse().unwrap(),
         event_id: ev("ev-start"),
         strategy: strat(),
         run_id: run(),
@@ -170,6 +172,7 @@ fn terminal(g: &str, eid: &str, fee_complete: bool, settled: u32) -> InputEvent 
         event_id: ev(eid),
         strategy: strat(),
         observation: Observation::SellTerminal {
+            run_id: run(),
             grid_id: gid(g),
             round_id: rid("r-1"),
             fee_complete,
@@ -430,6 +433,7 @@ fn repeated_settlement_and_fee_events_do_not_open_second_round() {
             event_id: ev("ev-settle"),
             strategy: strat(),
             observation: Observation::SettlementCompleted {
+                run_id: run(),
                 grid_id: gid("990"),
                 round_id: rid("r-1"),
             },
@@ -441,6 +445,7 @@ fn repeated_settlement_and_fee_events_do_not_open_second_round() {
             event_id: ev("ev-fee"),
             strategy: strat(),
             observation: Observation::FeeCompleted {
+                run_id: run(),
                 grid_id: gid("990"),
                 round_id: rid("r-1"),
             },
@@ -525,7 +530,9 @@ fn maintenance_existing_placeholder_not_duplicated() {
         &control(
             "ev-m2",
             ControlCommand::ActionResult {
-                order_key: None,
+                order_key: order_key(
+                    &t1.next.strategies[&strat()].runtime.pending_buys[&key].client_order_id,
+                ),
                 action_key: key,
                 outcome: ActionOutcome::SentUnknown,
             },
@@ -889,7 +896,9 @@ fn second_round_closes_the_loop_after_rebuy() {
         &control(
             "confirm1",
             ControlCommand::ActionResult {
-                order_key: None,
+                order_key: order_key(
+                    &t2.next.strategies[&strat()].runtime.pending_buys[&rebuy].client_order_id,
+                ),
                 action_key: rebuy.clone(),
                 outcome: ActionOutcome::Confirmed,
             },
@@ -983,7 +992,7 @@ fn confirmed_action_result_preserves_exchange_order_identity() {
             command: ControlCommand::ActionResult {
                 action_key: pending_key.clone(),
                 outcome: ActionOutcome::Confirmed,
-                order_key: Some(real),
+                order_key: real,
             },
         },
     );
@@ -1013,10 +1022,215 @@ fn confirmed_action_result_preserves_exchange_order_identity() {
             command: ControlCommand::ActionResult {
                 action_key: pending_key,
                 outcome: ActionOutcome::Confirmed,
-                order_key: Some(wrong),
+                order_key: wrong,
             },
         },
         TimestampMillis(1000),
     );
     assert!(rejected.is_err(), "订单身份不匹配必须报错");
+}
+
+// 第四轮独立复核回归。
+#[test]
+fn recheck_archived_round_is_scoped_to_grid() {
+    let s = three_buys();
+    let filled_at = |eid: &str, client: &str, g: &str| InputEvent::Observation {
+        event_id: ev(eid),
+        strategy: strat(),
+        observation: Observation::Order(obs(client, g, "r-0", OrderStatus::Filled, Some("0.1"))),
+    };
+    let terminal_at = |eid: &str, g: &str| InputEvent::Observation {
+        event_id: ev(eid),
+        strategy: strat(),
+        observation: Observation::SellTerminal {
+            run_id: run(),
+            grid_id: gid(g),
+            round_id: rid("r-0"),
+            fee_complete: true,
+            residual: qty("0"),
+            settled_slices: 1,
+        },
+    };
+    let t1 = apply(&s, &filled_at("review-fill-990", "buy-990", "990"));
+    let t2 = apply(&t1.next, &filled_at("review-fill-980", "buy-980", "980"));
+    let t3 = apply(&t2.next, &terminal_at("review-close-990", "990"));
+    let t4 = apply(&t3.next, &terminal_at("review-close-980", "980"));
+    assert!(
+        buy_prices(&t4).contains(&"980".to_owned()),
+        "another grid with same round id must close; got {:?}",
+        t4.events
+    );
+}
+#[test]
+fn recheck_cumulative_cannot_regress_before_cancel() {
+    let s = three_buys();
+    let t1 = apply(
+        &s,
+        &order_obs(
+            "review-new",
+            "buy-990",
+            "990",
+            OrderStatus::PartiallyFilled,
+            Some("0.08"),
+        ),
+    );
+    let t2 = apply(
+        &t1.next,
+        &order_obs(
+            "review-old",
+            "buy-990",
+            "990",
+            OrderStatus::PartiallyFilled,
+            Some("0.04"),
+        ),
+    );
+    let t3 = apply(
+        &t2.next,
+        &order_obs(
+            "review-cancel",
+            "buy-990",
+            "990",
+            OrderStatus::Canceled,
+            Some("0.04"),
+        ),
+    );
+    assert_eq!(
+        t3.next.strategies[&strat()].runtime.cells[&gid("990")]
+            .round
+            .as_ref()
+            .unwrap()
+            .batch_qty,
+        qty("0.08"),
+        "confirmed bought asset must not decrease"
+    );
+}
+#[test]
+fn recheck_initial_accepted_keeps_exchange_id() {
+    let s = three_buys();
+    let t = apply(
+        &s,
+        &control(
+            "review-confirm",
+            ControlCommand::ActionResult {
+                action_key: ak("990", "r-0", ActionKind::NewBuy),
+                outcome: ActionOutcome::Confirmed,
+                order_key: OrderKey::new(
+                    account(),
+                    instrument("BTC"),
+                    "buy-990",
+                    Some("exchange-42".to_owned()),
+                ),
+            },
+        ),
+    );
+    assert_eq!(
+        t.next.strategies[&strat()].runtime.cells[&gid("990")]
+            .buy
+            .as_ref()
+            .unwrap()
+            .key
+            .exchange_order_id,
+        Some("exchange-42".to_owned())
+    );
+}
+#[test]
+fn recheck_client_id_includes_run_namespace() {
+    let make = |run_name: &str| {
+        let mut input = start(&[("990", "initial")], 1);
+        if let InputEvent::Start { run_id, .. } = &mut input {
+            *run_id = RunId::new(run_name);
+        }
+        let s = apply(&base(), &input).next;
+        let mut f = order_obs(
+            "review-fill",
+            "initial",
+            "990",
+            OrderStatus::Filled,
+            Some("0.1"),
+        );
+        if let InputEvent::Observation {
+            observation: Observation::Order(o),
+            ..
+        } = &mut f
+        {
+            o.action_key.run_id = RunId::new(run_name);
+        }
+        apply(&s, &f)
+            .actions
+            .into_iter()
+            .find_map(|a| match a {
+                ExternalAction::PlaceMakerOrder {
+                    side: OrderSide::Sell,
+                    client_order_id,
+                    ..
+                } => Some(client_order_id),
+                _ => None,
+            })
+            .unwrap()
+    };
+    assert_ne!(
+        make("run-1"),
+        make("run-2"),
+        "same account's new run must not reuse a sent id"
+    );
+}
+#[test]
+fn recheck_fixed_budget_is_not_rounded_notional() {
+    // Configured 100 quote, price 3, qty step 1: initial qty 33; next price 2 requires 50.
+    let input = InputEvent::Start {
+        rules: test_rules(),
+        grid_quote_amount: "100".parse().unwrap(),
+        event_id: ev("review-start"),
+        strategy: strat(),
+        run_id: run(),
+        instrument: instrument("BTC"),
+        prices: vec![px("2"), px("3"), px("4")],
+        initial_buy_levels: 1,
+        buy_points: vec![BuyPoint {
+            price: px("3"),
+            qty: qty("33"),
+            client_order_id: "buy-3".to_owned(),
+        }],
+    };
+    let s = apply(&base(), &input).next;
+    let r = InstrumentRules {
+        price_tick: px("1"),
+        qty_step: qty("1"),
+        min_qty: qty("1"),
+        max_qty: qty("1000"),
+        min_quote_amount: "1".parse().unwrap(),
+        max_quote_amount: "1000000".parse().unwrap(),
+    };
+    let s = apply(
+        &s,
+        &environment("review-rules", EnvironmentChange::Rules(r)),
+    )
+    .next;
+    let t = apply(
+        &s,
+        &order_obs(
+            "review-filled",
+            "buy-3",
+            "3",
+            OrderStatus::Filled,
+            Some("33"),
+        ),
+    );
+    let q = t
+        .actions
+        .iter()
+        .find_map(|a| match a {
+            ExternalAction::PlaceMakerOrder {
+                side: OrderSide::Buy,
+                qty,
+                ..
+            } => Some(*qty),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        q,
+        qty("50"),
+        "configured quote budget must survive initial quantity rounding"
+    );
 }
