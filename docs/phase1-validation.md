@@ -1,15 +1,15 @@
 # 第一阶段验收与实际验证记录
 
-本记录只登记实际检查和本地模拟验证。历史记录保存在 Git 中；第六轮曾有 197 个测试通过，合并后审查仍复现四项停止恢复与查询退避缺陷；旧的完成结论不能作为当前正确性的证明。
+本记录只登记实际检查和本地模拟验证。历史记录保存在 Git 中；第七轮曾有 203 个测试通过，对合并后的 main 独立审查仍发现两项数量合法性边界缺陷；旧的完成结论不能作为当前正确性的证明。
 
 ## 1. 本轮对象
 
 | 项目 | 实际状态 |
 | --- | --- |
 | 日期 | 2026-12-01 |
-| 分支 | `fix/phase1-review-round7` |
-| 基线 | `bb69204`，本地 main 的第六轮修复合并提交；未向远端查询新状态 |
-| 工作区 | 本轮修改和新增文件已按用户授权提交；推送、PR、合并与部署需单独授权，实际 Git 状态以提交历史为准 |
+| 分支 | `fix/phase1-review-round8` |
+| 基线 | `c2be57c`，本地 main 的第七轮修复合并提交；未向远端查询新状态 |
+| 工作区 | 本轮修改已按用户授权提交；推送、PR、合并与部署需单独授权，实际 Git 状态以提交历史为准 |
 | 工具链 | cargo / rustc 1.94.1；额外检查 MSRV 1.89.0 |
 | workspace | `grid-core`、`exchange-api`；无真实交易所、账户或网络访问 |
 
@@ -19,15 +19,15 @@
 
 | 命令 | 结果 |
 | --- | --- |
-| `cargo test --workspace --locked --offline` | 退出码 0；203 passed / 0 failed |
+| `cargo test --workspace --locked` | 退出码 0；205 passed / 0 failed |
 | `cargo fmt --all -- --check` | 退出码 0，无差异 |
-| `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` | 退出码 0，无 warning / error |
-| `cargo build --workspace --locked --offline` | 退出码 0 |
-| `cargo +1.89.0 check --workspace --all-targets --locked --offline` | 退出码 0 |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | 退出码 0，无 warning / error |
+| `cargo build --workspace --locked` | 退出码 0 |
+| `cargo +1.89.0 check --workspace --all-targets --locked` | 退出码 0 |
 | `git diff --check` | 无空白错误 |
-| 新增文件单独空白检查 | 第七轮新增计划使用 `git diff --no-index --check /dev/null <文件>` 检查 |
+| 新增文件空白检查 | 本轮无新增文件；已跟踪文件由 `git diff --check` 覆盖 |
 
-修复过程：三项正式核心原症状回归先观察到 0 passed / 3 failed；驱动器原症状回归先观察到双查询链失败。旧状态兼容回归也先因缺少新增字段失败，补上 serde 默认值后通过。随后扩展同价/涨价/低于底价盘口、部分买入终结、重复恢复、新代次清除例外及普通追价不抬价检查。最终整仓检查以上表为准。
+修复过程：对 main 的独立只读审查发现两项数量合法性边界缺陷；两项正式回归先观察到失败（0 数量买单动作、静态检查对 0 计划卖量返回 Ready），修复后转绿。另补「规则修复后可重新补买」的确定性恢复断言。最终整仓检查以上表为准。
 
 ## 3. 测试清单
 
@@ -37,32 +37,32 @@
 | --- | --- |
 | `grid-core/tests/amounts.rs` | 9 |
 | `grid-core/tests/funds.rs` | 12 |
-| `grid-core/tests/grid.rs` | 4 |
+| `grid-core/tests/grid.rs` | 5 |
 | `grid-core/tests/lifecycle.rs` | 11 |
 | `grid-core/tests/orders.rs` | 7 |
 | `grid-core/tests/repricing.rs` | 23 |
 | `grid-core/tests/review_round4.rs` | 41 |
 | `grid-core/tests/risk.rs` | 7 |
 | `grid-core/tests/settlement.rs` | 9 |
-| `grid-core/tests/strategy.rs` | 35 |
+| `grid-core/tests/strategy.rs` | 36 |
 | `exchange-api/tests/adapter_contract.rs` | 13 |
 | `exchange-api/tests/closed_loop.rs` | 32 |
-| **合计** | **203** |
+| **合计** | **205** |
 
-另有两个 lib 测试和两个 doc-test，各 0 项。较基线新增 6 项回归（核心 5、跨层 1），未删除或放宽既有断言，未增加依赖或事件字段。增加一个追价上下文布尔字段，缺字段反序列化默认为 false。
+另有两个 lib 测试和两个 doc-test，各 0 项。较第七轮基线新增 2 项回归（grid 1、strategy 1），未删除或放宽既有断言，未增加依赖、事件字段或状态字段。
 
-## 4. 第七轮修复与证据
+## 4. 第八轮审查修复与证据
+
+对 `main`（`c2be57c`）的独立只读审查重新读取核心源码，并在 `/tmp` 独立项目构造复现；生产路径基线（无网络/IO/墙钟/凭证/panic/f64/lint 抑制）干净。确认两项 🟡 Medium、一项 🟢 Low，未发现 🔴 High。
 
 | 问题 | 本轮处理与回归 |
 | --- | --- |
-| Stop 回退已确认卖单终态 | 保留 TerminalConfirmed / ReadyToReplace，不再次撤销已知终态卖单；停止后补齐费用及结算，恢复只卖剩余 .06，不重卖已成 .04 |
-| 已在目标价的卖单停止撤销后无法恢复 | 保存停止恢复标记；终态与费用核实后按当前合法候选重挂，覆盖同价、更高价及目标底价；新代次清除标记，普通追价仍不抬价 |
-| 停止期间买入成交后 Resume 缺首次卖单 | 显式恢复与 RecoverComplete 共用缺失卖单检查；覆盖全成与部分成交后终结，后续行情、最低维护及再次恢复不重复卖出 |
-| 卖单未知结果产生重复查询，绕过限频 | 查询统一按策略和完整 OrderKey 入队去重，保留已有延后期限；覆盖真实卖单提交 Err(Unavailable)、连续查询临时错误、重复 SentUnknown、NotFound 和 Found |
+| `replenish` 未校验补买数量合法性，可输出 0 数量买单 | 数量按步长对齐后校验 `> 0`、`min_qty/max_qty` 及名义额范围；不满足时保留缺口、发出 `Waiting(Rules)`、不输出动作也不占用去重标记。回归覆盖 0 数量拒绝与规则修复后重新补买 |
+| `check_static_profit` 在计划卖量为 0 时按账面估值放行 | 逐格校验 `planned_sell > 0` 且不低于 `min_qty`，否则返回带 `GridId` 的 `RuleViolation`。回归覆盖 `L=100,U=400,N=1`、步长 1、100% 留币的边界配置 |
 
-驱动器正式回归检查到期前不调用 Adapter、只提交一次卖单、持续查询同一身份、资金预占不提前释放及来源守恒。兼容测试移除序列化追价上下文中的新增字段，确认仍可读取且例外默认关闭。独立 agent 阅读最终源码、回归测试与设计差异，实际重跑核心 158 项和闭环 32 项全部通过，结论为 `No issues found in the inspected scope.`。这是独立上下文的 agent 审阅，不是人类审批或远端 CI。
+🟢 Low（`BalanceSnapshot` 对所有资产统一使用 `QuoteAmount` 计价币金额类型）仅类型语义、无正确性影响，按审查结论保持不动。两项修复均先以失败回归复现，再实施最小改动；未改公共数值接口 `estimate_sell`（其 `planned_sell=0` 由调用方显式处理），避免影响既有数值测试与驱动器装配。
 
-第六轮及更早修复证据保留在 Git 历史；旧的通过结论不替代本轮检查。
+另已复核未发现问题的范围：跨运行迟到 ACK 的双重校验、补买占位被 Canceled 消费后改补其他格（需求 A26）、轮次逐代次关闭条件、身份合并防冲突/防擦除、停止恢复与查询去重、驱动器提交闸门与守恒断言。第七轮及更早修复证据保留在 Git 历史；旧的通过结论不替代本轮检查。
 
 ## 5. 验收追踪与边界
 
@@ -90,7 +90,7 @@ Query Found 当前只确认订单身份，成交状态和明细仍须另外输�
 
 ## 6. 完成判据
 
-本轮已确认缺陷完成修复，适用的本地测试、lint、构建和 MSRV 检查通过。整体阶段仍以实施计划及上表实际覆盖边界为准：不能把 203 个测试通过表述为全部需求、全部跨层路径、真实交易、持久化或运行系统已经完成。
+本轮已确认缺陷完成修复，适用的本地测试、lint、构建和 MSRV 检查通过。整体阶段仍以实施计划及上表实际覆盖边界为准：不能把 205 个测试通过表述为全部需求、全部跨层路径、真实交易、持久化或运行系统已经完成。
 
 本地检查不能替代远端 CI、人类审阅或生产验收。截至本次提交，没有访问账户、真实下单、撤单、推送、创建 PR、合并或部署。
 
@@ -99,13 +99,12 @@ Query Found 当前只确认订单身份，成交状态和明细仍须另外输�
 在包含本轮提交的分支或合并后的 `main` 上执行：
 
 ```bash
-cargo test --workspace --locked --offline
+cargo test --workspace --locked
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --locked --offline -- -D warnings
-cargo build --workspace --locked --offline
-cargo +1.89.0 check --workspace --all-targets --locked --offline
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo build --workspace --locked
+cargo +1.89.0 check --workspace --all-targets --locked
 git diff --check
-git diff --no-index --check /dev/null docs/superpowers/plans/2026-12-01-phase1-review-round7.md
 ```
 
-`--no-index` 检查的退出码可能表示文件有差异；应结合输出判断是否存在空白错误。
+本轮无新增文件；`git diff --check` 覆盖全部已跟踪改动。

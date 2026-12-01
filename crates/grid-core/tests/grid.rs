@@ -297,3 +297,36 @@ fn static_rules_reject_configuration_not_runtime_limits() {
     assert_eq!(sel.gap, 3);
     assert!(sel.prices.is_empty());
 }
+
+#[test]
+fn static_check_rejects_zero_planned_sell() {
+    // 数量步长把回本卖量压到 0：静态检查不能靠「持仓按卖价估值」放行。
+    let strict = InstrumentRules {
+        qty_step: qty("1"),
+        ..rules("1")
+    };
+    let def = generate_grid(
+        &GridParams {
+            mode: GridMode::Arithmetic,
+            lower: px("100"),
+            upper: px("400"),
+            grid_count: 1,
+        },
+        &strict,
+    )
+    .unwrap();
+    let err = check_static_profit(&StaticCheckInput {
+        grid: &def,
+        rules: &strict,
+        grid_quote_amount: amt("100"),
+        retention: ratio("1"),
+        fee_estimate: Some(&fee("0.001")),
+        now: TimestampMillis(1000),
+    })
+    .unwrap_err();
+    assert!(matches!(err, CoreError::RuleViolation(_)));
+    assert!(
+        err.to_string().contains("grid-0"),
+        "error must name the grid: {err}"
+    );
+}
