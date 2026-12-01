@@ -6,10 +6,11 @@ mod support;
 
 use grid_core::model::amount::{BaseQty, Price};
 use grid_core::model::event::{
-    ActionKey, ActionKind, BuyPoint, ControlCommand, DomainEventKind, EventId, ExternalAction,
-    InputEvent, Observation,
+    ActionKey, ActionKind, ActionOutcome, BuyPoint, ControlCommand, DomainEventKind,
+    EnvironmentChange, EventId, ExternalAction, InputEvent, Observation,
 };
 use grid_core::model::ids::{GridId, RoundId, RunId, StrategyId, TimestampMillis};
+use grid_core::model::market::BookSnapshot;
 use grid_core::model::order::{OrderSide, StatusObservation};
 use grid_core::model::state::{
     AccountState, Lifecycle, OrderStatus, PendingTrust, StrategyState, WaitReason,
@@ -608,6 +609,109 @@ fn fully_sold_round_is_not_counted_as_exited_holdings() {
         "已全部卖出的批次不再留下退出管理的旧持币"
     );
     assert_eq!(st.protected.exited_managed, qty("0"));
+}
+
+// ---------------------------------------------------------------- M3：拒单重试占位复现
+
+#[test]
+fn rejected_retry_restores_placeholder_and_tracks_confirmed_order() {
+    // 完全买入产生一笔底部补买占位。
+    let s = apply(&started(), &filled("f1")).next;
+    let pending_key = state_of(&s)
+        .runtime
+        .pending_buys
+        .keys()
+        .next()
+        .unwrap()
+        .clone();
+    let grid = pending_key.grid_id.clone();
+
+    // 明确拒单：占位释放，意图进入 rejected_intents 等待新鲜盘口。
+    let s = apply(
+        &s,
+        &control(
+            "reject-1",
+            ControlCommand::ActionResult {
+                action_key: pending_key.clone(),
+                outcome: ActionOutcome::DefinitivelyRejected,
+            },
+        ),
+    )
+    .next;
+    let rt = &state_of(&s).runtime;
+    assert!(
+        !rt.pending_buys.contains_key(&pending_key),
+        "明确拒单释放该占位"
+    );
+    assert!(
+        rt.rejected_intents.contains_key(&grid),
+        "拒单登记为待重试意图"
+    );
+
+    // 新鲜盘口到达：模拟实现按原价重试重挂，并恢复在途占位。
+    let retry = apply_at(
+        &s,
+        &InputEvent::Environment {
+            event_id: ev("book-fresh"),
+            strategy: strat(),
+            change: EnvironmentChange::Book(BookSnapshot {
+                instrument: instrument("BTC"),
+                best_bid: px("90"),
+                best_ask: px("100"),
+                received_at: TimestampMillis(2000),
+            }),
+        },
+        2000,
+    );
+    assert_eq!(new_orders(&retry).len(), 1, "新鲜盘口触发一笔拒单重试动作");
+    let rt = &state_of(&retry.next).runtime;
+    assert!(!rt.rejected_intents.contains_key(&grid), "重试消费拒单意图");
+    assert!(
+        rt.pending_buys.values().any(|p| p.grid_id == grid),
+        "重试必须恢复 pending_buys 占位，否则确认后无法跟踪该在途买单"
+    );
+
+    // 再次检查最低数量：重试占位只计一次，不得为同一缺口重复挂单。
+    let recheck = apply(
+        &retry.next,
+        &control("recheck", ControlCommand::CheckMinimum),
+    );
+    assert!(
+        new_orders(&recheck).is_empty(),
+        "重试已占名额，最低数量维护不得重复补买同一缺口"
+    );
+    assert!(
+        state_of(&recheck.next)
+            .runtime
+            .pending_buys
+            .values()
+            .any(|p| p.grid_id == grid),
+        "最低数量维护后占位仍在"
+    );
+
+    // 重试订单确认后应登记为活动买单，资产不变量闭合。
+    let retry_key = new_orders(&retry)
+        .into_iter()
+        .find_map(|a| match a {
+            ExternalAction::PlaceMakerOrder { action_key, .. } => Some(action_key.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let confirmed = apply(
+        &recheck.next,
+        &control(
+            "confirm-retry",
+            ControlCommand::ActionResult {
+                action_key: retry_key,
+                outcome: ActionOutcome::Confirmed,
+            },
+        ),
+    );
+    let cell = state_of(&confirmed.next).runtime.cells.get(&grid).unwrap();
+    assert!(
+        cell.buy.is_some(),
+        "确认后的重试买单必须登记为活动买单，避免丢失跟踪"
+    );
 }
 
 // ---------------------------------------------------------------- 复选框 6：状态往返

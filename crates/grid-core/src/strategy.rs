@@ -1644,6 +1644,17 @@ fn try_retry_rejected(
     for r in ready {
         rt.rejected_intents.remove(&r.grid_id);
         let akey = key_of(run, &r.grid_id, &RoundId::new("r-0"), ActionKind::NewBuy);
+        // 重试发出一笔新的在途买单：恢复占位，确认后才能登记为活动买单，
+        // 并让 replenish 的缺口统计计入该格，避免为同一缺口重复补买。
+        rt.pending_buys.insert(
+            akey.clone(),
+            PendingBuy {
+                grid_id: r.grid_id.clone(),
+                price: r.price,
+                qty: r.qty,
+                trust: PendingTrust::Prepared,
+            },
+        );
         emit(
             events,
             event_id,
