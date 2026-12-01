@@ -1,0 +1,42 @@
+//! 对象安全的统一 `ExchangeAdapter` 接口。
+//!
+//! 使用装箱、Send 的 Future 保持动态分发；输入借用覆盖 Future 生命周期。
+
+use crate::types::*;
+use grid_core::fees::FeeEstimate;
+use grid_core::model::ids::{InstrumentId, OrderKey};
+use grid_core::model::market::{BookSnapshot, InstrumentRules};
+use std::future::Future;
+use std::pin::Pin;
+
+pub type AdapterFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, AdapterError>> + Send + 'a>>;
+
+pub trait ExchangeAdapter: Send + Sync {
+    fn capabilities(&self) -> Capabilities;
+
+    fn instrument_rules<'a>(
+        &'a self,
+        instrument: &'a InstrumentId,
+    ) -> AdapterFuture<'a, InstrumentRules>;
+
+    fn best_book<'a>(&'a self, instrument: &'a InstrumentId) -> AdapterFuture<'a, BookSnapshot>;
+
+    fn balances(&self) -> AdapterFuture<'_, BalanceSnapshot>;
+
+    fn estimate_fees<'a>(&'a self, order: &'a OrderDraft) -> AdapterFuture<'a, FeeEstimate>;
+
+    fn validate_order<'a>(&'a self, order: &'a OrderDraft) -> AdapterFuture<'a, ValidationResult>;
+
+    fn place_maker<'a>(
+        &'a self,
+        request: &'a PreparedOrder,
+    ) -> AdapterFuture<'a, SubmitObservation>;
+
+    fn query_order<'a>(&'a self, key: &'a OrderKey) -> AdapterFuture<'a, QueryObservation>;
+
+    fn cancel_order<'a>(&'a self, key: &'a OrderKey) -> AdapterFuture<'a, CancelObservation>;
+
+    fn order_fills<'a>(&'a self, query: &'a OrderFillQuery) -> AdapterFuture<'a, FillPage>;
+
+    fn subscribe(&self, request: SubscriptionRequest) -> AdapterFuture<'_, AdapterEventStream>;
+}

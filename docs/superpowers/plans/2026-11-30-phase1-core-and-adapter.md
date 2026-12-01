@@ -284,13 +284,13 @@ cargo test -p grid-core --test risk --locked
 
 **文件：** 根 `Cargo.toml`；`exchange-api/Cargo.toml`、`src/{lib,adapter,types}.rs`、`tests/adapter_contract.rs`、`tests/support/{mod,mock_adapter}.rs`。
 
-- [ ] 将第二个 crate 加入 workspace，定义技术设计第 7.1 节完整 `ExchangeAdapter` 接口，返回装箱、Send 的 Future；保留 `Arc<dyn ExchangeAdapter>` 可用性。必要时为生命周期增加显式关联，不能以编译不过为由删除能力。
-- [ ] 为 `Capabilities`、`ValidationResult`、`SubmitObservation`、`QueryObservation`、`CancelObservation`、`FillPage`、`AdapterEventStream` 和统一错误建立类型；传输通道不向核心泄漏。NotFound 与明确拒单、查询异常分开。
-- [ ] 检查标准接口、依赖及测试支持未引用或重新导出 `binance-sdk` 类型；未来 SDK 封装和本阶段模拟实现必须满足同一套契约，不为方便 SDK 接入改变资金、费用或未知结果语义。
-- [ ] 模拟实现放在 `tests/support`，所有返回值由测试脚本显式安排：规则、盘口、余额、估费、动态校验、下单结果、查询、撤单、分页和私有事件。使用受控队列，队列为空返回明确测试错误，不创建假成功。
-- [ ] 提供调用记录用于断言：请求类型、标识、价格、数量、查询对象及撤单对象。只记录测试数据，不接受真实 URL、环境凭证或生产调用入口。
-- [ ] 写对象安全、Send 及全部接口契约测试。至少覆盖缺 maker 能力拒绝、原价原量提交、成交分页不完整、fee 缺失、私有流断开健康事件、单次 NotFound 不等于下单失败，以及统一错误分型。
-- [ ] 同一套标准请求分别通过两组原生符号映射的模拟数据，验证策略不匹配交易所名称/原生交易对格式；这只是可替换性证据，不声称已有第二个真实交易所。
+- [x] 将第二个 crate 加入 workspace，定义技术设计第 7.1 节完整 `ExchangeAdapter` 接口，返回装箱、Send 的 Future；保留 `Arc<dyn ExchangeAdapter>` 可用性。必要时为生命周期增加显式关联，不能以编译不过为由删除能力。
+- [x] 为 `Capabilities`、`ValidationResult`、`SubmitObservation`、`QueryObservation`、`CancelObservation`、`FillPage`、`AdapterEventStream` 和统一错误建立类型；传输通道不向核心泄漏。NotFound 与明确拒单、查询异常分开。
+- [x] 检查标准接口、依赖及测试支持未引用或重新导出 `binance-sdk` 类型；未来 SDK 封装和本阶段模拟实现必须满足同一套契约，不为方便 SDK 接入改变资金、费用或未知结果语义。
+- [x] 模拟实现放在 `tests/support`，所有返回值由测试脚本显式安排：规则、盘口、余额、估费、动态校验、下单结果、查询、撤单、分页和私有事件。使用受控队列，队列为空返回明确测试错误，不创建假成功。
+- [x] 提供调用记录用于断言：请求类型、标识、价格、数量、查询对象及撤单对象。只记录测试数据，不接受真实 URL、环境凭证或生产调用入口。
+- [x] 写对象安全、Send 及全部接口契约测试。至少覆盖缺 maker 能力拒绝、原价原量提交、成交分页不完整、fee 缺失、私有流断开健康事件、单次 NotFound 不等于下单失败，以及统一错误分型。
+- [x] 同一套标准请求分别通过两组原生符号映射的模拟数据，验证策略不匹配交易所名称/原生交易对格式；这只是可替换性证据，不声称已有第二个真实交易所。
 
 ```bash
 cargo test -p exchange-api --test adapter_contract --locked
