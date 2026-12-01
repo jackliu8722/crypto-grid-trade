@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::checksum::{push_field, sha256_hex};
 use crate::error::StoreError;
+use crate::layout::create_private_file;
 use crate::record::SCHEMA_VERSION;
 
 pub const SNAPSHOT_FILE: &str = "snapshot.json";
@@ -75,8 +76,7 @@ pub fn write_snapshot(dir: &Path, snapshot: &Snapshot) -> Result<(), StoreError>
     let body = serde_json::to_string(snapshot)
         .map_err(|e| StoreError::SnapshotCorrupt(format!("serialize snapshot: {e}")))?;
     {
-        let mut file =
-            File::create(&tmp).map_err(|e| StoreError::Io(format!("create snapshot tmp: {e}")))?;
+        let mut file = create_private_file(&tmp, true)?;
         file.write_all(body.as_bytes())
             .map_err(|e| StoreError::Io(format!("write snapshot tmp: {e}")))?;
         file.sync_all()

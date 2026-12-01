@@ -27,6 +27,10 @@ pub enum StoreError {
     InvalidIdentifier(String),
     /// 日志段文件名或长度不符合布局约定。
     InvalidSegment(String),
+    /// 恢复链缺少开头历史，或段名首序号与内容不一致。
+    MissingHistory(String),
+    /// 状态文件/目录权限不符合契约 C3（目录 0700、文件 0600）。
+    Permission(String),
 }
 
 impl fmt::Display for StoreError {
@@ -47,6 +51,8 @@ impl fmt::Display for StoreError {
             Self::LockHeld(s) => write!(f, "lock held: {s}"),
             Self::InvalidIdentifier(s) => write!(f, "invalid identifier: {s}"),
             Self::InvalidSegment(s) => write!(f, "invalid segment: {s}"),
+            Self::MissingHistory(s) => write!(f, "missing ledger history: {s}"),
+            Self::Permission(s) => write!(f, "permission violation: {s}"),
         }
     }
 }

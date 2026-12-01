@@ -1,9 +1,11 @@
 //! 日志段：命名、列举、轮换与尾部隔离（契约 B.2 / 技术设计 §8.2）。
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::error::StoreError;
+use crate::layout::create_private_file;
 use crate::snapshot::sync_dir;
 
 const PREFIX: &str = "events-";
@@ -49,8 +51,7 @@ pub fn rotate(journal_dir: &Path, last_seq: u64) -> Result<PathBuf, StoreError> 
         .checked_add(1)
         .ok_or(StoreError::SequenceOverflow)?;
     let path = journal_dir.join(segment_name(next));
-    let file =
-        File::create(&path).map_err(|e| StoreError::Io(format!("create journal segment: {e}")))?;
+    let file = create_private_file(&path, true)?;
     file.sync_all()
         .map_err(|e| StoreError::Io(format!("sync journal segment: {e}")))?;
     sync_dir(journal_dir)?;
@@ -70,12 +71,13 @@ pub fn quarantine_tail(
         .and_then(|n| n.to_str())
         .ok_or_else(|| StoreError::InvalidSegment("segment has no valid file name".to_owned()))?;
     let dest = quarantine_dir.join(format!("{name}.tail"));
-    fs::write(&dest, trailing)
-        .map_err(|e| StoreError::Io(format!("write quarantine copy: {e}")))?;
-    File::open(&dest)
-        .map_err(|e| StoreError::Io(format!("open quarantine copy: {e}")))?
-        .sync_all()
-        .map_err(|e| StoreError::Io(format!("sync quarantine copy: {e}")))?;
+    {
+        let mut copy = create_private_file(&dest, true)?;
+        copy.write_all(trailing)
+            .map_err(|e| StoreError::Io(format!("write quarantine copy: {e}")))?;
+        copy.sync_all()
+            .map_err(|e| StoreError::Io(format!("sync quarantine copy: {e}")))?;
+    }
 
     let file = OpenOptions::new()
         .write(true)

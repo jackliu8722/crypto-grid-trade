@@ -14,16 +14,7 @@ pub struct FileLock {
 impl FileLock {
     /// 以独占、非阻塞方式取得锁；已被占用返回 `LockHeld`，不使用 PID 文件替代。
     pub fn acquire(path: &Path) -> Result<Self, StoreError> {
-        let mut opts = OpenOptions::new();
-        opts.create(true).read(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let file = opts
-            .open(path)
-            .map_err(|e| StoreError::Io(format!("open lock file {}: {e}", path.display())))?;
+        let file = create_private_file(path, false)?;
         match file.try_lock() {
             Ok(()) => Ok(Self { _file: file }),
             Err(std::fs::TryLockError::WouldBlock) => Err(StoreError::LockHeld(format!(
@@ -103,6 +94,112 @@ impl DataLayout {
         create_dir_mode(&self.quarantine_dir)?;
         Ok(())
     }
+}
+
+/// 以 0600 创建或打开状态文件；已存在文件也校正为 0600（契约 C3）。
+pub(crate) fn create_private_file(path: &Path, truncate: bool) -> Result<File, StoreError> {
+    let mut opts = OpenOptions::new();
+    opts.create(true).read(true).write(true);
+    if truncate {
+        opts.truncate(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts
+        .open(path)
+        .map_err(|e| StoreError::Io(format!("open state file {}: {e}", path.display())))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if file
+            .metadata()
+            .map_err(|e| StoreError::Io(format!("stat state file {}: {e}", path.display())))?
+            .permissions()
+            .mode()
+            & 0o777
+            != 0o600
+        {
+            let mut perms = file
+                .metadata()
+                .map_err(|e| StoreError::Io(format!("stat state file {}: {e}", path.display())))?
+                .permissions();
+            perms.set_mode(0o600);
+            file.set_permissions(perms)
+                .map_err(|e| StoreError::Io(format!("chmod state file {}: {e}", path.display())))?;
+        }
+    }
+    Ok(file)
+}
+
+/// 校验已有状态文件与目录权限（目录 0700、文件 0600），不满足则错误保护。
+pub fn verify_permissions(layout: &DataLayout) -> Result<(), StoreError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for dir in [
+            &layout.account_dir,
+            &layout.journal_dir,
+            &layout.quarantine_dir,
+        ] {
+            if !dir.exists() {
+                continue;
+            }
+            let mode = fs::metadata(dir)
+                .map_err(|e| StoreError::Io(format!("stat dir {}: {e}", dir.display())))?
+                .permissions()
+                .mode()
+                & 0o777;
+            if mode != 0o700 {
+                return Err(StoreError::Permission(format!(
+                    "{} is {mode:o}, expected 700",
+                    dir.display()
+                )));
+            }
+        }
+        let mut files: Vec<PathBuf> = vec![
+            layout.runtime_lock_path.clone(),
+            layout.account_lock_path.clone(),
+            layout.snapshot_current.clone(),
+            layout.snapshot_previous.clone(),
+            layout.snapshot_tmp.clone(),
+        ];
+        for dir in [&layout.journal_dir, &layout.quarantine_dir] {
+            if !dir.exists() {
+                continue;
+            }
+            for entry in fs::read_dir(dir)
+                .map_err(|e| StoreError::Io(format!("read dir {}: {e}", dir.display())))?
+            {
+                files.push(
+                    entry
+                        .map_err(|e| StoreError::Io(format!("read dir entry: {e}")))?
+                        .path(),
+                );
+            }
+        }
+        for file in files {
+            if !file.exists() {
+                continue;
+            }
+            let mode = fs::metadata(&file)
+                .map_err(|e| StoreError::Io(format!("stat file {}: {e}", file.display())))?
+                .permissions()
+                .mode()
+                & 0o777;
+            if mode != 0o600 {
+                return Err(StoreError::Permission(format!(
+                    "{} is {mode:o}, expected 600",
+                    file.display()
+                )));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = layout;
+    Ok(())
 }
 
 fn create_dir_mode(path: &Path) -> Result<(), StoreError> {

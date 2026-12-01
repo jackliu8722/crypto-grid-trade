@@ -308,6 +308,96 @@ fn tail_in_non_last_segment_is_error_protected() {
 }
 
 #[test]
+fn missing_opening_history_is_error_protected() {
+    // 无快照时首条已提交记录被删除：段名仍为 1，但内容从 seq 2 开始。
+    let dir = TestDir::new("hist-a");
+    let layout = DataLayout::new(dir.path(), "sim", "acct", "BTCUSDT").unwrap();
+    layout.create_dirs().unwrap();
+    write_lines(&layout.journal_dir.join(segment_name(1)), &[2, 3]);
+    assert!(matches!(
+        recover(&layout),
+        Err(StoreError::MissingHistory(_))
+    ));
+
+    // 删除快照与旧段、只留空的 seq-2 段：不得当作全新账户。
+    let dir = TestDir::new("hist-b");
+    let layout = DataLayout::new(dir.path(), "sim-exchange", "acct-1", "BTCUSDT").unwrap();
+    layout.create_dirs().unwrap();
+    let empty_segment = layout.journal_dir.join(segment_name(2));
+    fs::write(&empty_segment, b"").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&empty_segment).unwrap().permissions();
+        perms.set_mode(0o600);
+        fs::set_permissions(&empty_segment, perms).unwrap();
+    }
+    assert!(matches!(
+        recover(&layout),
+        Err(StoreError::MissingHistory(_))
+    ));
+    assert!(matches!(
+        Ledger::open(config(&dir)),
+        Err(StoreError::MissingHistory(_))
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn all_state_files_are_created_0600() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TestDir::new("priv");
+    let (mut ledger, _) = Ledger::open(config(&dir)).unwrap();
+    ledger.append("b-1", 10, r#"{"events":[]}"#).unwrap();
+    ledger.take_snapshot(r#"{"s":1}"#).unwrap();
+    let layout = ledger.layout();
+    let mut paths = vec![
+        layout.runtime_lock_path.clone(),
+        layout.account_lock_path.clone(),
+        layout.snapshot_current.clone(),
+    ];
+    for dir_path in [&layout.journal_dir, &layout.quarantine_dir] {
+        for entry in fs::read_dir(dir_path).unwrap() {
+            paths.push(entry.unwrap().path());
+        }
+    }
+    for p in paths {
+        if !p.exists() {
+            continue;
+        }
+        assert_eq!(
+            fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "{} must be 0600",
+            p.display()
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn loose_existing_state_file_permissions_are_rejected() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TestDir::new("loose");
+    {
+        let (mut ledger, _) = Ledger::open(config(&dir)).unwrap();
+        ledger.append("b-1", 10, r#"{"events":[]}"#).unwrap();
+        let segment = list_segments(&ledger.layout().journal_dir)
+            .unwrap()
+            .pop()
+            .unwrap()
+            .1;
+        let mut perms = fs::metadata(&segment).unwrap().permissions();
+        perms.set_mode(0o644);
+        fs::set_permissions(&segment, perms).unwrap();
+    }
+    assert!(matches!(
+        Ledger::open(config(&dir)),
+        Err(StoreError::Permission(_))
+    ));
+}
+
+#[test]
 fn snapshot_fallback_when_current_missing_keeps_recovery_chain() {
     let dir = TestDir::new("fallback");
     let layout = DataLayout::new(dir.path(), "sim", "acct", "BTCUSDT").unwrap();
