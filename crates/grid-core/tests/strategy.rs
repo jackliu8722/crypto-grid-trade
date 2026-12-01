@@ -12,7 +12,7 @@ use grid_core::model::event::{
     EnvironmentChange, EventId, ExternalAction, InputEvent, Observation,
 };
 use grid_core::model::ids::{GridId, RoundId, RunId, StrategyId, TimestampMillis};
-use grid_core::model::market::BookSnapshot;
+use grid_core::model::market::{BookSnapshot, InstrumentRules};
 use grid_core::model::order::{OrderSide, StatusObservation};
 use grid_core::model::state::{AccountState, OrderStatus};
 use grid_core::strategy::{Transition, decide};
@@ -748,4 +748,209 @@ fn environment_inputs_cover_book_health_and_now() {
     );
     let st = t2.next.strategies.get(&strat()).unwrap();
     assert_eq!(st.runtime.last_observed_ms, 1000);
+}
+
+// ---------------------------------------------------------------- 第三轮独立审阅回归
+
+fn three_buys() -> AccountState {
+    started(
+        &[("990", "buy-990"), ("980", "buy-980"), ("970", "buy-970")],
+        3,
+    )
+}
+
+fn buy_cids(t: &Transition) -> Vec<String> {
+    t.actions
+        .iter()
+        .filter_map(|a| match a {
+            ExternalAction::PlaceMakerOrder {
+                side: OrderSide::Buy,
+                client_order_id,
+                ..
+            } => Some(client_order_id.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn status_and_fill_reports_are_merged_not_double_counted() {
+    let s = three_buys();
+    let s = apply(
+        &s,
+        &order_obs(
+            "p1",
+            "buy-990",
+            "990",
+            OrderStatus::PartiallyFilled,
+            Some("0.04"),
+        ),
+    )
+    .next;
+    let s = apply(
+        &s,
+        &InputEvent::Observation {
+            event_id: ev("f1"),
+            strategy: strat(),
+            observation: Observation::Fill(fill("buy-990", "x1", "0.04", "1", "0")),
+        },
+    )
+    .next;
+    let buy = s
+        .strategies
+        .get(&strat())
+        .unwrap()
+        .runtime
+        .cells
+        .get(&gid("990"))
+        .unwrap()
+        .buy
+        .as_ref()
+        .unwrap();
+    assert_eq!(buy.filled_qty, qty("0.04"), "同一笔成交不能双计");
+}
+
+#[test]
+fn fill_beyond_planned_quantity_is_rejected_not_truncated() {
+    let s = three_buys();
+    let input = InputEvent::Observation {
+        event_id: ev("f-over"),
+        strategy: strat(),
+        observation: Observation::Fill(fill("buy-990", "x1", "0.2", "1", "0")),
+    };
+    assert!(
+        decide(&s, &input, TimestampMillis(1000)).is_err(),
+        "逐笔成交超过计划量必须报资产异常，不得静默截断"
+    );
+}
+
+#[test]
+fn cancel_terminal_cumulative_creates_residual_round() {
+    let s = three_buys();
+    let t = apply(
+        &s,
+        &order_obs("c1", "buy-990", "990", OrderStatus::Canceled, Some("0.05")),
+    );
+    assert_eq!(sell_prices(&t).len(), 1, "终态累计成交必须形成残余卖单");
+    assert!(
+        t.next
+            .strategies
+            .get(&strat())
+            .unwrap()
+            .runtime
+            .cells
+            .get(&gid("990"))
+            .unwrap()
+            .round
+            .is_some(),
+        "残余批次已建立"
+    );
+}
+
+#[test]
+fn rebuy_uses_a_fresh_client_order_id_and_archives_old_round() {
+    let s = three_buys();
+    let t1 = apply(&s, &filled("f1", "buy-990", "990"));
+    let t2 = apply(&t1.next, &terminal("990", "st1", true, 1));
+    let cids = buy_cids(&t2);
+    assert!(!cids.is_empty(), "首轮关闭应产生返买动作");
+    assert!(
+        cids.iter().all(|c| c != "buy-990"),
+        "返买不得复用首轮客户端订单 ID: {cids:?}"
+    );
+    let rt = &t2.next.strategies.get(&strat()).unwrap().runtime;
+    assert_eq!(rt.archived_rounds.len(), 1, "已关闭轮次归档保留历史");
+    assert!(
+        rt.cells.get(&gid("990")).unwrap().round.is_none(),
+        "该格可开启新轮次"
+    );
+}
+
+#[test]
+fn second_round_closes_the_loop_after_rebuy() {
+    let s = three_buys();
+    let t1 = apply(&s, &filled("f1", "buy-990", "990"));
+    let t2 = apply(&t1.next, &terminal("990", "st1", true, 1));
+    let rebuy = t2
+        .actions
+        .iter()
+        .find_map(|a| match a {
+            ExternalAction::PlaceMakerOrder {
+                side: OrderSide::Buy,
+                action_key,
+                ..
+            } => Some(action_key.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let s3 = apply(
+        &t2.next,
+        &control(
+            "confirm1",
+            ControlCommand::ActionResult {
+                action_key: rebuy.clone(),
+                outcome: ActionOutcome::Confirmed,
+            },
+        ),
+    )
+    .next;
+    let key = s3
+        .strategies
+        .get(&strat())
+        .unwrap()
+        .runtime
+        .cells
+        .get(&gid("990"))
+        .unwrap()
+        .buy
+        .as_ref()
+        .unwrap()
+        .key
+        .clone();
+    let second = InputEvent::Observation {
+        event_id: ev("f2"),
+        strategy: strat(),
+        observation: Observation::Order(StatusObservation {
+            key,
+            status: OrderStatus::Filled,
+            cumulative_qty: Some(qty("0.1")),
+            action_key: rebuy,
+        }),
+    };
+    let t3 = apply(&s3, &second);
+    assert_eq!(sell_prices(&t3).len(), 1, "第二轮买入必须生成新一轮卖单");
+    assert!(
+        !t3.events
+            .iter()
+            .any(|e| e.kind == DomainEventKind::StaleObservation),
+        "不得把第二轮成交误判为陈旧观察"
+    );
+}
+
+#[test]
+fn replenishment_recomputes_quantity_from_fixed_notional() {
+    let s = three_buys();
+    let rules = InstrumentRules {
+        price_tick: px("0.01"),
+        qty_step: qty("0.001"),
+        min_qty: qty("0.001"),
+        max_qty: qty("1000"),
+        min_quote_amount: grid_core::model::amount::QuoteAmount::new(dec("1")).unwrap(),
+        max_quote_amount: grid_core::model::amount::QuoteAmount::new(dec("100000")).unwrap(),
+    };
+    let s = apply(&s, &environment("r1", EnvironmentChange::Rules(rules))).next;
+    let t = apply(&s, &filled("f1", "buy-990", "990"));
+    let q = t
+        .actions
+        .iter()
+        .find_map(|a| match a {
+            ExternalAction::PlaceMakerOrder {
+                side: OrderSide::Buy,
+                qty,
+                ..
+            } => Some(*qty),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(q, qty("0.103"), "99 USDT / 960 按 0.001 步长对齐");
 }

@@ -1,6 +1,6 @@
 //! 分层状态：生命周期、限制原因、订单、提交可信度、意图与结算。
 
-use crate::model::amount::{BaseQty, Price};
+use crate::model::amount::{BaseQty, Price, QuoteAmount};
 use crate::model::event::{ActionKey, EventId};
 use crate::model::ids::{
     AccountKey, FillKey, GridId, InstrumentId, OrderKey, RoundId, RunId, StrategyId,
@@ -155,6 +155,8 @@ pub struct PendingBuy {
     pub grid_id: GridId,
     pub price: Price,
     pub qty: BaseQty,
+    /// 本次提交的唯一客户端订单 ID；确认时用同一值安装订单记录。
+    pub client_order_id: String,
     pub trust: PendingTrust,
 }
 
@@ -163,7 +165,12 @@ pub struct CellBuy {
     pub key: OrderKey,
     pub status: OrderStatus,
     pub planned_qty: BaseQty,
+    /// 归并后的已确认累计成交 = max(逐笔累计, 状态累计)。
     pub filled_qty: BaseQty,
+    /// 逐笔 FillObservation 的累计；与状态累计分开记录，避免同一笔重复计量。
+    pub fill_cumulative: BaseQty,
+    /// 最近一次状态观察报告的累计值。
+    pub status_cumulative: Option<BaseQty>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -200,8 +207,14 @@ pub struct StrategyRuntime {
     /// 严格递增的规范化价格表（升序），索引即格序号。
     pub prices: Vec<Price>,
     pub initial_buy_levels: u32,
+    /// 每格固定投入的计价币金额；补买按候选买价与数量步长重新计算基础币数量。
+    pub buy_notional: Option<QuoteAmount>,
     pub buy_qty: Option<BaseQty>,
     pub cells: BTreeMap<GridId, GridCell>,
+    /// 已关闭轮次的历史；关闭时从 cell.round 移出，使该格可开启新一轮。
+    pub archived_rounds: Vec<CellRound>,
+    /// 提交代次序号：每次新提交生成唯一 client_order_id，永不复用。
+    pub submit_seq: u64,
     /// 有效待买意图与未知在途单：键为幂等动作键，占位只计一次。
     #[serde(with = "pending_buys_serde")]
     pub pending_buys: BTreeMap<ActionKey, PendingBuy>,
