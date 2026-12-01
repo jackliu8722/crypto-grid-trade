@@ -16,8 +16,8 @@ use crate::model::market::InstrumentRules;
 use crate::model::order::{OrderSide, RejectedIntent, RepriceContext, RepriceState, SellProgress};
 use crate::model::state::{
     AccountState, ArchivedRound, ArchivedRun, CellBuy, CellRound, GridCell, Lifecycle, OrderStatus,
-    PendingBuy, PendingTrust, ProtectedAssets, RestrictionReason, StrategyBarrier, StrategyRuntime,
-    StrategyState, WaitReason,
+    PendingBuy, PendingTrust, ProtectedAssets, RestrictionReason, SellAttempt, SellSlice,
+    StrategyBarrier, StrategyRuntime, StrategyState, WaitReason,
 };
 use rust_decimal::Decimal;
 use std::collections::{BTreeMap, BTreeSet};
@@ -126,7 +126,7 @@ pub fn decide(
             &mut actions,
             &mut plan,
         )?;
-        // 首次卖单也须在外部提交前保存身份；拒单/未知可能早于挂单确认到达。
+        // 只有本次允许输出的卖单才登记发送身份；恢复时重新生成实际身份。
         for action in &actions {
             if let ExternalAction::PlaceMakerOrder {
                 action_key,
@@ -136,6 +136,9 @@ pub fn decide(
                 client_order_id,
                 ..
             } = action
+                && st.lifecycle == Lifecycle::Running
+                && !st.barrier.stop
+                && !st.barrier.journal_failure
                 && !st.runtime.reprice.contains_key(&action_key.grid_id)
             {
                 register_sell_attempt(
@@ -302,6 +305,7 @@ fn dispatch(
             match observation {
                 Observation::Order(o) => {
                     let rt = &mut st.runtime;
+                    materialize_pending_buy(rt, &o.key, account, &instr)?;
                     let mut found: Option<GridId> = None;
                     for cell in rt.cells.values() {
                         if let Some(buy) = &cell.buy
@@ -382,8 +386,9 @@ fn dispatch(
                                     sell_key: Some(sell_key),
                                     sell_terminal: false,
                                     fee_complete: false,
-                                    slices_total: 1,
+                                    slices_total: 0,
                                     slices_settled: 0,
+                                    sell_attempts: BTreeMap::new(),
                                     residual: zero_qty()?,
                                     closed: false,
                                     rebuy_emitted: false,
@@ -501,6 +506,17 @@ fn dispatch(
                     if rt.seen_fills.contains(&f.fill_key) {
                         emit(events, event_id, &qkey, DomainEventKind::StaleObservation);
                     } else {
+                        materialize_pending_buy(
+                            rt,
+                            &OrderKey::new(
+                                f.fill_key.account.clone(),
+                                f.fill_key.instrument.clone(),
+                                f.fill_key.client_order_id.clone(),
+                                None,
+                            ),
+                            account,
+                            &instr,
+                        )?;
                         rt.seen_fills.insert(f.fill_key.clone());
                         for cell in rt.cells.values_mut() {
                             if let Some(buy) = &mut cell.buy
@@ -540,141 +556,164 @@ fn dispatch(
                     // 仍挂单的部分买入只记录批次：不卖、不触发完全买入补单。
                 }
                 Observation::SellTerminal {
-                    run_id: _,
                     grid_id,
                     round_id,
-                    fee_complete,
+                    order_key,
+                    final_filled_qty,
                     residual,
-                    settled_slices,
+                    ..
                 } => {
                     let rt = &mut st.runtime;
-                    // 已归档轮次的重复/迟到通知不再改状态，也不报错；事实保留在历史中。
-                    if rt.archived_rounds.iter().any(|archived| {
-                        archived.run_id == run
-                            && archived.grid_id == *grid_id
-                            && archived.round.round_id == *round_id
-                    }) {
-                        emit(
-                            events,
-                            event_id,
-                            &key_of(&run, grid_id, round_id, ActionKind::SourceSell),
-                            DomainEventKind::StaleObservation,
-                        );
-                        return Ok(());
-                    }
+                    if let Some(ctx) = rt
+                        .reprice
+                        .get_mut(grid_id)
+                        .filter(|ctx| ctx.round_id == *round_id)
+                        && ctx
+                            .order_progress
+                            .get(&order_key.client_order_id)
+                            .is_some_and(|p| p.order_key.matches(order_key))
                     {
-                        let cell = rt.cells.get_mut(grid_id).ok_or_else(|| {
-                            CoreError::StateConflict("grid cell missing".to_owned())
-                        })?;
-                        let round = cell
-                            .round
-                            .as_mut()
-                            .ok_or_else(|| CoreError::StateConflict("no open round".to_owned()))?;
-                        if round.round_id != *round_id {
-                            return Err(CoreError::StateConflict("round id mismatch".to_owned()));
-                        }
-                        if !round.closed {
-                            round.sell_terminal = true;
-                            round.fee_complete = *fee_complete;
-                            round.residual = *residual;
-                            // 卖单终结后仍受管理的持币只剩无法合法卖出的残余。
-                            round.remaining_qty = *residual;
-                            round.slices_settled = round.slices_settled.max(*settled_slices);
-                            emit(
-                                events,
-                                event_id,
-                                &key_of(&run, grid_id, round_id, ActionKind::SourceSell),
-                                DomainEventKind::SellTerminal,
-                            );
+                        merge_sell_progress(
+                            ctx,
+                            &order_key.client_order_id,
+                            *final_filled_qty,
+                            false,
+                        )?;
+                        if ctx.old_order_key.matches(order_key) {
+                            ctx.state = RepriceState::TerminalConfirmed;
                         }
                     }
+                    let Some(round) = rt
+                        .cells
+                        .get_mut(grid_id)
+                        .and_then(|c| c.round.as_mut())
+                        .filter(|r| r.round_id == *round_id)
+                    else {
+                        return Ok(());
+                    };
+                    let Some(attempt) = round
+                        .sell_attempts
+                        .get_mut(&order_key.client_order_id)
+                        .filter(|a| a.order_key.matches(order_key))
+                    else {
+                        return Ok(());
+                    };
+                    attempt.order_key = merge_order_key(&attempt.order_key, order_key)?;
+                    if *final_filled_qty > attempt.planned_qty {
+                        return Err(CoreError::AssetAnomaly(
+                            "sell terminal exceeds attempt quantity".to_owned(),
+                        ));
+                    }
+                    attempt.filled_qty = attempt.filled_qty.max(*final_filled_qty);
+                    let filled = round
+                        .sell_attempts
+                        .values()
+                        .try_fold(zero_qty()?, |sum, a| sum.checked_add(a.filled_qty))?;
+                    if filled > round.batch_qty {
+                        return Err(CoreError::AssetAnomaly(
+                            "sell terminal exceeds batch quantity".to_owned(),
+                        ));
+                    }
+                    round.remaining_qty = round.batch_qty.checked_sub(filled)?;
+                    // 只有整批已售完或当前代次终结且余量确为残余时才记录整轮终结。
+                    if round
+                        .sell_key
+                        .as_ref()
+                        .is_some_and(|k| k.matches(order_key))
+                    {
+                        if *residual != round.remaining_qty {
+                            return Err(CoreError::AssetAnomaly(
+                                "sell residual does not match remaining quantity".to_owned(),
+                            ));
+                        }
+                        round.sell_terminal = true;
+                        round.residual = *residual;
+                    }
+                    refresh_round_completion(round)?;
+                    emit(
+                        events,
+                        event_id,
+                        &key_of(&run, grid_id, round_id, ActionKind::SourceSell),
+                        DomainEventKind::SellTerminal,
+                    );
                     plan.run = true;
                     maybe_close_round(rt, &run, grid_id, event_id, events, plan, !orders_blocked);
                 }
                 Observation::SettlementCompleted {
-                    grid_id, round_id, ..
-                } => {
-                    let rt = &mut st.runtime;
-                    // 已归档轮次的重复/迟到通知不再改状态，也不报错；事实保留在历史中。
-                    if rt.archived_rounds.iter().any(|archived| {
-                        archived.run_id == run
-                            && archived.grid_id == *grid_id
-                            && archived.round.round_id == *round_id
-                    }) {
-                        emit(
-                            events,
-                            event_id,
-                            &key_of(&run, grid_id, round_id, ActionKind::SourceSell),
-                            DomainEventKind::StaleObservation,
-                        );
-                        return Ok(());
-                    }
-                    {
-                        let cell = rt.cells.get_mut(grid_id).ok_or_else(|| {
-                            CoreError::StateConflict("grid cell missing".to_owned())
-                        })?;
-                        let round = cell
-                            .round
-                            .as_mut()
-                            .ok_or_else(|| CoreError::StateConflict("no open round".to_owned()))?;
-                        if round.round_id != *round_id {
-                            return Err(CoreError::StateConflict("round id mismatch".to_owned()));
-                        }
-                        if !round.closed {
-                            round.slices_settled = round
-                                .slices_settled
-                                .saturating_add(1)
-                                .min(round.slices_total);
-                            emit(
-                                events,
-                                event_id,
-                                &key_of(&run, grid_id, round_id, ActionKind::SourceSell),
-                                DomainEventKind::SettlementCompleted,
-                            );
-                        }
-                    }
-                    plan.run = true;
-                    maybe_close_round(rt, &run, grid_id, event_id, events, plan, !orders_blocked);
+                    grid_id,
+                    round_id,
+                    order_key,
+                    slice_id,
+                    qty,
+                    ..
                 }
-                Observation::FeeCompleted {
-                    grid_id, round_id, ..
+                | Observation::FeeCompleted {
+                    grid_id,
+                    round_id,
+                    order_key,
+                    slice_id,
+                    qty,
+                    ..
                 } => {
                     let rt = &mut st.runtime;
-                    // 已归档轮次的重复/迟到通知不再改状态，也不报错；事实保留在历史中。
-                    if rt.archived_rounds.iter().any(|archived| {
-                        archived.run_id == run
-                            && archived.grid_id == *grid_id
-                            && archived.round.round_id == *round_id
-                    }) {
-                        emit(
-                            events,
-                            event_id,
-                            &key_of(&run, grid_id, round_id, ActionKind::SourceSell),
-                            DomainEventKind::StaleObservation,
-                        );
+                    let Some(round) = rt
+                        .cells
+                        .get_mut(grid_id)
+                        .and_then(|c| c.round.as_mut())
+                        .filter(|r| r.round_id == *round_id)
+                    else {
                         return Ok(());
+                    };
+                    let Some(attempt) = round
+                        .sell_attempts
+                        .get_mut(&order_key.client_order_id)
+                        .filter(|a| a.order_key.matches(order_key))
+                    else {
+                        return Ok(());
+                    };
+                    attempt.order_key = merge_order_key(&attempt.order_key, order_key)?;
+                    if qty.get() <= Decimal::ZERO {
+                        return Err(CoreError::AssetAnomaly(
+                            "completion slice quantity must be positive".to_owned(),
+                        ));
                     }
-                    {
-                        let cell = rt.cells.get_mut(grid_id).ok_or_else(|| {
-                            CoreError::StateConflict("grid cell missing".to_owned())
-                        })?;
-                        let round = cell
-                            .round
-                            .as_mut()
-                            .ok_or_else(|| CoreError::StateConflict("no open round".to_owned()))?;
-                        if round.round_id != *round_id {
-                            return Err(CoreError::StateConflict("round id mismatch".to_owned()));
-                        }
-                        if !round.closed {
-                            round.fee_complete = true;
-                            emit(
-                                events,
-                                event_id,
-                                &key_of(&run, grid_id, round_id, ActionKind::SourceSell),
-                                DomainEventKind::FeeCompleted,
-                            );
-                        }
+                    let slice = attempt.slices.entry(slice_id.clone()).or_insert(SellSlice {
+                        qty: *qty,
+                        fee_complete: false,
+                        settled: false,
+                    });
+                    if slice.qty != *qty {
+                        return Err(CoreError::AssetAnomaly(
+                            "completion slice quantity conflict".to_owned(),
+                        ));
                     }
+                    let fee = matches!(observation, Observation::FeeCompleted { .. });
+                    if fee {
+                        slice.fee_complete = true;
+                    } else {
+                        slice.settled = true;
+                    }
+                    // 完成事实可先于状态/成交到达，但不能超过该代次计划量。
+                    let total = attempt
+                        .slices
+                        .values()
+                        .try_fold(zero_qty()?, |sum, x| sum.checked_add(x.qty))?;
+                    if total > attempt.planned_qty {
+                        return Err(CoreError::AssetAnomaly(
+                            "completion slices exceed attempt quantity".to_owned(),
+                        ));
+                    }
+                    refresh_round_completion(round)?;
+                    emit(
+                        events,
+                        event_id,
+                        &key_of(&run, grid_id, round_id, ActionKind::SourceSell),
+                        if fee {
+                            DomainEventKind::FeeCompleted
+                        } else {
+                            DomainEventKind::SettlementCompleted
+                        },
+                    );
                     plan.run = true;
                     maybe_close_round(rt, &run, grid_id, event_id, events, plan, !orders_blocked);
                 }
@@ -897,22 +936,32 @@ fn dispatch(
                     });
                 }
                 // 已终结但费用/结算未完成的已知订单，按需查询成交明细，不扩展为全账户扫描。
-                let missing_fees: Vec<(GridId, RoundId, String)> = rt
-                    .cells
-                    .values()
-                    .filter_map(|c| {
-                        let r = c.round.as_ref()?;
-                        if r.fee_complete && r.slices_settled >= r.slices_total {
-                            return None;
+                let mut missing_fees = Vec::new();
+                for cell in rt.cells.values() {
+                    let Some(round) = &cell.round else {
+                        continue;
+                    };
+                    for attempt in round.sell_attempts.values() {
+                        let complete = attempt
+                            .slices
+                            .values()
+                            .filter(|s| s.fee_complete && s.settled)
+                            .try_fold(Decimal::ZERO, |sum, s| sum.checked_add(s.qty.get()));
+                        if complete != Some(attempt.filled_qty.get())
+                            || (round
+                                .sell_key
+                                .as_ref()
+                                .is_some_and(|key| key.matches(&attempt.order_key))
+                                && !round.sell_terminal)
+                        {
+                            missing_fees.push((
+                                cell.grid_id.clone(),
+                                round.round_id.clone(),
+                                attempt.order_key.client_order_id.clone(),
+                            ));
                         }
-                        let cid = r
-                            .sell_key
-                            .as_ref()
-                            .map(|k| k.client_order_id.clone())
-                            .unwrap_or_else(|| format!("sell-{}", c.grid_id.as_str()));
-                        Some((c.grid_id.clone(), r.round_id.clone(), cid))
-                    })
-                    .collect();
+                    }
+                }
                 for (g, rid, cid) in missing_fees {
                     let fill = FillKey::new(
                         account.clone(),
@@ -1148,6 +1197,28 @@ fn dispatch(
                 let rt = &mut st.runtime;
                 {
                     let actual = order_key;
+                    if *outcome == ActionOutcome::Confirmed
+                        && matches!(
+                            action_key.action,
+                            ActionKind::SourceSell | ActionKind::ReplaceSell
+                        )
+                        && let Some(ctx) = rt.reprice.get_mut(&action_key.grid_id)
+                        && ctx.round_id == action_key.round_id
+                        && ctx.client_order_id != actual.client_order_id
+                        && let Some(progress) = ctx.order_progress.get_mut(&actual.client_order_id)
+                        && progress.order_key.matches(actual)
+                    {
+                        progress.order_key = merge_order_key(&progress.order_key, actual)?;
+                        if let Some(attempt) = rt
+                            .cells
+                            .get_mut(&action_key.grid_id)
+                            .and_then(|c| c.round.as_mut())
+                            .and_then(|r| r.sell_attempts.get_mut(&actual.client_order_id))
+                        {
+                            attempt.order_key = merge_order_key(&attempt.order_key, actual)?;
+                        }
+                        return Ok(());
+                    }
                     let expected = rt
                         .pending_buys
                         .get(action_key)
@@ -1453,14 +1524,141 @@ fn create_residual_round(
             sell_key: Some(sell_key),
             sell_terminal: false,
             fee_complete: false,
-            slices_total: 1,
+            slices_total: 0,
             slices_settled: 0,
+            sell_attempts: BTreeMap::new(),
             residual: zero_qty()?,
             closed: false,
             rebuy_emitted: false,
         });
     }
     Ok((sell_price, sell_client))
+}
+
+/// 首个可信订单/成交观察即可把待提交事实转成活动买单；REST ACK 不再重建数量。
+fn materialize_pending_buy(
+    rt: &mut StrategyRuntime,
+    observed: &OrderKey,
+    account: &AccountKey,
+    instrument: &InstrumentId,
+) -> Result<(), CoreError> {
+    if observed.account != *account || observed.instrument != *instrument {
+        return Ok(());
+    }
+    let pending_key = rt
+        .pending_buys
+        .iter()
+        .find(|(_, p)| p.client_order_id == observed.client_order_id)
+        .map(|(k, _)| k.clone());
+    if let Some(key) = pending_key {
+        let p = rt
+            .pending_buys
+            .remove(&key)
+            .ok_or_else(|| CoreError::StateConflict("pending buy missing".to_owned()))?;
+        let cell = rt
+            .cells
+            .get_mut(&p.grid_id)
+            .ok_or_else(|| CoreError::StateConflict("pending buy cell missing".to_owned()))?;
+        if cell.buy.is_some() || cell.round.is_some() {
+            return Err(CoreError::StateConflict(
+                "pending buy cell already occupied".to_owned(),
+            ));
+        }
+        cell.buy = Some(CellBuy {
+            key: observed.clone(),
+            status: OrderStatus::Unconfirmed,
+            planned_qty: p.qty,
+            filled_qty: zero_qty()?,
+            fill_cumulative: zero_qty()?,
+            status_cumulative: None,
+        });
+    }
+    Ok(())
+}
+
+fn register_round_attempt(
+    rt: &mut StrategyRuntime,
+    grid: &GridId,
+    key: OrderKey,
+    qty: BaseQty,
+) -> Result<(), CoreError> {
+    let round = rt
+        .cells
+        .get_mut(grid)
+        .and_then(|c| c.round.as_mut())
+        .ok_or_else(|| CoreError::StateConflict("sell round missing".to_owned()))?;
+    round.sell_attempts.insert(
+        key.client_order_id.clone(),
+        SellAttempt {
+            order_key: key,
+            planned_qty: qty,
+            filled_qty: zero_qty()?,
+            slices: BTreeMap::new(),
+        },
+    );
+    round.fee_complete = false;
+    Ok(())
+}
+
+/// 只对已确认成交数量计算完成覆盖；不能用旧代次的完成覆盖新代次。
+fn refresh_round_completion(round: &mut CellRound) -> Result<(), CoreError> {
+    let mut fee_complete = !round.sell_attempts.is_empty()
+        && (round.sell_terminal
+            || round
+                .sell_attempts
+                .values()
+                .any(|a| a.filled_qty.get() > Decimal::ZERO));
+    let mut total = 0u32;
+    let mut settled = 0u32;
+    for attempt in round.sell_attempts.values() {
+        let mut fee_qty = zero_qty()?;
+        let mut slice_qty = zero_qty()?;
+        for slice in attempt.slices.values() {
+            total = total.saturating_add(1);
+            slice_qty = slice_qty.checked_add(slice.qty)?;
+            if slice.fee_complete {
+                fee_qty = fee_qty.checked_add(slice.qty)?;
+            }
+            if slice.settled {
+                settled = settled.saturating_add(1);
+            }
+        }
+        fee_complete &= fee_qty == attempt.filled_qty;
+        // 未收到明细的已成交数量也占一个待结算缺口；汇总字段只是展示。
+        if slice_qty < attempt.filled_qty {
+            total = total.saturating_add(1);
+        }
+    }
+    round.fee_complete = fee_complete;
+    round.slices_total = total;
+    round.slices_settled = settled;
+    Ok(())
+}
+
+fn sync_sell_attempts(rt: &mut StrategyRuntime, grid: &GridId) -> Result<(), CoreError> {
+    let Some(ctx) = rt.reprice.get_mut(grid) else {
+        return Ok(());
+    };
+    let Some(round) = rt.cells.get_mut(grid).and_then(|c| c.round.as_mut()) else {
+        return Ok(());
+    };
+    for (client, progress) in &mut ctx.order_progress {
+        if let Some(attempt) = round.sell_attempts.get_mut(client) {
+            attempt.order_key = merge_order_key(&attempt.order_key, &progress.order_key)?;
+            progress.order_key = attempt.order_key.clone();
+            if ctx.client_order_id == *client {
+                ctx.old_order_key = merge_order_key(&ctx.old_order_key, &attempt.order_key)?;
+                if let Some(key) = &mut round.sell_key {
+                    *key = merge_order_key(key, &attempt.order_key)?;
+                }
+            }
+            attempt.filled_qty = attempt
+                .filled_qty
+                .max(progress.fill_cumulative.max(progress.status_cumulative));
+        }
+    }
+    round.remaining_qty = round.batch_qty.checked_sub(ctx.confirmed_filled_qty)?;
+    refresh_round_completion(round)
 }
 
 fn maybe_close_round(
@@ -1491,6 +1689,15 @@ fn maybe_close_round(
     let can_close = round.sell_terminal
         && round.fee_complete
         && round.slices_settled >= round.slices_total
+        && round.sell_attempts.values().all(|attempt| {
+            let complete = attempt
+                .slices
+                .values()
+                .filter(|s| s.settled && s.fee_complete)
+                .try_fold(Decimal::ZERO, |sum, slice| sum.checked_add(slice.qty.get()));
+            complete == Some(attempt.filled_qty.get())
+        })
+        && round.remaining_qty.get() == Decimal::ZERO
         && round.residual.get() == Decimal::ZERO;
     if !can_close {
         return;
@@ -1795,6 +2002,12 @@ fn register_sell_attempt(
             )]),
         },
     );
+    register_round_attempt(
+        rt,
+        &action.grid_id,
+        OrderKey::new(account.clone(), instrument.clone(), client, None),
+        qty,
+    )?;
     Ok(())
 }
 
@@ -1831,7 +2044,11 @@ fn prepare_sell_attempt(
     );
     if let Some(round) = rt.cells.get_mut(grid).and_then(|cell| cell.round.as_mut()) {
         round.sell_key = Some(ctx.old_order_key.clone());
+        round.sell_terminal = false;
+        round.residual = zero_qty()?;
     }
+    let key = ctx.old_order_key.clone();
+    register_round_attempt(rt, grid, key, qty)?;
     Ok(())
 }
 
@@ -2219,6 +2436,7 @@ fn apply_full_fill(
     plan: &mut ReplenishPlan,
     allow_close: bool,
 ) -> Result<(), CoreError> {
+    sync_sell_attempts(rt, grid_id)?;
     {
         let cell = rt
             .cells
@@ -2395,36 +2613,12 @@ fn reprice_transition(
                     };
                     (full, ready)
                 };
+                sync_sell_attempts(rt, grid_id)?;
                 if fully_filled {
-                    if let Some(round) = rt
-                        .cells
-                        .get_mut(grid_id)
-                        .and_then(|cell| cell.round.as_mut())
-                    {
-                        round.fee_complete |= *fees_complete;
-                    }
                     apply_full_fill(rt, &run, grid_id, event_id, events, plan, !orders_blocked)?;
                 } else if ready {
                     try_place_replacement(rt, &run, lifecycle, grid_id, event_id, events, actions)?;
                 }
-            }
-            Observation::FeeCompleted {
-                grid_id, round_id, ..
-            } => {
-                if rt
-                    .reprice
-                    .get(grid_id)
-                    .is_none_or(|ctx| ctx.round_id != *round_id)
-                {
-                    return Ok(());
-                }
-                if let Some(ctx) = rt.reprice.get_mut(grid_id)
-                    && ctx.state == RepriceState::TerminalConfirmed
-                {
-                    ctx.fees_complete = true;
-                    ctx.state = RepriceState::ReadyToReplace;
-                }
-                try_place_replacement(rt, &run, lifecycle, grid_id, event_id, events, actions)?;
             }
             Observation::Order(o) => {
                 let matched = rt
@@ -2437,6 +2631,11 @@ fn reprice_transition(
                     })
                     .map(|(g, _)| g.clone());
                 if let Some(grid) = matched {
+                    if let Some(ctx) = rt.reprice.get_mut(&grid)
+                        && let Some(progress) = ctx.order_progress.get_mut(&o.key.client_order_id)
+                    {
+                        progress.order_key = merge_order_key(&progress.order_key, &o.key)?;
+                    }
                     match o.status {
                         OrderStatus::Filled => {
                             if let Some(ctx) = rt.reprice.get_mut(&grid) {
@@ -2454,6 +2653,7 @@ fn reprice_transition(
                                     false,
                                 )?;
                                 if ctx.confirmed_filled_qty != ctx.planned_qty {
+                                    sync_sell_attempts(rt, &grid)?;
                                     return Ok(());
                                 }
                             }
@@ -2601,6 +2801,29 @@ fn reprice_transition(
             }
         }
         _ => {}
+    }
+    let grids: Vec<_> = rt.reprice.keys().cloned().collect();
+    for grid in grids {
+        sync_sell_attempts(rt, &grid)?;
+        // 费用可能先于撤单终态到达；任一顺序均以当前代次的完整覆盖推进。
+        if let Some(ctx) = rt.reprice.get_mut(&grid)
+            && ctx.state == RepriceState::TerminalConfirmed
+            && let Some(attempt) = rt
+                .cells
+                .get(&grid)
+                .and_then(|c| c.round.as_ref())
+                .and_then(|r| r.sell_attempts.get(&ctx.client_order_id))
+            && attempt
+                .slices
+                .values()
+                .filter(|s| s.fee_complete)
+                .try_fold(Decimal::ZERO, |sum, s| sum.checked_add(s.qty.get()))
+                == Some(attempt.filled_qty.get())
+        {
+            ctx.fees_complete = true;
+            ctx.state = RepriceState::ReadyToReplace;
+        }
+        try_place_replacement(rt, &run, lifecycle, &grid, event_id, events, actions)?;
     }
     Ok(())
 }

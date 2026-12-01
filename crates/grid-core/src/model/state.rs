@@ -3,7 +3,7 @@
 use crate::model::amount::{BaseQty, Price, QuoteAmount};
 use crate::model::event::{ActionKey, EventId};
 use crate::model::ids::{
-    AccountKey, FillKey, GridId, InstrumentId, OrderKey, RoundId, RunId, StrategyId,
+    AccountKey, FillKey, GridId, InstrumentId, OrderKey, RoundId, RunId, SliceId, StrategyId,
 };
 use crate::model::market::InstrumentRules;
 use crate::model::order::{RejectedIntent, RepriceContext};
@@ -180,6 +180,23 @@ pub struct ArchivedRound {
     pub round: CellRound,
 }
 
+/// 一个实际成交份额的完成事实；相同份额的重复通知不增加数量。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SellSlice {
+    pub qty: BaseQty,
+    pub fee_complete: bool,
+    pub settled: bool,
+}
+
+/// 独立卖单代次的成交与结算，撤改后保留，迟到完成只影响原代次。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SellAttempt {
+    pub order_key: OrderKey,
+    pub planned_qty: BaseQty,
+    pub filled_qty: BaseQty,
+    pub slices: BTreeMap<SliceId, SellSlice>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CellRound {
     pub round_id: RoundId,
@@ -194,6 +211,8 @@ pub struct CellRound {
     pub fee_complete: bool,
     pub slices_total: u32,
     pub slices_settled: u32,
+    /// 键为实际发出请求的 client_order_id；汇总完成字段由此计算。
+    pub sell_attempts: BTreeMap<String, SellAttempt>,
     pub residual: BaseQty,
     pub closed: bool,
     pub rebuy_emitted: bool,

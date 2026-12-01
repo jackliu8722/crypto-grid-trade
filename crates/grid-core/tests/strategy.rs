@@ -11,7 +11,9 @@ use grid_core::model::event::{
     ActionKey, ActionKind, ActionOutcome, BuyPoint, ControlCommand, DomainEventKind,
     EnvironmentChange, EventId, ExternalAction, InputEvent, Observation,
 };
-use grid_core::model::ids::{GridId, OrderKey, RoundId, RunId, StrategyId, TimestampMillis};
+use grid_core::model::ids::{
+    GridId, OrderKey, RoundId, RunId, SliceId, StrategyId, TimestampMillis,
+};
 use grid_core::model::market::{BookSnapshot, InstrumentRules};
 use grid_core::model::order::{OrderSide, StatusObservation};
 use grid_core::model::state::{AccountState, OrderStatus};
@@ -167,19 +169,81 @@ fn manual_cancel(eid: &str, g: &str, all: bool) -> InputEvent {
     }
 }
 
-fn terminal(g: &str, eid: &str, fee_complete: bool, settled: u32) -> InputEvent {
+fn sell_identity(state: &AccountState, g: &str) -> (RoundId, OrderKey, BaseQty) {
+    let round = state.strategies[&strat()].runtime.cells[&gid(g)]
+        .round
+        .as_ref()
+        .unwrap();
+    (
+        round.round_id.clone(),
+        round.sell_key.clone().unwrap(),
+        round.batch_qty,
+    )
+}
+
+fn terminal(state: &AccountState, g: &str, eid: &str) -> InputEvent {
+    let (round_id, order_key, final_filled_qty) = sell_identity(state, g);
     InputEvent::Observation {
         event_id: ev(eid),
         strategy: strat(),
         observation: Observation::SellTerminal {
             run_id: run(),
             grid_id: gid(g),
-            round_id: rid("r-1"),
-            fee_complete,
+            round_id,
+            order_key,
+            final_filled_qty,
             residual: qty("0"),
-            settled_slices: settled,
         },
     }
+}
+
+fn fee_completed(state: &AccountState, g: &str, eid: &str) -> InputEvent {
+    let (round_id, order_key, qty) = sell_identity(state, g);
+    InputEvent::Observation {
+        event_id: ev(eid),
+        strategy: strat(),
+        observation: Observation::FeeCompleted {
+            run_id: run(),
+            grid_id: gid(g),
+            round_id,
+            order_key,
+            slice_id: SliceId::new(format!("sell-fill-{g}")),
+            qty,
+        },
+    }
+}
+
+fn settlement_completed(state: &AccountState, g: &str, eid: &str) -> InputEvent {
+    let (round_id, order_key, qty) = sell_identity(state, g);
+    InputEvent::Observation {
+        event_id: ev(eid),
+        strategy: strat(),
+        observation: Observation::SettlementCompleted {
+            run_id: run(),
+            grid_id: gid(g),
+            round_id,
+            order_key,
+            slice_id: SliceId::new(format!("sell-fill-{g}")),
+            qty,
+        },
+    }
+}
+
+fn close_round(state: &AccountState, g: &str, eid: &str) -> Transition {
+    let terminal = apply(state, &terminal(state, g, eid));
+    assert!(
+        buy_prices(&terminal).is_empty(),
+        "终态本身不证明费用和结算完成"
+    );
+    let fee = apply(
+        &terminal.next,
+        &fee_completed(state, g, &format!("{eid}-fee")),
+    );
+    assert!(buy_prices(&fee).is_empty(), "费用齐全仍须等待对应份额结算");
+    apply(
+        &fee.next,
+        &settlement_completed(state, g, &format!("{eid}-settle")),
+    )
 }
 
 fn control(eid: &str, command: ControlCommand) -> InputEvent {
@@ -396,7 +460,7 @@ fn sell_terminal_without_fee_does_not_rebuy() {
         3,
     );
     let t1 = apply(&s, &filled("ev-f1", "buy-990", "990"));
-    let t2 = apply(&t1.next, &terminal("990", "ev-t1", false, 0));
+    let t2 = apply(&t1.next, &terminal(&t1.next, "990", "ev-t1"));
     assert!(
         buy_prices(&t2).is_empty(),
         "unknown fee blocks closing the round"
@@ -410,7 +474,7 @@ fn full_settlement_closes_round_with_unique_rebuy() {
         3,
     );
     let t1 = apply(&s, &filled("ev-f1", "buy-990", "990"));
-    let t2 = apply(&t1.next, &terminal("990", "ev-t1", true, 1));
+    let t2 = close_round(&t1.next, "990", "ev-t1");
     assert_eq!(buy_prices(&t2), vec!["990"], "one in-place rebuy at P[i]");
     assert!(
         t2.events
@@ -426,32 +490,13 @@ fn repeated_settlement_and_fee_events_do_not_open_second_round() {
         3,
     );
     let t1 = apply(&s, &filled("ev-f1", "buy-990", "990"));
-    let t2 = apply(&t1.next, &terminal("990", "ev-t1", true, 1));
+    let t2 = close_round(&t1.next, "990", "ev-t1");
     let t3 = apply(
         &t2.next,
-        &InputEvent::Observation {
-            event_id: ev("ev-settle"),
-            strategy: strat(),
-            observation: Observation::SettlementCompleted {
-                run_id: run(),
-                grid_id: gid("990"),
-                round_id: rid("r-1"),
-            },
-        },
+        &settlement_completed(&t1.next, "990", "ev-settle"),
     );
-    let t4 = apply(
-        &t3.next,
-        &InputEvent::Observation {
-            event_id: ev("ev-fee"),
-            strategy: strat(),
-            observation: Observation::FeeCompleted {
-                run_id: run(),
-                grid_id: gid("990"),
-                round_id: rid("r-1"),
-            },
-        },
-    );
-    let t5 = apply(&t4.next, &terminal("990", "ev-t2", true, 1));
+    let t4 = apply(&t3.next, &fee_completed(&t1.next, "990", "ev-fee"));
+    let t5 = apply(&t4.next, &terminal(&t1.next, "990", "ev-t2"));
     for t in [&t3, &t4, &t5] {
         assert!(
             buy_prices(t).is_empty(),
@@ -859,7 +904,7 @@ fn cancel_terminal_cumulative_creates_residual_round() {
 fn rebuy_uses_a_fresh_client_order_id_and_archives_old_round() {
     let s = three_buys();
     let t1 = apply(&s, &filled("f1", "buy-990", "990"));
-    let t2 = apply(&t1.next, &terminal("990", "st1", true, 1));
+    let t2 = close_round(&t1.next, "990", "st1");
     let cids = buy_cids(&t2);
     assert!(!cids.is_empty(), "首轮关闭应产生返买动作");
     assert!(
@@ -878,7 +923,7 @@ fn rebuy_uses_a_fresh_client_order_id_and_archives_old_round() {
 fn second_round_closes_the_loop_after_rebuy() {
     let s = three_buys();
     let t1 = apply(&s, &filled("f1", "buy-990", "990"));
-    let t2 = apply(&t1.next, &terminal("990", "st1", true, 1));
+    let t2 = close_round(&t1.next, "990", "st1");
     let rebuy = t2
         .actions
         .iter()
@@ -1039,22 +1084,10 @@ fn recheck_archived_round_is_scoped_to_grid() {
         strategy: strat(),
         observation: Observation::Order(obs(client, g, "r-0", OrderStatus::Filled, Some("0.1"))),
     };
-    let terminal_at = |eid: &str, g: &str| InputEvent::Observation {
-        event_id: ev(eid),
-        strategy: strat(),
-        observation: Observation::SellTerminal {
-            run_id: run(),
-            grid_id: gid(g),
-            round_id: rid("r-0"),
-            fee_complete: true,
-            residual: qty("0"),
-            settled_slices: 1,
-        },
-    };
     let t1 = apply(&s, &filled_at("review-fill-990", "buy-990", "990"));
     let t2 = apply(&t1.next, &filled_at("review-fill-980", "buy-980", "980"));
-    let t3 = apply(&t2.next, &terminal_at("review-close-990", "990"));
-    let t4 = apply(&t3.next, &terminal_at("review-close-980", "980"));
+    let t3 = close_round(&t2.next, "990", "review-close-990");
+    let t4 = close_round(&t3.next, "980", "review-close-980");
     assert!(
         buy_prices(&t4).contains(&"980".to_owned()),
         "another grid with same round id must close; got {:?}",
