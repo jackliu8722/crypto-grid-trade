@@ -150,7 +150,7 @@ impl Coordinator {
         Ok(())
     }
 
-    /// 入队并处理一个输入（队列为空时返回 `Idle` 由 `step` 处理）。
+    /// 入队后处理队首输入；队列已满返回 `QueueFull`。
     pub fn submit(&mut self, input: InputEvent) -> Result<Option<CommitReceipt>, RuntimeError> {
         self.enqueue(input)?;
         self.step()
@@ -163,9 +163,20 @@ impl Coordinator {
         };
         let now = self.clock.now();
         let strategy = input.strategy().clone();
-        let transition = decide(&self.state, &input, now)?;
-        let batch = PersistedBatch::build(&input, &transition)?;
-        let payload = batch.encode()?;
+        // 核心明确拒绝或持久化映射失败的输入必须移出队首并上抛结构化错误，
+        // 否则同一确定性失败会反复阻塞后续所有输入。提交闸门本身不持久化。
+        let built = (|| {
+            let transition = decide(&self.state, &input, now)?;
+            let payload = PersistedBatch::build(&input, &transition)?.encode()?;
+            Ok::<_, RuntimeError>((transition, payload))
+        })();
+        let (transition, payload) = match built {
+            Ok(value) => value,
+            Err(e) => {
+                self.event_queue.pop_front();
+                return Err(e);
+            }
+        };
         let batch_id = format!("{}-{}", strategy.as_str(), input.event_id().as_str());
         let queued: Vec<QueuedAction> = transition
             .actions

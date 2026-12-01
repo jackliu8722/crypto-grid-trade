@@ -332,6 +332,25 @@ fn event_queue_is_bounded() {
 }
 
 #[test]
+fn rejected_core_input_does_not_permanently_block_the_event_queue() {
+    let dir = TestDir::new("queue-reject");
+    let (mut coord, _) = Coordinator::open(config(&dir)).unwrap();
+    coord.submit(start_input()).unwrap().unwrap();
+    // 核心明确拒绝的重复 Start（"strategy already started"）。
+    assert!(matches!(
+        coord.submit(start_input()),
+        Err(RuntimeError::Core(_))
+    ));
+    // 之后合法输入仍可处理，队列不被永久阻塞。
+    let receipt = coord.submit(time_input("ev-after-reject", 1_100)).unwrap();
+    assert!(
+        receipt.is_some(),
+        "queue must not be blocked by a rejected input"
+    );
+    assert_eq!(coord.event_queue_len(), 0);
+}
+
+#[test]
 fn pre_send_check_allows_valid_new_buy_within_budget() {
     let dir = TestDir::new("ready");
     let (mut coord, _) = Coordinator::open(config(&dir)).unwrap();
