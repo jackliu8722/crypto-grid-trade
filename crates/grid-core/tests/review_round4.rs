@@ -1542,3 +1542,626 @@ fn early_sell_status_binds_identity_before_completion() {
         state = next.next;
     }
 }
+
+#[test]
+fn round6_recovery_complete_must_close_already_completed_round() {
+    let (state, sell) = first_sell();
+    let (action, key) = order_identity(&sell);
+    let mut state = apply(
+        &state,
+        &control("r6-recover", ControlCommand::ManualRecover),
+        1,
+    )
+    .next;
+    for (id, observation) in [
+        (
+            "r6-terminal",
+            Observation::SellTerminal {
+                run_id: action.run_id.clone(),
+                grid_id: action.grid_id.clone(),
+                round_id: action.round_id.clone(),
+                order_key: key.clone(),
+                final_filled_qty: qty("0.1"),
+                residual: qty("0"),
+            },
+        ),
+        (
+            "r6-fee",
+            Observation::FeeCompleted {
+                run_id: action.run_id.clone(),
+                grid_id: action.grid_id.clone(),
+                round_id: action.round_id.clone(),
+                order_key: key.clone(),
+                slice_id: SliceId::new("one"),
+                qty: qty("0.1"),
+            },
+        ),
+        (
+            "r6-settle",
+            Observation::SettlementCompleted {
+                run_id: action.run_id.clone(),
+                grid_id: action.grid_id.clone(),
+                round_id: action.round_id.clone(),
+                order_key: key.clone(),
+                slice_id: SliceId::new("one"),
+                qty: qty("0.1"),
+            },
+        ),
+    ] {
+        state = apply(&state, &observe(id, observation), 2).next;
+    }
+    let before = &state.strategies[&strategy()].runtime.cells[&action.grid_id]
+        .round
+        .as_ref()
+        .unwrap();
+    assert!(before.sell_terminal && before.fee_complete && before.remaining_qty == qty("0"));
+    assert_eq!((before.slices_total, before.slices_settled), (1, 1));
+    let mut done = apply(
+        &state,
+        &control("r6-done", ControlCommand::RecoverComplete),
+        3,
+    );
+    assert_eq!(
+        done.actions
+            .iter()
+            .filter(|a| matches!(a,
+        ExternalAction::PlaceMakerOrder { action_key, side: OrderSide::Buy, .. }
+        if action_key.grid_id == action.grid_id))
+            .count(),
+        1,
+        "恢复时立即生成一次原位返买"
+    );
+    for (index, event) in [
+        book("r6-fresh", "101", 4),
+        control("r6-minimum", ControlCommand::CheckMinimum),
+    ]
+    .iter()
+    .enumerate()
+    {
+        done = apply(&done.next, event, 4 + index as u64);
+        assert!(
+            !done.actions.iter().any(|a| matches!(a,
+            ExternalAction::PlaceMakerOrder { action_key, .. }
+            if action_key.grid_id == action.grid_id)),
+            "普通后续输入不重复返买"
+        );
+    }
+    assert_eq!(
+        done.next.strategies[&strategy()]
+            .runtime
+            .archived_rounds
+            .len(),
+        1,
+        "all actual sell slices completed during recovery, yet finished round remains permanently occupied"
+    );
+}
+
+#[test]
+fn round6_stopped_sell_status_must_still_record_final_fill() {
+    let (state, sell) = first_sell();
+    let (action, key) = order_identity(&sell);
+    let state = apply(&state, &control("r6-stop", ControlCommand::Stop), 1).next;
+    let filled = apply(
+        &state,
+        &order_status("r6-stop-fill", &action, &key, OrderStatus::Filled, "0.1"),
+        2,
+    );
+    assert!(
+        filled
+            .actions
+            .iter()
+            .all(|a| !matches!(a, ExternalAction::PlaceMakerOrder { .. }))
+    );
+    let round = filled.next.strategies[&strategy()].runtime.cells[&action.grid_id]
+        .round
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        round.remaining_qty,
+        qty("0"),
+        "stop must still account the final fill of its known sell order"
+    );
+    assert!(round.sell_terminal);
+}
+
+#[test]
+fn round6_stopped_sell_fill_and_completion_must_preserve_asset_accounting() {
+    let (state, sell) = first_sell();
+    let (action, key) = order_identity(&sell);
+    let mut state = apply(&state, &control("r6-asset-stop", ControlCommand::Stop), 1).next;
+    state = apply(
+        &state,
+        &order_status("r6-asset-filled", &action, &key, OrderStatus::Filled, "0.1"),
+        2,
+    )
+    .next;
+    for (id, observation) in [
+        (
+            "r6-asset-fee",
+            Observation::FeeCompleted {
+                run_id: action.run_id.clone(),
+                grid_id: action.grid_id.clone(),
+                round_id: action.round_id.clone(),
+                order_key: key.clone(),
+                slice_id: SliceId::new("one"),
+                qty: qty("0.1"),
+            },
+        ),
+        (
+            "r6-asset-settle",
+            Observation::SettlementCompleted {
+                run_id: action.run_id.clone(),
+                grid_id: action.grid_id.clone(),
+                round_id: action.round_id.clone(),
+                order_key: key.clone(),
+                slice_id: SliceId::new("one"),
+                qty: qty("0.1"),
+            },
+        ),
+    ] {
+        state = apply(&state, &observe(id, observation), 3).next;
+    }
+    let round = state.strategies[&strategy()].runtime.cells[&action.grid_id]
+        .round
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        round.sell_attempts[&key.client_order_id].filled_qty,
+        qty("0.1")
+    );
+}
+
+#[test]
+fn round6_error_resume_must_complete_round_finished_behind_barrier() {
+    let (state, sell) = first_sell();
+    let (action, key) = order_identity(&sell);
+    let mut state = apply(
+        &state,
+        &control("r6-fault", ControlCommand::JournalFault { repaired: false }),
+        1,
+    )
+    .next;
+    state = apply(
+        &state,
+        &order_status("r6-error-filled", &action, &key, OrderStatus::Filled, "0.1"),
+        2,
+    )
+    .next;
+    for (id, observation) in [
+        (
+            "r6-error-fee",
+            Observation::FeeCompleted {
+                run_id: action.run_id.clone(),
+                grid_id: action.grid_id.clone(),
+                round_id: action.round_id.clone(),
+                order_key: key.clone(),
+                slice_id: SliceId::new("one"),
+                qty: qty("0.1"),
+            },
+        ),
+        (
+            "r6-error-settle",
+            Observation::SettlementCompleted {
+                run_id: action.run_id.clone(),
+                grid_id: action.grid_id.clone(),
+                round_id: action.round_id.clone(),
+                order_key: key.clone(),
+                slice_id: SliceId::new("one"),
+                qty: qty("0.1"),
+            },
+        ),
+    ] {
+        state = apply(&state, &observe(id, observation), 3).next;
+    }
+    state = apply(
+        &state,
+        &control("r6-repair", ControlCommand::JournalFault { repaired: true }),
+        4,
+    )
+    .next;
+    let resume = apply(&state, &control("r6-resume", ControlCommand::Resume), 5);
+    assert_eq!(
+        resume.next.strategies[&strategy()]
+            .runtime
+            .archived_rounds
+            .len(),
+        1,
+        "Resume must consume already completed round and issue exactly one rebuy"
+    );
+    assert_eq!(
+        resume
+            .actions
+            .iter()
+            .filter(|a| matches!(a,
+        ExternalAction::PlaceMakerOrder { action_key, side: OrderSide::Buy, .. }
+        if action_key.grid_id == action.grid_id))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn round6_recover_must_not_duplicate_active_partial_buy_residual_sell() {
+    let (state, initial) = started();
+    let (buy_action, buy_key) = order_identity(&initial);
+    let canceled = apply(
+        &state,
+        &order_status(
+            "r6-partial-buy-canceled",
+            &buy_action,
+            &buy_key,
+            OrderStatus::Canceled,
+            "0.04",
+        ),
+        1,
+    );
+    let first = placed_sell(&canceled);
+    let (first_action, first_key) = order_identity(&first);
+    assert_eq!(sell_count(&canceled), 1);
+    assert!(
+        canceled.next.strategies[&strategy()]
+            .runtime
+            .emitted_actions
+            .contains(&first_action)
+    );
+    let recovered = apply(
+        &canceled.next,
+        &control("r6-partial-manual-recover", ControlCommand::ManualRecover),
+        2,
+    );
+    let result = decide(
+        &recovered.next,
+        &control("r6-partial-recover-done", ControlCommand::RecoverComplete),
+        TimestampMillis(3),
+    );
+    assert!(
+        result.is_ok(),
+        "preserving existing residual sell must not fail recovery: {result:?}"
+    );
+    let done = result.unwrap();
+    let round = done.next.strategies[&strategy()].runtime.cells[&first_action.grid_id]
+        .round
+        .as_ref()
+        .unwrap();
+    assert!(round.sell_key.as_ref().unwrap().matches(&first_key));
+    assert_eq!(round.sell_attempts.len(), 1, "保留同一卖出代次");
+    assert_eq!(
+        sell_count(&done),
+        0,
+        "existing valid residual sell {} must be preserved without resending same .04 source",
+        first_key.client_order_id
+    );
+}
+
+#[test]
+fn review_pending_ws_identity_conflict_is_rejected() {
+    let (state, _) = first_sell();
+    let (action, pending) = state.strategies[&strategy()]
+        .runtime
+        .pending_buys
+        .iter()
+        .next()
+        .unwrap();
+    let action = action.clone();
+    let pending = pending.clone();
+    let state = apply(
+        &state,
+        &observe(
+            "trade-before-status",
+            Observation::Fill(fill(&pending.client_order_id, "f1", "0.04", "3.6", "0")),
+        ),
+        1,
+    )
+    .next;
+    let real = OrderKey::new(
+        account(),
+        instrument("BTC"),
+        &pending.client_order_id,
+        Some("real-id".to_owned()),
+    );
+    let state = apply(
+        &state,
+        &order_status(
+            "known-ws",
+            &action,
+            &real,
+            OrderStatus::PartiallyFilled,
+            "0.04",
+        ),
+        2,
+    )
+    .next;
+    let wrong = OrderKey::new(
+        account(),
+        instrument("BTC"),
+        &pending.client_order_id,
+        Some("wrong-id".to_owned()),
+    );
+    let result = decide(
+        &state,
+        &control(
+            "conflict-rest",
+            ControlCommand::ActionResult {
+                action_key: action,
+                order_key: wrong,
+                outcome: ActionOutcome::Confirmed,
+            },
+        ),
+        TimestampMillis(3),
+    );
+    assert!(
+        matches!(result, Err(CoreError::AssetAnomaly(_))),
+        "conflicting ACK accepted: {result:?}"
+    );
+}
+
+#[test]
+fn round6_stop_preserves_partial_sell_progress_and_deduplicates_late_trades() {
+    let (state, sell) = first_sell();
+    let (action, key) = order_identity(&sell);
+    let state = apply(
+        &state,
+        &order_status(
+            "stop-before-partial",
+            &action,
+            &key,
+            OrderStatus::PartiallyFilled,
+            "0.04",
+        ),
+        1,
+    )
+    .next;
+    let mut state = apply(&state, &control("partial-stop", ControlCommand::Stop), 2).next;
+    for (event, observation) in [
+        (
+            "late-trade",
+            Observation::Fill(fill(
+                &key.client_order_id,
+                "partial-trade",
+                "0.04",
+                "4.04",
+                "0",
+            )),
+        ),
+        (
+            "duplicate-trade",
+            Observation::Fill(fill(
+                &key.client_order_id,
+                "partial-trade",
+                "0.04",
+                "4.04",
+                "0",
+            )),
+        ),
+        (
+            "stopped-cancel",
+            Observation::CancelOutcome {
+                order_key: key.clone(),
+                grid_id: action.grid_id.clone(),
+                round_id: action.round_id.clone(),
+                terminal: true,
+                final_filled_qty: qty("0.04"),
+                fees_complete: true,
+            },
+        ),
+    ] {
+        let transition = apply(&state, &observe(event, observation), 3);
+        assert!(
+            !transition
+                .actions
+                .iter()
+                .any(|a| matches!(a, ExternalAction::PlaceMakerOrder { .. }))
+        );
+        state = transition.next;
+        let round = state.strategies[&strategy()].runtime.cells[&action.grid_id]
+            .round
+            .as_ref()
+            .unwrap();
+        assert_eq!(round.remaining_qty, qty("0.06"));
+        assert_eq!(
+            round.sell_attempts[&key.client_order_id].filled_qty,
+            qty("0.04")
+        );
+    }
+    let transition = apply(&state, &book("partial-stop-book", "100.5", 60_000), 60_000);
+    assert!(
+        !transition
+            .actions
+            .iter()
+            .any(|a| matches!(a, ExternalAction::PlaceMakerOrder { .. }))
+    );
+    let transition = apply(
+        &transition.next,
+        &listed("late-listed-after-stop", &sell, 0, 60_001),
+        60_001,
+    );
+    assert_ne!(
+        transition.next.strategies[&strategy()].runtime.reprice[&action.grid_id].state,
+        grid_core::model::order::RepriceState::Idle
+    );
+    assert!(
+        transition.next.strategies[&strategy()]
+            .runtime
+            .archived_rounds
+            .is_empty()
+    );
+}
+
+#[test]
+fn round6_stopped_completed_round_resumes_with_exactly_one_rebuy() {
+    let (state, sell) = first_sell();
+    let (action, key) = order_identity(&sell);
+    let state = apply(&state, &control("complete-stop", ControlCommand::Stop), 1).next;
+    let mut state = apply(
+        &state,
+        &order_status(
+            "complete-stopped-fill",
+            &action,
+            &key,
+            OrderStatus::Filled,
+            "0.1",
+        ),
+        2,
+    )
+    .next;
+    for (event, observation) in [
+        (
+            "complete-stop-fee",
+            Observation::FeeCompleted {
+                run_id: action.run_id.clone(),
+                grid_id: action.grid_id.clone(),
+                round_id: action.round_id.clone(),
+                order_key: key.clone(),
+                slice_id: SliceId::new("full"),
+                qty: qty("0.1"),
+            },
+        ),
+        (
+            "complete-stop-settle",
+            Observation::SettlementCompleted {
+                run_id: action.run_id.clone(),
+                grid_id: action.grid_id.clone(),
+                round_id: action.round_id.clone(),
+                order_key: key.clone(),
+                slice_id: SliceId::new("full"),
+                qty: qty("0.1"),
+            },
+        ),
+    ] {
+        let transition = apply(&state, &observe(event, observation), 3);
+        assert!(
+            !transition
+                .actions
+                .iter()
+                .any(|a| matches!(a, ExternalAction::PlaceMakerOrder { .. }))
+        );
+        assert!(
+            transition.next.strategies[&strategy()]
+                .runtime
+                .archived_rounds
+                .is_empty()
+        );
+        state = transition.next;
+    }
+    let state = apply(
+        &state,
+        &control(
+            "complete-stopped",
+            ControlCommand::StopProgress {
+                all_orders_terminal: true,
+                no_unknown_requests: true,
+            },
+        ),
+        4,
+    )
+    .next;
+    let transition = apply(
+        &state,
+        &control("complete-resume", ControlCommand::Resume),
+        5,
+    );
+    assert_eq!(
+        transition.next.strategies[&strategy()]
+            .runtime
+            .archived_rounds
+            .len(),
+        1
+    );
+    assert_eq!(transition.actions.iter().filter(|a| matches!(a, ExternalAction::PlaceMakerOrder {action_key, side: OrderSide::Buy, ..} if action_key.grid_id == action.grid_id)).count(), 1);
+    let mut state = transition.next;
+    for event in [
+        book("complete-resume-book", "101", 6),
+        control("complete-resume-min", ControlCommand::CheckMinimum),
+        observe(
+            "complete-resume-duplicate-fee",
+            Observation::FeeCompleted {
+                run_id: action.run_id,
+                grid_id: action.grid_id.clone(),
+                round_id: action.round_id,
+                order_key: key,
+                slice_id: SliceId::new("full"),
+                qty: qty("0.1"),
+            },
+        ),
+    ] {
+        let transition = apply(&state, &event, 6);
+        assert!(!transition.actions.iter().any(|a| matches!(a, ExternalAction::PlaceMakerOrder {action_key, ..} if action_key.grid_id == action.grid_id)));
+        assert_eq!(
+            transition.next.strategies[&strategy()]
+                .runtime
+                .archived_rounds
+                .len(),
+            1
+        );
+        state = transition.next;
+    }
+}
+
+#[test]
+fn round6_buy_ws_identity_survives_ack_without_exchange_id() {
+    let (state, _) = first_sell();
+    let (action, pending) = state.strategies[&strategy()]
+        .runtime
+        .pending_buys
+        .iter()
+        .next()
+        .unwrap();
+    let action = action.clone();
+    let pending = pending.clone();
+    let state = apply(
+        &state,
+        &observe(
+            "identity-first-fill",
+            Observation::Fill(fill(
+                &pending.client_order_id,
+                "first-trade",
+                "0.04",
+                "3.6",
+                "0",
+            )),
+        ),
+        1,
+    )
+    .next;
+    let real = OrderKey::new(
+        account(),
+        instrument("BTC"),
+        &pending.client_order_id,
+        Some("real-order".to_owned()),
+    );
+    let state = apply(
+        &state,
+        &order_status(
+            "identity-known-ws",
+            &action,
+            &real,
+            OrderStatus::PartiallyFilled,
+            "0.04",
+        ),
+        2,
+    )
+    .next;
+    let transition = apply(
+        &state,
+        &control(
+            "identity-missing-ack",
+            ControlCommand::ActionResult {
+                action_key: action.clone(),
+                order_key: OrderKey::new(
+                    account(),
+                    instrument("BTC"),
+                    &pending.client_order_id,
+                    None,
+                ),
+                outcome: ActionOutcome::Confirmed,
+            },
+        ),
+        3,
+    );
+    let buy = transition.next.strategies[&strategy()].runtime.cells[&action.grid_id]
+        .buy
+        .as_ref()
+        .unwrap();
+    assert_eq!(buy.key, real);
+    assert_eq!(buy.filled_qty, qty("0.04"));
+}

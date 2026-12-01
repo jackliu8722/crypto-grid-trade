@@ -930,6 +930,174 @@ fn unavailable_submit_keeps_reservation_and_queries_original_id() {
 }
 
 #[test]
+fn unknown_query_recovers_after_temporary_failures_without_resubmitting() {
+    use exchange_api::{AdapterError, OrderSnapshot, QueryObservation};
+
+    let mut d = driver(base_state(), "10", 1000);
+    d.step(&start(&strat(), "query-error-start")).unwrap();
+    d.action_queue.truncate(1);
+    d.adapter
+        .arrange_submit(Ok(SubmitObservation::OutcomeUnknown {
+            attempt_id: AttemptId::new("buy-95"),
+        }));
+    assert!(matches!(
+        d.dispatch_next(&strat()),
+        SendOutcome::Unknown { .. }
+    ));
+    let original = d.action_queue.front().unwrap().clone();
+    let funds = d.funds.clone();
+    assert_eq!(funds.occupied().unwrap(), amt("9.5"));
+    let errors = [
+        (
+            AdapterError::Unavailable("temporary query failure".into()),
+            1,
+        ),
+        (AdapterError::RateLimited { retry_after_ms: 25 }, 25),
+        (AdapterError::RateLimited { retry_after_ms: 0 }, 1),
+        (AdapterError::OutcomeUnknown, 1),
+    ];
+    for (error, delay) in errors {
+        let state = d.state.clone();
+        let failed_at = d.now.0;
+        d.adapter.arrange_query(Err(error.clone()));
+        assert_eq!(
+            d.dispatch_next(&strat()),
+            SendOutcome::Failed {
+                action_key: original.action.action_key().clone(),
+                error: DriverError::Adapter(error),
+            }
+        );
+        assert_eq!(d.funds, funds);
+        assert_eq!(d.state, state, "查询错误不能伪造订单状态");
+        assert_eq!(d.action_queue.len(), 1, "查询错误必须保留原查询链");
+        let mut expected = original.clone();
+        expected.ready_at_ms = failed_at + delay;
+        assert_eq!(d.action_queue.front(), Some(&expected));
+        let calls = d.adapter.calls();
+        assert_eq!(d.dispatch_next(&strat()), SendOutcome::Empty);
+        d.advance_time(failed_at + delay - 1);
+        assert_eq!(d.dispatch_next(&strat()), SendOutcome::Empty);
+        assert_eq!(d.adapter.calls(), calls, "到期前不能重查或重发订单");
+        d.advance_time(failed_at + delay);
+    }
+
+    d.adapter.arrange_query(Ok(QueryObservation::NotFound));
+    assert!(matches!(
+        d.dispatch_next(&strat()),
+        SendOutcome::Unknown { .. }
+    ));
+    assert_eq!(d.funds, funds);
+    assert_eq!(d.dispatch_next(&strat()), SendOutcome::Empty);
+    d.advance_time(d.now.0 + 1);
+    d.adapter
+        .arrange_query(Err(AdapterError::Unavailable("still temporary".into())));
+    assert!(matches!(
+        d.dispatch_next(&strat()),
+        SendOutcome::Failed {
+            error: DriverError::Adapter(AdapterError::Unavailable(_)),
+            ..
+        }
+    ));
+    assert_eq!(d.funds, funds);
+    assert_eq!(d.dispatch_next(&strat()), SendOutcome::Empty);
+    d.advance_time(d.now.0 + 1);
+    d.adapter
+        .arrange_query(Ok(QueryObservation::Found(OrderSnapshot {
+            key: OrderKey::new(
+                account(),
+                instrument(),
+                "buy-95",
+                Some("found-original".into()),
+            ),
+            status: OrderStatus::Open,
+            filled_qty: qty("0"),
+            cumulative_quote: amt("0"),
+        })));
+    assert!(matches!(
+        d.dispatch_next(&strat()),
+        SendOutcome::Sent { .. }
+    ));
+    assert!(d.action_queue.is_empty());
+    assert_eq!(d.funds, funds, "Found 本身不释放未结算预占");
+    assert_eq!(
+        d.state.strategies[&strat()].runtime.cells[&gid("95")]
+            .buy
+            .as_ref()
+            .unwrap()
+            .key
+            .exchange_order_id
+            .as_deref(),
+        Some("found-original")
+    );
+    let calls = d.adapter.calls();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| matches!(call, Call::PlaceMaker { .. }))
+            .count(),
+        1
+    );
+    let queried: Vec<_> = calls
+        .iter()
+        .filter_map(|call| match call {
+            Call::QueryOrder { key } => Some(key),
+            _ => None,
+        })
+        .collect();
+    let ExternalAction::QueryOrder { key, .. } = &original.action else {
+        unreachable!()
+    };
+    assert_eq!(queried.len(), 7);
+    assert!(queried.iter().all(|actual| *actual == key));
+}
+
+#[test]
+fn unknown_query_permanent_error_is_reported_without_confirming_or_releasing() {
+    use exchange_api::AdapterError;
+
+    for error in [
+        AdapterError::Unauthorized,
+        AdapterError::InvalidOrder("invalid query".into()),
+        AdapterError::Unsupported,
+        AdapterError::InsufficientFunds,
+        AdapterError::MakerWouldTake,
+    ] {
+        let mut d = driver(base_state(), "10", 1000);
+        d.step(&start(&strat(), "permanent-query-error-start"))
+            .unwrap();
+        d.action_queue.truncate(1);
+        d.adapter
+            .arrange_submit(Ok(SubmitObservation::OutcomeUnknown {
+                attempt_id: AttemptId::new("buy-95"),
+            }));
+        assert!(matches!(
+            d.dispatch_next(&strat()),
+            SendOutcome::Unknown { .. }
+        ));
+        let state = d.state.clone();
+        let funds = d.funds.clone();
+        let action_key = d.action_queue.front().unwrap().action.action_key().clone();
+        d.adapter.arrange_query(Err(error.clone()));
+        assert_eq!(
+            d.dispatch_next(&strat()),
+            SendOutcome::Failed {
+                action_key,
+                error: DriverError::Adapter(error),
+            }
+        );
+        assert_eq!(d.state, state);
+        assert_eq!(d.funds, funds);
+        assert_eq!(d.funds.occupied().unwrap(), amt("9.5"));
+        d.advance_time(20_000);
+        assert_eq!(d.dispatch_next(&strat()), SendOutcome::Empty);
+        assert!(matches!(
+            d.send_log.last(),
+            Some(SendOutcome::Failed { .. })
+        ));
+    }
+}
+
+#[test]
 fn failed_commit_blocks_reservation_and_adapter_submission() {
     let mut d = driver(base_state(), "1000", 1000);
     d.step(&start(&strat(), "start-gate")).unwrap();
