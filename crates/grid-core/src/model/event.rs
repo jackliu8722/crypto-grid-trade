@@ -233,6 +233,8 @@ pub enum ControlCommand {
     ActionResult {
         action_key: ActionKey,
         outcome: ActionOutcome,
+        /// 确认结果携带的交易所实际订单身份（含 exchange_order_id）；未知时为 None。
+        order_key: Option<OrderKey>,
     },
     CheckMinimum,
 }

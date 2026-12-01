@@ -632,6 +632,7 @@ fn rejected_retry_restores_placeholder_and_tracks_confirmed_order() {
         &control(
             "reject-1",
             ControlCommand::ActionResult {
+                order_key: None,
                 action_key: pending_key.clone(),
                 outcome: ActionOutcome::DefinitivelyRejected,
             },
@@ -712,6 +713,7 @@ fn rejected_retry_restores_placeholder_and_tracks_confirmed_order() {
         &control(
             "confirm-retry",
             ControlCommand::ActionResult {
+                order_key: None,
                 action_key: retry_key,
                 outcome: ActionOutcome::Confirmed,
             },

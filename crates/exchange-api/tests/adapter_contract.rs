@@ -142,10 +142,10 @@ fn object_safety_send_sync_and_arc_dispatch() {
     assert_send_sync::<Arc<dyn ExchangeAdapter>>();
 
     let mock = all_capabilities_mock("BTCUSDT");
-    mock.arrange_balances(Ok(balance()));
+    mock.arrange_balances(Ok(vec![balance()]));
     let adapter: Arc<dyn ExchangeAdapter> = Arc::new(mock);
     assert!(adapter.capabilities().maker_only);
-    assert_eq!(block_on(adapter.balances()).unwrap(), balance());
+    assert_eq!(block_on(adapter.balances()).unwrap(), vec![balance()]);
 }
 
 #[test]
@@ -363,7 +363,7 @@ fn every_interface_method_returns_standard_contract_types() {
     let mock = all_capabilities_mock("BTCUSDT");
     mock.arrange_rules(Ok(rules()));
     mock.arrange_book(Ok(book()));
-    mock.arrange_balances(Ok(balance()));
+    mock.arrange_balances(Ok(vec![balance()]));
     mock.arrange_fees(Ok(fee_estimate()));
     mock.arrange_validation(Ok(ValidationResult::Allowed));
     mock.arrange_submit(Ok(SubmitObservation::Accepted { key: key() }));
@@ -385,7 +385,7 @@ fn every_interface_method_returns_standard_contract_types() {
         rules()
     );
     assert_eq!(block_on(mock.best_book(&instrument())).unwrap(), book());
-    assert_eq!(block_on(mock.balances()).unwrap(), balance());
+    assert_eq!(block_on(mock.balances()).unwrap(), vec![balance()]);
     assert_eq!(
         block_on(mock.estimate_fees(&draft())).unwrap(),
         fee_estimate()
@@ -421,4 +421,21 @@ fn every_interface_method_returns_standard_contract_types() {
         Some(AdapterEvent::Health { connected: true })
     );
     assert_eq!(mock.calls().len(), 10);
+}
+
+#[test]
+fn balances_returns_all_assets_for_multi_asset_account() {
+    let mock = MockAdapter::new(Capabilities::all(), "BTCUSDT");
+    let base = BalanceSnapshot {
+        asset: "BTC".to_owned(),
+        free: QuoteAmount::new(Decimal::new(1, 0)).unwrap(),
+        locked: QuoteAmount::new(Decimal::ZERO).unwrap(),
+    };
+    let quote = BalanceSnapshot {
+        asset: "USDT".to_owned(),
+        free: QuoteAmount::new(Decimal::new(1000, 0)).unwrap(),
+        locked: QuoteAmount::new(Decimal::ZERO).unwrap(),
+    };
+    mock.arrange_balances(Ok(vec![base.clone(), quote.clone()]));
+    assert_eq!(block_on(mock.balances()).unwrap(), vec![base, quote]);
 }

@@ -21,7 +21,8 @@ pub trait ExchangeAdapter: Send + Sync {
 
     fn best_book<'a>(&'a self, instrument: &'a InstrumentId) -> AdapterFuture<'a, BookSnapshot>;
 
-    fn balances(&self) -> AdapterFuture<'_, BalanceSnapshot>;
+    /// 账户多资产余额快照；一次返回基础币、计价币及手续费资产，避免单资产歧义。
+    fn balances(&self) -> AdapterFuture<'_, Vec<BalanceSnapshot>>;
 
     fn estimate_fees<'a>(&'a self, order: &'a OrderDraft) -> AdapterFuture<'a, FeeEstimate>;
 

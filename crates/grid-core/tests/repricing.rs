@@ -216,6 +216,7 @@ fn action_result(eid: &str, outcome: ActionOutcome) -> InputEvent {
         event_id: ev(eid),
         strategy: strat(),
         command: ControlCommand::ActionResult {
+            order_key: None,
             action_key: ak("95", ActionKind::ReplaceSell),
             outcome,
         },

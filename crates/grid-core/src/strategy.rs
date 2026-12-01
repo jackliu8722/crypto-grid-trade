@@ -1051,18 +1051,32 @@ fn dispatch(
             ControlCommand::ActionResult {
                 action_key,
                 outcome,
+                order_key,
             } => {
                 let rt = &mut st.runtime;
                 match outcome {
                     ActionOutcome::Confirmed => {
                         if let Some(p) = rt.pending_buys.remove(action_key) {
                             let idx = rt.prices.iter().position(|x| *x == p.price).unwrap_or(0);
-                            let key = OrderKey::new(
-                                account.clone(),
-                                instr.clone(),
-                                p.client_order_id.clone(),
-                                None,
-                            );
+                            let key = match order_key {
+                                Some(actual) => {
+                                    if actual.account != *account
+                                        || actual.instrument != instr
+                                        || actual.client_order_id != p.client_order_id
+                                    {
+                                        return Err(CoreError::AssetAnomaly(
+                                            "confirmed order key does not match intent".to_owned(),
+                                        ));
+                                    }
+                                    actual.clone()
+                                }
+                                None => OrderKey::new(
+                                    account.clone(),
+                                    instr.clone(),
+                                    p.client_order_id.clone(),
+                                    None,
+                                ),
+                            };
                             let cell =
                                 rt.cells
                                     .entry(p.grid_id.clone())
@@ -2146,6 +2160,7 @@ fn reprice_transition(
                 ControlCommand::ActionResult {
                     action_key,
                     outcome,
+                    ..
                 },
             ..
         } => {

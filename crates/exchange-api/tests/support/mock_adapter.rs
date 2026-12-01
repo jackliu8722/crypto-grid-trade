@@ -29,7 +29,7 @@ pub enum Call {
 struct Queues {
     rules: VecDeque<Result<InstrumentRules, AdapterError>>,
     books: VecDeque<Result<BookSnapshot, AdapterError>>,
-    balances: VecDeque<Result<BalanceSnapshot, AdapterError>>,
+    balances: VecDeque<Result<Vec<BalanceSnapshot>, AdapterError>>,
     fees: VecDeque<Result<FeeEstimate, AdapterError>>,
     validations: VecDeque<Result<ValidationResult, AdapterError>>,
     submits: VecDeque<Result<SubmitObservation, AdapterError>>,
@@ -73,7 +73,7 @@ impl MockAdapter {
         self.state.lock().unwrap().queues.books.push_back(v);
     }
 
-    pub fn arrange_balances(&self, v: Result<BalanceSnapshot, AdapterError>) {
+    pub fn arrange_balances(&self, v: Result<Vec<BalanceSnapshot>, AdapterError>) {
         self.state.lock().unwrap().queues.balances.push_back(v);
     }
 
@@ -148,7 +148,7 @@ impl ExchangeAdapter for MockAdapter {
         Box::pin(async move { result })
     }
 
-    fn balances(&self) -> AdapterFuture<'_, BalanceSnapshot> {
+    fn balances(&self) -> AdapterFuture<'_, Vec<BalanceSnapshot>> {
         self.record(Call::Balances);
         let result = self.pop("balances", |q| &mut q.balances);
         Box::pin(async move { result })

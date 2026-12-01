@@ -11,7 +11,7 @@ use grid_core::model::event::{
     ActionKey, ActionKind, ActionOutcome, BuyPoint, ControlCommand, DomainEventKind,
     EnvironmentChange, EventId, ExternalAction, InputEvent, Observation,
 };
-use grid_core::model::ids::{GridId, RoundId, RunId, StrategyId, TimestampMillis};
+use grid_core::model::ids::{GridId, OrderKey, RoundId, RunId, StrategyId, TimestampMillis};
 use grid_core::model::market::{BookSnapshot, InstrumentRules};
 use grid_core::model::order::{OrderSide, StatusObservation};
 use grid_core::model::state::{AccountState, OrderStatus};
@@ -525,6 +525,7 @@ fn maintenance_existing_placeholder_not_duplicated() {
         &control(
             "ev-m2",
             ControlCommand::ActionResult {
+                order_key: None,
                 action_key: key,
                 outcome: ActionOutcome::SentUnknown,
             },
@@ -888,6 +889,7 @@ fn second_round_closes_the_loop_after_rebuy() {
         &control(
             "confirm1",
             ControlCommand::ActionResult {
+                order_key: None,
                 action_key: rebuy.clone(),
                 outcome: ActionOutcome::Confirmed,
             },
@@ -953,4 +955,68 @@ fn replenishment_recomputes_quantity_from_fixed_notional() {
         })
         .unwrap();
     assert_eq!(q, qty("0.103"), "99 USDT / 960 按 0.001 步长对齐");
+}
+
+#[test]
+fn confirmed_action_result_preserves_exchange_order_identity() {
+    let s = three_buys();
+    let t1 = apply(&s, &filled("f1", "buy-990", "990"));
+    let rt = &t1.next.strategies.get(&strat()).unwrap().runtime;
+    let pending_key = rt.pending_buys.keys().next().unwrap().clone();
+    let cid = rt
+        .pending_buys
+        .get(&pending_key)
+        .unwrap()
+        .client_order_id
+        .clone();
+    let real = OrderKey::new(
+        account(),
+        instrument("BTC"),
+        cid.clone(),
+        Some("exchange-42".to_owned()),
+    );
+    let t2 = apply(
+        &t1.next,
+        &InputEvent::Control {
+            event_id: ev("confirm-real"),
+            strategy: strat(),
+            command: ControlCommand::ActionResult {
+                action_key: pending_key.clone(),
+                outcome: ActionOutcome::Confirmed,
+                order_key: Some(real),
+            },
+        },
+    );
+    let installed = t2
+        .next
+        .strategies
+        .get(&strat())
+        .unwrap()
+        .runtime
+        .cells
+        .iter()
+        .find_map(|(_, c)| c.buy.as_ref().map(|b| b.key.clone()))
+        .unwrap();
+    assert_eq!(installed.exchange_order_id, Some("exchange-42".to_owned()));
+
+    let wrong = OrderKey::new(
+        account(),
+        instrument("BTC"),
+        "unrelated-client".to_owned(),
+        None,
+    );
+    let rejected = decide(
+        &t1.next,
+        &InputEvent::Control {
+            event_id: ev("confirm-wrong"),
+            strategy: strat(),
+            command: ControlCommand::ActionResult {
+                action_key: pending_key,
+                outcome: ActionOutcome::Confirmed,
+                order_key: Some(wrong),
+            },
+        },
+        TimestampMillis(1000),
+    );
+    assert!(rejected.is_err(), "订单身份不匹配必须报错");
 }
