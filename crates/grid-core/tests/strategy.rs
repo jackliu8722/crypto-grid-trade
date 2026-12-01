@@ -5,6 +5,7 @@
 
 mod support;
 
+use grid_core::model::CoreError;
 use grid_core::model::amount::{BaseQty, Price};
 use grid_core::model::event::{
     ActionKey, ActionKind, ActionOutcome, BuyPoint, ControlCommand, DomainEventKind,
@@ -220,6 +221,71 @@ fn start_creates_three_buys_and_no_sell() {
 }
 
 // ---------------------------------------------------------------- 闭环
+
+#[test]
+fn filled_observation_rejects_cumulative_beyond_planned_quantity() {
+    let s = started(
+        &[("990", "buy-990"), ("980", "buy-980"), ("970", "buy-970")],
+        3,
+    );
+    let before = s.clone();
+    let input = order_obs(
+        "ev-over",
+        "buy-990",
+        "990",
+        OrderStatus::Filled,
+        Some("0.2"),
+    );
+    let result = decide(&s, &input, TimestampMillis(1000));
+    assert!(
+        matches!(result, Err(CoreError::AssetAnomaly(_))),
+        "超计划累计成交必须拒绝，否则会挂出超卖单"
+    );
+    assert_eq!(s, before, "失败转换不部分修改原状态");
+}
+
+#[test]
+fn late_filled_observation_never_reduces_confirmed_quantity() {
+    let s = started(
+        &[("990", "buy-990"), ("980", "buy-980"), ("970", "buy-970")],
+        3,
+    );
+    let s = apply(
+        &s,
+        &InputEvent::Observation {
+            event_id: ev("ev-partial"),
+            strategy: strat(),
+            observation: Observation::BuyPartiallyFilled {
+                grid_id: gid("990"),
+                filled_qty: qty("0.08"),
+            },
+        },
+    )
+    .next;
+    let t = apply(
+        &s,
+        &order_obs(
+            "ev-filled-late",
+            "buy-990",
+            "990",
+            OrderStatus::Filled,
+            Some("0.05"),
+        ),
+    );
+    let sell_qty = t.actions.iter().find_map(|a| match a {
+        ExternalAction::PlaceMakerOrder {
+            side: OrderSide::Sell,
+            qty,
+            ..
+        } => Some(qty.get().normalize().to_string()),
+        _ => None,
+    });
+    assert_eq!(
+        sell_qty,
+        Some("0.08".to_owned()),
+        "乱序倒退报告不能减少本地已确认成交"
+    );
+}
 
 #[test]
 fn buy_filled_creates_sell_and_one_bottom_buy() {

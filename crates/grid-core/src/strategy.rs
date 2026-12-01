@@ -288,11 +288,17 @@ fn dispatch(
                                     );
                                     return Ok(());
                                 }
-                                (
-                                    cell.index,
-                                    cell.price,
-                                    o.cumulative_qty.unwrap_or(buy.planned_qty),
-                                )
+                                // 乱序/倒退报告不能减少本地已确认累计成交；
+                                // 超过计划量的报告必须拒绝，避免挂出超卖单。
+                                let reported = o.cumulative_qty.unwrap_or(buy.planned_qty);
+                                let confirmed = reported.max(buy.filled_qty);
+                                if confirmed > buy.planned_qty {
+                                    return Err(CoreError::AssetAnomaly(
+                                        "reported cumulative quantity exceeds planned quantity"
+                                            .to_owned(),
+                                    ));
+                                }
+                                (cell.index, cell.price, confirmed)
                             };
                             let target = prices.get(idx + 1).copied().unwrap_or(cell_price);
                             // 初次挂单价取 max(原网格目标卖价, 新鲜卖一)，向上对齐 tick；
