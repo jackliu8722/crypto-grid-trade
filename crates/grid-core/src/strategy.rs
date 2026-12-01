@@ -139,22 +139,46 @@ pub fn decide(
                 && st.lifecycle == Lifecycle::Running
                 && !st.barrier.stop
                 && !st.barrier.journal_failure
-                && !st.runtime.reprice.contains_key(&action_key.grid_id)
             {
-                register_sell_attempt(
-                    &mut st.runtime,
-                    action_key,
-                    *price,
-                    *qty,
-                    client_order_id,
-                    &account,
-                    &st.instrument,
-                )?;
+                st.runtime.emitted_actions.insert(action_key.clone());
+                if !st.runtime.reprice.contains_key(&action_key.grid_id) {
+                    register_sell_attempt(
+                        &mut st.runtime,
+                        action_key,
+                        *price,
+                        *qty,
+                        client_order_id,
+                        &account,
+                        &st.instrument,
+                    )?;
+                }
             }
         }
         // Task 7：卖单追价状态机在闭环转换之后、合并补买之前运行，
         // 完全成交产生的轮次关闭可进入同批次的返买合并。
         reprice_transition(st, input, now, &mut events, &mut actions, &mut plan)?;
+        // 屏障内完成的事实已经保存；显式恢复到 Running 时补齐关闭与唯一返买。
+        if current
+            .strategies
+            .get(&strategy)
+            .is_some_and(|old| old.lifecycle != Lifecycle::Running)
+            && st.lifecycle == Lifecycle::Running
+            && !st.barrier.stop
+            && !st.barrier.journal_failure
+        {
+            let grids: Vec<_> = st.runtime.cells.keys().cloned().collect();
+            for grid in grids {
+                maybe_close_round(
+                    &mut st.runtime,
+                    &st.run_id,
+                    &grid,
+                    &event_id,
+                    &mut events,
+                    &mut plan,
+                    true,
+                );
+            }
+        }
     }
 
     // 停止/错误屏障：状态事实照常记录，但不输出新增交易动作、不跑合并补买。
@@ -325,6 +349,9 @@ fn dispatch(
                         emit(events, event_id, &o.action_key, kind);
                         return Ok(());
                     };
+                    if let Some(buy) = rt.cells.get_mut(&grid).and_then(|cell| cell.buy.as_mut()) {
+                        buy.key = merge_order_key(&buy.key, &o.key)?;
+                    }
                     let prices = rt.prices.clone();
                     match o.status {
                         OrderStatus::Filled => {
@@ -817,8 +844,20 @@ fn dispatch(
                     rt.pending_buys.remove(&k);
                     rt.manual_invalidated.insert(k);
                 }
-                // 待卖/追价/拒单重试意图全部失效，旧意图不再执行。
-                rt.reprice.clear();
+                // 停止旧追价与拒单重试，但保留订单进度、身份和成交去重。
+                // 本次会对仍有效的卖单输出撤单，后续终态仍须归并。
+                for (grid, ctx) in &mut rt.reprice {
+                    ctx.maker_rejected = false;
+                    ctx.rejected_at_ms = None;
+                    if rt
+                        .cells
+                        .get(grid)
+                        .and_then(|c| c.round.as_ref())
+                        .is_some_and(|round| !round.sell_terminal)
+                    {
+                        ctx.state = RepriceState::CancelPrepared;
+                    }
+                }
                 rt.rejected_intents.clear();
                 // 只撤本地可证明归属的买单与有效卖单。
                 let mut cancels: Vec<(GridId, OrderKey)> = Vec::new();
@@ -989,7 +1028,6 @@ fn dispatch(
                 }
                 st.lifecycle = Lifecycle::Running;
                 let rt = &mut st.runtime;
-                let emitted = rt.emitted_actions.clone();
                 // 补齐停机期间已完成但缺少卖单意图的批次；不虚构连续底部补单。
                 let missing: Vec<(GridId, Price, BaseQty, RoundId)> = rt
                     .cells
@@ -999,8 +1037,7 @@ fn dispatch(
                         if r.closed || r.sell_terminal {
                             return None;
                         }
-                        let key = key_of(&run, &c.grid_id, &r.round_id, ActionKind::SourceSell);
-                        if emitted.contains(&key) {
+                        if !r.sell_attempts.is_empty() {
                             return None;
                         }
                         Some((

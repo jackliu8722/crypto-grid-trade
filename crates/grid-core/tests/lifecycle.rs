@@ -187,7 +187,18 @@ fn stop_sets_barrier_invalidates_intents_and_cancels_only_owned_orders() {
             .all(|p| p.trust == PendingTrust::SentUnknown),
         "Prepared 意图失效，未知在途保留待核实"
     );
-    assert!(st.runtime.reprice.is_empty());
+    assert_eq!(
+        st.runtime.reprice.len(),
+        before.runtime.reprice.len(),
+        "停止保留实际订单进度供后续成交核实"
+    );
+    assert!(
+        st.runtime.reprice.values().all(|ctx| {
+            !ctx.maker_rejected
+                && ctx.state == grid_core::model::order::RepriceState::CancelPrepared
+        }),
+        "旧追价和拒单重试失效，进入本次停止撤单核实"
+    );
     assert!(st.runtime.rejected_intents.is_empty());
     assert_eq!(cancel_count(&t), 3, "撤本策略 2 笔买单 + 1 笔卖单");
     assert!(new_orders(&t).is_empty(), "停止转换不新增订单");

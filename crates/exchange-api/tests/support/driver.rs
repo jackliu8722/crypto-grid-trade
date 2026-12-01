@@ -591,7 +591,26 @@ impl TestDriver {
         } else {
             match self.send_action(strategy, &queued.action, notional) {
                 Ok(outcome) => outcome,
-                Err(error) => SendOutcome::Failed { action_key, error },
+                Err(error) => {
+                    if matches!(queued.action, ExternalAction::QueryOrder { .. }) {
+                        let delay = match &error {
+                            DriverError::Adapter(AdapterError::RateLimited { retry_after_ms }) => {
+                                Some((*retry_after_ms).max(1))
+                            }
+                            DriverError::Adapter(
+                                AdapterError::Unavailable(_) | AdapterError::OutcomeUnknown,
+                            ) => Some(1),
+                            _ => None,
+                        };
+                        if let Some(delay) = delay {
+                            // 暂时查询失败不证明原请求不存在；保留原动作及预占，
+                            // 只在显式时间到期后查同一身份，不重新提交订单。
+                            queued.ready_at_ms = self.now.0.saturating_add(delay);
+                            self.action_queue.push_back(queued);
+                        }
+                    }
+                    SendOutcome::Failed { action_key, error }
+                }
             }
         };
         self.send_log.push(outcome.clone());
