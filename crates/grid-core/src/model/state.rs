@@ -174,6 +174,13 @@ pub struct CellBuy {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchivedRound {
+    pub run_id: RunId,
+    pub grid_id: GridId,
+    pub round: CellRound,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CellRound {
     pub round_id: RoundId,
     /// 本轮买入的基础币总量（不变）。
@@ -209,12 +216,12 @@ pub struct StrategyRuntime {
     pub initial_buy_levels: u32,
     /// 每格固定投入的计价币金额；补买按候选买价与数量步长重新计算基础币数量。
     pub buy_notional: Option<QuoteAmount>,
-    pub buy_qty: Option<BaseQty>,
     pub cells: BTreeMap<GridId, GridCell>,
     /// 已关闭轮次的历史；关闭时从 cell.round 移出，使该格可开启新一轮。
-    pub archived_rounds: Vec<CellRound>,
+    pub archived_rounds: Vec<ArchivedRound>,
     /// 提交代次序号：每次新提交生成唯一 client_order_id，永不复用。
     pub submit_seq: u64,
+    pub client_id_namespace: String,
     /// 有效待买意图与未知在途单：键为幂等动作键，占位只计一次。
     #[serde(with = "pending_buys_serde")]
     pub pending_buys: BTreeMap<ActionKey, PendingBuy>,

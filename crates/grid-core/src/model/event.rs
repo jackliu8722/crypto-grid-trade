@@ -2,7 +2,7 @@
 //!
 //! 输入事件携带显式注入的标识与时间；核心不读取时钟、不生成随机数。
 
-use crate::model::amount::{BaseQty, Price};
+use crate::model::amount::{BaseQty, Price, QuoteAmount};
 use crate::model::ids::{
     AccountKey, AttemptId, FillKey, GridId, InstrumentId, OrderKey, RoundId, RunId, StrategyId,
     TimestampMillis,
@@ -159,6 +159,7 @@ pub enum Observation {
         filled_qty: BaseQty,
     },
     SellTerminal {
+        run_id: RunId,
         grid_id: GridId,
         round_id: RoundId,
         fee_complete: bool,
@@ -166,10 +167,12 @@ pub enum Observation {
         settled_slices: u32,
     },
     SettlementCompleted {
+        run_id: RunId,
         grid_id: GridId,
         round_id: RoundId,
     },
     FeeCompleted {
+        run_id: RunId,
         grid_id: GridId,
         round_id: RoundId,
     },
@@ -189,6 +192,8 @@ pub enum Observation {
     },
     /// 撤单/终结观察：terminal=false 表示响应丢失、状态未知，禁止替换。
     CancelOutcome {
+        /// 本次撤单的确切代次，不能把旧回执套到替换单。
+        order_key: OrderKey,
         grid_id: GridId,
         round_id: RoundId,
         terminal: bool,
@@ -226,6 +231,7 @@ pub enum ControlCommand {
         repaired: bool,
     },
     EndAndRebuild {
+        grid_quote_amount: QuoteAmount,
         run_id: RunId,
         prices: Vec<Price>,
         initial_buy_levels: u32,
@@ -233,8 +239,8 @@ pub enum ControlCommand {
     ActionResult {
         action_key: ActionKey,
         outcome: ActionOutcome,
-        /// 确认结果携带的交易所实际订单身份（含 exchange_order_id）；未知时为 None。
-        order_key: Option<OrderKey>,
+        /// 每次回执必须绑定实际提交身份；尚未知交易所 ID 时只保留客户端 ID。
+        order_key: OrderKey,
     },
     CheckMinimum,
 }
@@ -242,6 +248,8 @@ pub enum ControlCommand {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InputEvent {
     Start {
+        rules: InstrumentRules,
+        grid_quote_amount: QuoteAmount,
         event_id: EventId,
         strategy: StrategyId,
         run_id: RunId,

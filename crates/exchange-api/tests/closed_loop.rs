@@ -11,8 +11,8 @@ use grid_core::model::event::{
     ExternalAction, InputEvent, Observation,
 };
 use grid_core::model::ids::{
-    AccountKey, AttemptId, GridId, InstrumentId, OrderKey, ReservationId, RoundId, RunId,
-    StrategyId, TimestampMillis,
+    AccountKey, AttemptId, FillKey, GridId, InstrumentId, OrderKey, RoundId, RunId, StrategyId,
+    TimestampMillis,
 };
 use grid_core::model::market::{BookSnapshot, InstrumentRules, MarketKind};
 use grid_core::model::order::{OrderSide, StatusObservation};
@@ -109,6 +109,8 @@ fn ak(grid: &str, action: ActionKind) -> ActionKey {
 
 fn start(sid: &StrategyId, eid: &str) -> InputEvent {
     InputEvent::Start {
+        rules: rules(),
+        grid_quote_amount: "9.5".parse().unwrap(),
         event_id: ev(eid),
         strategy: sid.clone(),
         run_id: run(),
@@ -180,9 +182,9 @@ fn sell_listed() -> InputEvent {
             listed_at_ms: 1000,
             wait_ms: 60_000,
             generation: 0,
-            client_order_id: "sell-95-g0".to_owned(),
-            attempt_id: AttemptId::new("sell-95-g0"),
-            order_key: OrderKey::new(account(), instrument(), "sell-95-g0", None),
+            client_order_id: "sell-5-run-1-95-1".to_owned(),
+            attempt_id: AttemptId::new("sell-5-run-1-95-1"),
+            order_key: OrderKey::new(account(), instrument(), "sell-5-run-1-95-1", None),
         },
     )
 }
@@ -191,6 +193,12 @@ fn cancel_outcome(eid: &str, terminal: bool, filled: &str, fees: bool) -> InputE
     observation(
         eid,
         Observation::CancelOutcome {
+            order_key: OrderKey::new(
+                account(),
+                instrument(),
+                "placeholder-resolved-before-step",
+                None,
+            ),
             grid_id: gid("95"),
             round_id: rid("r-1"),
             terminal,
@@ -198,6 +206,40 @@ fn cancel_outcome(eid: &str, terminal: bool, filled: &str, fees: bool) -> InputE
             fees_complete: fees,
         },
     )
+}
+
+fn resolve_order_identity(d: &TestDriver, input: &InputEvent) -> InputEvent {
+    let mut input = input.clone();
+    if let InputEvent::Observation { observation, .. } = &mut input {
+        match observation {
+            Observation::SellListed {
+                grid_id,
+                client_order_id,
+                attempt_id,
+                order_key,
+                ..
+            } => {
+                let ctx = &d.state.strategies[&strat()].runtime.reprice[grid_id];
+                *client_order_id = ctx.client_order_id.clone();
+                *attempt_id = ctx.attempt_id.clone();
+                *order_key = ctx.old_order_key.clone();
+            }
+            Observation::Order(order) if order.key.client_order_id == "active-sell" => {
+                order.key = d.state.strategies[&strat()].runtime.reprice[&order.action_key.grid_id]
+                    .old_order_key
+                    .clone();
+            }
+            Observation::CancelOutcome {
+                grid_id, order_key, ..
+            } => {
+                *order_key = d.state.strategies[&strat()].runtime.reprice[grid_id]
+                    .old_order_key
+                    .clone();
+            }
+            _ => {}
+        }
+    }
+    input
 }
 
 fn buy_action(sid: &StrategyId, grid: &str, price: &str) -> ExternalAction {
@@ -212,22 +254,6 @@ fn buy_action(sid: &StrategyId, grid: &str, price: &str) -> ExternalAction {
         price: px(price),
         qty: qty("0.1"),
         client_order_id: format!("buy-{grid}-{:?}", sid.as_str()),
-        maker_only: true,
-    }
-}
-
-fn sell_action(sid: &StrategyId, grid: &str) -> ExternalAction {
-    ExternalAction::PlaceMakerOrder {
-        action_key: ActionKey {
-            run_id: run(),
-            grid_id: gid(grid),
-            round_id: rid("r-1"),
-            action: ActionKind::SourceSell,
-        },
-        side: OrderSide::Sell,
-        price: px("100"),
-        qty: qty("0.1"),
-        client_order_id: format!("sell-{grid}-{:?}", sid.as_str()),
         maker_only: true,
     }
 }
@@ -348,6 +374,7 @@ fn full_closed_loop_path() {
         observation(
             "settle-1",
             Observation::SettlementCompleted {
+                run_id: run(),
                 grid_id: gid("95"),
                 round_id: rid("r-1"),
             },
@@ -355,11 +382,20 @@ fn full_closed_loop_path() {
         observation(
             "fee-1",
             Observation::FeeCompleted {
+                run_id: run(),
                 grid_id: gid("95"),
                 round_id: rid("r-1"),
             },
         ),
-        cancel_outcome("cancel-2", true, "0.1", true),
+        observation(
+            "replacement-filled",
+            Observation::Order(StatusObservation {
+                key: OrderKey::new(account(), instrument(), "active-sell", None),
+                status: OrderStatus::Filled,
+                cumulative_qty: Some(qty("0.06")),
+                action_key: ak("95", ActionKind::SourceSell),
+            }),
+        ),
     ];
 
     let mut filled_step: Option<grid_core::strategy::Transition> = None;
@@ -367,10 +403,11 @@ fn full_closed_loop_path() {
     let mut replacement_step: Option<grid_core::strategy::Transition> = None;
     let mut final_step: Option<grid_core::strategy::Transition> = None;
     for (i, input) in steps.iter().enumerate() {
+        let input = resolve_order_identity(&d, input);
         if matches!(input, InputEvent::Environment { .. }) {
             d.advance_time(61_000);
         }
-        let t = d.step(input).unwrap();
+        let t = d.step(&input).unwrap();
         match i {
             3 => filled_step = Some(t.clone()),
             6 => timeout_step = Some(t.clone()),
@@ -423,7 +460,7 @@ fn two_instruments_shared_funds_path() {
     let b_before = d.state.strategies.get(&other()).unwrap().clone();
 
     // A 补买因共享资金不足等待。
-    d.enqueue(buy_action(&strat(), "95", "95"));
+    d.enqueue(&strat(), buy_action(&strat(), "95", "95"));
     assert!(matches!(
         d.dispatch_next(&strat()),
         SendOutcome::NotSent {
@@ -432,19 +469,15 @@ fn two_instruments_shared_funds_path() {
         }
     ));
 
-    // A 的合法闭环卖单不受买入限额影响。
-    d.enqueue(sell_action(&strat(), "95"));
-    assert!(matches!(
-        d.dispatch_next(&strat()),
-        SendOutcome::Sent { .. }
-    ));
-
-    // B 已有订单仍可处理。
-    d.enqueue(sell_action(&other(), "95"));
-    assert!(matches!(
-        d.dispatch_next(&other()),
-        SendOutcome::Sent { .. }
-    ));
+    // 来源卖单的权限不受计价币不足影响；真实下单还需来源批次，见闭环集成用例。
+    assert_eq!(
+        d.pre_send_check(&strat(), &ak("95", ActionKind::SourceSell), 1000, None),
+        Ok(())
+    );
+    assert_eq!(
+        d.pre_send_check(&other(), &ak("95", ActionKind::SourceSell), 1000, None),
+        Ok(())
+    );
 
     // 费用补齐只作用于依赖它的份额，不改变另一策略状态。
     d.step(&observation(
@@ -455,6 +488,7 @@ fn two_instruments_shared_funds_path() {
     d.step(&observation(
         "fee-a",
         Observation::FeeCompleted {
+            run_id: run(),
             grid_id: gid("95"),
             round_id: rid("r-1"),
         },
@@ -582,7 +616,7 @@ fn duplicate_and_out_of_order_paths_do_not_oversell_or_duplicate() {
                 eid,
                 &strat(),
                 ControlCommand::ActionResult {
-                    order_key: None,
+                    order_key: OrderKey::new(account(), instrument(), "buy-95", None),
                     action_key: ak("95", ActionKind::NewBuy),
                     outcome,
                 },
@@ -636,124 +670,363 @@ fn invariants_hold_across_mixed_inputs() {
         control("resume", &strat(), ControlCommand::Resume),
     ];
     for (i, input) in inputs.iter().enumerate() {
+        let input = resolve_order_identity(&d, input);
         if i >= 5 {
             d.advance_time(61_000);
         }
-        d.step(input).unwrap();
+        d.step(&input).unwrap();
         d.assert_invariants();
     }
     assert!(d.committed_seq >= inputs.len() as u64);
 }
 
+fn accept_next(d: &mut TestDriver) -> (ActionKey, String, BaseQty, Price) {
+    let queued = d.action_queue.front().unwrap().clone();
+    let ExternalAction::PlaceMakerOrder {
+        action_key,
+        client_order_id,
+        qty,
+        price,
+        ..
+    } = queued.action
+    else {
+        panic!("expected place")
+    };
+    d.adapter.arrange_submit(Ok(SubmitObservation::Accepted {
+        key: OrderKey::new(
+            account(),
+            instrument(),
+            client_order_id.clone(),
+            Some(format!("ex-{client_order_id}")),
+        ),
+    }));
+    let outcome = d.dispatch_next(&queued.strategy);
+    assert!(matches!(outcome, SendOutcome::Sent { .. }), "{outcome:?}");
+    (action_key, client_order_id, qty, price)
+}
+
+fn trade(
+    client: &str,
+    id: &str,
+    qty: BaseQty,
+    price: Price,
+    fee: &str,
+) -> exchange_api::FillRecord {
+    exchange_api::FillRecord {
+        fill_key: FillKey::new(account(), instrument(), client, id),
+        qty,
+        quote: QuoteAmount::new(qty.get() * price.get()).unwrap(),
+        at: TimestampMillis(1000),
+        fee: Some(grid_core::fees::ActualFee {
+            asset: grid_core::fees::FeeAsset::Quote,
+            amount: fee.parse().unwrap(),
+            valuation: None,
+            recovered: false,
+        }),
+    }
+}
+
 #[test]
 fn driver_wires_adapter_funds_and_two_round_conservation() {
-    let mut d = driver(base_state(), "100000", 1000);
-    for _ in 0..12 {
-        d.adapter.arrange_submit(Ok(SubmitObservation::Accepted {
-            key: OrderKey::new(account(), instrument(), "any", Some("ex".to_owned())),
-        }));
-    }
-
-    // 1) 驱动器实际调用模拟 Adapter，并保留每笔标准 SubmitObservation。
+    let mut d = driver(base_state(), "1000", 1000);
     d.step(&start(&strat(), "ev-start")).unwrap();
-    let mut sent = 0;
-    while matches!(d.dispatch_next(&strat()), SendOutcome::Sent { .. }) {
-        sent += 1;
-    }
-    assert_eq!(sent, 3, "启动应有三笔买单发送");
-    assert_eq!(d.adapter_results.len(), 3, "每笔发送都必须串接模拟 Adapter");
-    d.assert_invariants();
+    let first_buy = accept_next(&mut d);
+    accept_next(&mut d);
+    accept_next(&mut d);
+    assert_eq!(d.funds.occupied().unwrap(), amt("27"));
+    assert_eq!(d.adapter_results.len(), 3);
 
-    // 2) 连续两轮跨层闭环：首轮关闭后返买，第二轮买入再次生成卖单。
-    let t1 = d
-        .step(&observation(
-            "f1",
-            Observation::Order(obs("buy-95", OrderStatus::Filled, Some("0.1"))),
-        ))
-        .unwrap();
-    assert_eq!(sells(&t1).len(), 1, "首轮买入生成卖单");
-    d.assert_invariants();
-
-    let t2 = d
-        .step(&observation(
-            "st1",
-            Observation::SellTerminal {
-                grid_id: gid("95"),
-                round_id: rid("r-1"),
-                fee_complete: true,
-                residual: qty("0"),
-                settled_slices: 1,
-            },
-        ))
-        .unwrap();
-    let rebuy = t2
-        .actions
-        .iter()
-        .find_map(|a| match a {
-            ExternalAction::PlaceMakerOrder {
-                side: OrderSide::Buy,
-                action_key,
-                ..
-            } => Some(action_key.clone()),
-            _ => None,
-        })
-        .unwrap();
-    d.assert_invariants();
-
-    d.step(&control(
-        "confirm1",
-        &strat(),
-        ControlCommand::ActionResult {
-            action_key: rebuy.clone(),
-            outcome: ActionOutcome::Confirmed,
-            order_key: None,
-        },
-    ))
-    .unwrap();
-    let key = d
-        .state
-        .strategies
-        .get(&strat())
-        .unwrap()
-        .runtime
-        .cells
-        .get(&gid("95"))
-        .unwrap()
-        .buy
-        .as_ref()
-        .unwrap()
-        .key
-        .clone();
-    let t3 = d
-        .step(&observation(
-            "f2",
-            Observation::Order(StatusObservation {
-                key,
-                status: OrderStatus::Filled,
-                cumulative_qty: Some(qty("0.1")),
-                action_key: rebuy,
-            }),
-        ))
-        .unwrap();
-    assert_eq!(sells(&t3).len(), 1, "第二轮买入必须再次生成卖单");
-    d.assert_invariants();
-
-    // 3) 资金模型随闭环预占 → 转成本 → 释放，守恒断言覆盖全过程。
-    d.funds
-        .reserve(
-            ReservationId::new("r1"),
-            strat(),
-            AttemptId::new("a1"),
-            amt("99"),
+    // 每轮都使用 Adapter 已接受的实际订单身份；费用必须为显式成交事实。
+    let mut current_buy = first_buy;
+    for round in 0..2 {
+        let buy_fill = trade(
+            &current_buy.1,
+            &format!("buy-fill-{round}"),
+            current_buy.2,
+            current_buy.3,
+            "0",
+        );
+        let mut missing_fee = buy_fill.clone();
+        missing_fee.fee = None;
+        let before = d.state.clone();
+        let funds = d.funds.clone();
+        assert_eq!(
+            d.buy_fill(&strat(), &missing_fee),
+            Err(DriverError::FeeMissing)
+        );
+        assert_eq!(d.state, before);
+        assert_eq!(d.funds, funds);
+        d.buy_fill(&strat(), &buy_fill).unwrap();
+        d.buy_fill(&strat(), &buy_fill).unwrap(); // 相同成交不重复入账
+        d.assert_invariants();
+        let sell = accept_next(&mut d);
+        assert_eq!(sell.0.action, ActionKind::SourceSell);
+        // 底补与来源卖出独立发送；额度预占也纳入总占用。
+        if d.action_queue.front().is_some_and(|q| {
+            matches!(
+                q.action,
+                ExternalAction::PlaceMakerOrder {
+                    side: OrderSide::Buy,
+                    ..
+                }
+            )
+        }) {
+            accept_next(&mut d);
+        }
+        let sell_fill = trade(
+            &sell.1,
+            &format!("sell-fill-{round}"),
+            sell.2,
+            sell.3,
+            "0.01",
+        );
+        let mut missing_fee = sell_fill.clone();
+        missing_fee.fee = None;
+        let before = d.state.clone();
+        let funds = d.funds.clone();
+        assert_eq!(
+            d.sell_fill(
+                &strat(),
+                &missing_fee,
+                "0".parse().unwrap(),
+                "0.001".parse().unwrap()
+            ),
+            Err(DriverError::FeeMissing)
+        );
+        assert_eq!(d.state, before);
+        assert_eq!(d.funds, funds);
+        d.sell_fill(
+            &strat(),
+            &sell_fill,
+            "0".parse().unwrap(),
+            "0.001".parse().unwrap(),
         )
         .unwrap();
-    d.assert_invariants();
-    d.funds.to_cost(&ReservationId::new("r1")).unwrap();
-    d.assert_invariants();
-    d.funds.release_cost(&strat(), amt("99")).unwrap();
-    d.assert_invariants();
+        d.sell_fill(
+            &strat(),
+            &sell_fill,
+            "0".parse().unwrap(),
+            "0.001".parse().unwrap(),
+        )
+        .unwrap();
+        assert!(
+            d.funds.strategy_costs.is_empty(),
+            "逐笔来源结算后才释放本金"
+        );
+        assert_eq!(d.bought, d.sold + d.retained);
+        assert_eq!(
+            d.quote_fees,
+            "0.01".parse::<rust_decimal::Decimal>().unwrap()
+                * rust_decimal::Decimal::from(round + 1)
+        );
+        assert_eq!(d.quote_returned, d.sold * amt("100").get() - d.quote_fees);
+        assert_eq!(d.quote_spent, d.bought * amt("95").get());
+        d.assert_invariants();
+        current_buy = accept_next(&mut d);
+        assert_eq!(current_buy.0.grid_id, gid("95"));
+    }
+    assert_eq!(d.bought, qty("0.2").get());
+    assert_eq!(d.sold, qty("0.2").get());
     assert_eq!(
-        d.funds.occupied().unwrap().get(),
-        rust_decimal::Decimal::ZERO
+        d.retained,
+        rust_decimal::Decimal::ZERO,
+        "本集成显式验证零留币配置，正留币公式由数值测试覆盖"
     );
+    assert!(
+        d.quote_returned > d.quote_spent,
+        "净回款包含两笔实际卖出手续费"
+    );
+}
+
+#[test]
+fn unknown_retains_reservation_and_only_queries_original_attempt() {
+    let mut d = driver(base_state(), "10", 1000);
+    d.step(&start(&strat(), "start-unknown")).unwrap();
+    let first = d.action_queue.front().unwrap().action.clone();
+    let ExternalAction::PlaceMakerOrder {
+        client_order_id, ..
+    } = &first
+    else {
+        unreachable!()
+    };
+    d.adapter
+        .arrange_submit(Ok(SubmitObservation::OutcomeUnknown {
+            attempt_id: AttemptId::new(client_order_id.clone()),
+        }));
+    assert!(matches!(
+        d.dispatch_next(&strat()),
+        SendOutcome::Unknown { .. }
+    ));
+    assert_eq!(d.funds.occupied().unwrap(), amt("9.5"));
+    d.adapter
+        .arrange_query(Ok(exchange_api::QueryObservation::NotFound));
+    d.enqueue(&strat(), first.clone());
+    for _ in 0..d.action_queue.len() {
+        d.dispatch_next(&strat());
+    }
+    assert_eq!(
+        d.adapter
+            .calls()
+            .iter()
+            .filter(|c| matches!(c, Call::PlaceMaker { .. }))
+            .count(),
+        1
+    );
+    assert_eq!(d.funds.occupied().unwrap(), amt("9.5"));
+    assert!(d.adapter.calls().iter().any(
+        |call| matches!(call, Call::QueryOrder { key } if key.client_order_id == *client_order_id)
+    ));
+}
+
+#[test]
+fn unavailable_submit_keeps_reservation_and_queries_original_id() {
+    let mut d = driver(base_state(), "10", 1000);
+    d.step(&start(&strat(), "start-unavailable")).unwrap();
+    d.adapter
+        .arrange_submit(Err(exchange_api::AdapterError::Unavailable(
+            "lost response".to_owned(),
+        )));
+    assert!(matches!(
+        d.dispatch_next(&strat()),
+        SendOutcome::Failed {
+            error: DriverError::Adapter(exchange_api::AdapterError::Unavailable(_)),
+            ..
+        }
+    ));
+    assert_eq!(d.funds.occupied().unwrap(), amt("9.5"));
+    assert_eq!(d.adapter_errors.len(), 1);
+    assert!(d.action_queue.iter().any(|q| matches!(&q.action, ExternalAction::QueryOrder { key, .. } if key.client_order_id == "buy-95")));
+}
+
+#[test]
+fn failed_commit_blocks_reservation_and_adapter_submission() {
+    let mut d = driver(base_state(), "1000", 1000);
+    d.step(&start(&strat(), "start-gate")).unwrap();
+    let funds = d.funds.clone();
+    d.set_journal_failure(true);
+    assert!(matches!(
+        d.dispatch_next(&strat()),
+        SendOutcome::NotSent {
+            reason: WaitReason::JournalFailure,
+            ..
+        }
+    ));
+    assert_eq!(d.funds, funds);
+    assert!(d.adapter.calls().is_empty());
+}
+
+// 第四轮独立复核回归。
+#[test]
+fn recheck_dispatch_reserves_shared_funds() {
+    let mut d = driver(base_state(), "10", 1000);
+    d.step(&start(&strat(), "review-start")).unwrap();
+    while matches!(d.dispatch_next(&strat()), SendOutcome::Sent { .. }) {}
+    let sent_total = d
+        .adapter
+        .calls()
+        .iter()
+        .filter_map(|call| match call {
+            Call::PlaceMaker { request } => {
+                Some(request.draft.price.get() * request.draft.qty.get())
+            }
+            _ => None,
+        })
+        .fold(rust_decimal::Decimal::ZERO, |x, y| x + y);
+    assert!(
+        sent_total <= amt("10").get(),
+        "cannot send {sent_total} quote of buys with free=10 and no settlement"
+    );
+}
+#[test]
+fn recheck_dispatch_rejection_feeds_core() {
+    let mut d = driver(base_state(), "1000", 1000);
+    d.step(&start(&strat(), "review-start")).unwrap();
+    d.adapter
+        .arrange_submit(Ok(SubmitObservation::DefinitivelyRejected {
+            reason: exchange_api::RejectReason::MakerWouldTake,
+        }));
+    d.dispatch_next(&strat());
+    assert!(
+        !d.state.strategies[&strat()]
+            .runtime
+            .rejected_intents
+            .is_empty(),
+        "definite rejection must update core, not remain a log entry"
+    );
+    assert!(d.funds.reservations.is_empty(), "明确拒绝才释放预占");
+}
+
+#[test]
+fn invalid_acceptance_preserves_reservation_and_reports_failure() {
+    let mut d = driver(base_state(), "10", 1000);
+    d.step(&start(&strat(), "start-wrong-key")).unwrap();
+    d.adapter.arrange_submit(Ok(SubmitObservation::Accepted {
+        key: OrderKey::new(account(), instrument(), "another-order", None),
+    }));
+    assert!(matches!(
+        d.dispatch_next(&strat()),
+        SendOutcome::Failed {
+            error: DriverError::IdentityMismatch,
+            ..
+        }
+    ));
+    assert_eq!(d.funds.occupied().unwrap(), amt("9.5"));
+    assert_eq!(
+        d.state.strategies[&strat()].runtime.cells[&gid("95")]
+            .buy
+            .as_ref()
+            .unwrap()
+            .key
+            .client_order_id,
+        "buy-95"
+    );
+    assert!(
+        !d.send_log
+            .iter()
+            .any(|outcome| matches!(outcome, SendOutcome::Sent { .. }))
+    );
+}
+
+#[test]
+fn explicit_adapter_rejection_is_fed_back_and_releases_only_its_reservation() {
+    let mut d = driver(base_state(), "1000", 1000);
+    d.step(&start(&strat(), "start-error-reject")).unwrap();
+    accept_next(&mut d);
+    d.adapter
+        .arrange_submit(Err(exchange_api::AdapterError::InsufficientFunds));
+    assert!(matches!(
+        d.dispatch_next(&strat()),
+        SendOutcome::Rejected { .. }
+    ));
+    assert_eq!(d.funds.occupied().unwrap(), amt("9.5"));
+    assert_eq!(
+        d.adapter_errors,
+        vec![exchange_api::AdapterError::InsufficientFunds]
+    );
+    assert!(
+        d.state.strategies[&strat()]
+            .runtime
+            .rejected_intents
+            .contains_key(&gid("90"))
+    );
+}
+
+#[test]
+fn dispatch_cannot_attribute_another_strategy_queue_item() {
+    let mut d = driver(base_state(), "1000", 1000);
+    d.step(&start(&strat(), "start-owner")).unwrap();
+    d.step(&start(&other(), "start-other")).unwrap();
+    let count = d.action_queue.len();
+    assert!(matches!(
+        d.dispatch_next(&other()),
+        SendOutcome::NotSent {
+            reason: WaitReason::Lifecycle,
+            ..
+        }
+    ));
+    assert_eq!(d.action_queue.len(), count);
+    assert!(d.funds.reservations.is_empty());
+    assert!(d.adapter.calls().is_empty());
+    accept_next(&mut d);
+    assert_eq!(d.funds.occupied().unwrap(), amt("9.5"));
 }
