@@ -36,7 +36,7 @@ pub async fn instrument_rules(
         .symbols
         .iter()
         .find(|s| s.symbol.eq_ignore_ascii_case(&sym))
-        .ok_or_else(|| AdapterError::Unsupported)?;
+        .ok_or(AdapterError::Unsupported)?;
     rules_from_symbol(entry, instrument)
 }
 
@@ -180,10 +180,7 @@ pub async fn validate_order(
     clock: &Clock,
 ) -> Result<ValidationResult, AdapterError> {
     let rules = instrument_rules(rest, &draft.instrument).await?;
-    let book = match fetch_book(rest, &draft.instrument, clock).await {
-        Ok(book) => Some(book),
-        // 盘口不可用不伪造新鲜时间，只做静态校验。
-        Err(_) => None,
-    };
+    // 盘口不可用不伪造新鲜时间，只做静态校验。
+    let book = fetch_book(rest, &draft.instrument, clock).await.ok();
     Ok(validate_with_rules(&rules, draft, book.as_ref()))
 }
