@@ -1,6 +1,6 @@
-# 第三阶段：Binance 接入（`adapter-binance`）实施计划（草稿 · 待批准）
+# 第三阶段：Binance 接入（`adapter-binance`）实施计划
 
-> **For agentic workers:** Steps use checkbox (`- [ ]`) syntax for tracking. 复选框为待实施任务，不代表实现或验证结果。**本计划与[第三阶段设计补遗](../specs/2026-12-02-phase3-binance-adapter-design.md)同为草稿，契约 E–J 批准前不进入编码。** Task 0 的批准不等于实盘、Testnet 账户或部署授权。
+> **For agentic workers:** Steps use checkbox (`- [ ]`) syntax for tracking. 复选框为待实施任务，不代表实现或验证结果。**2026-12-02 更新**：Task 0 设计补遗的 6 类契约已由用户批准（E、F、G、I、J 按推荐批准；H 按用户意见定稿），补遗状态升级为「已批准」并写入锁定值（见补遗 §11），Task 0 复选框已勾选完成；Task 1 起按执行约定逐个开始，需单独授权，不据此自动进入编码。Task 0 的批准不等于实盘、Testnet 账户或部署授权。
 
 **Goal:** 新增 `adapter-binance` crate，把 `exchange-api::ExchangeAdapter` 契约接到 Binance 现货协议，并让第二阶段的运行时能够用**真实形态的费用与成交**完成闭环；全部行为只对本地 HTTP/WS 模拟端点验证。不连接 Testnet 或生产账户，不产生真实交易。
 
@@ -14,7 +14,7 @@
 
 - 业务真源：[现货网格需求 v0.14](../specs/2026-11-30-spot-grid-requirements.md) §3.5.1 费用、§5.2 异常重启、§6.2 Adapter 能力契约、§10 配置与操作边界、§11 验收场景（A13–A16、A21、A33–A36、A39、A41–A42、A45、A54）。
 - 技术真源：[现货网格技术设计 v0.2](../specs/2026-11-30-spot-grid-technical-design.md) §7 统一 Adapter 契约与 Binance 映射、§11.1 验证分层、§11.3 实施阶段。
-- 阶段契约：[第三阶段设计补遗（草稿）](../specs/2026-12-02-phase3-binance-adapter-design.md)；[第二阶段设计补遗](../specs/2026-12-01-phase2-reliable-runtime-design.md) B4/D3/D4。
+- 阶段契约：[第三阶段设计补遗](../specs/2026-12-02-phase3-binance-adapter-design.md)（已批准 · 6 类契约已锁定，见补遗 §11）；[第二阶段设计补遗](../specs/2026-12-01-phase2-reliable-runtime-design.md) B4/D3/D4。
 - 项目契约：[AGENTS.md](../../../AGENTS.md)。
 - 编写时 `main = 82a26cd`：workspace 有 `grid-core`、`exchange-api`、`grid-store`、`grid-runtime` 四个 crate，321 个测试；无网络、无真实 Adapter、无运行入口。[第二阶段验收记录](../../phase2-validation.md) §12 登记的未做项：账户级共享余额协调、`binance-sdk` 接入、私有流。
 
@@ -78,10 +78,10 @@
 
 ## 5. 任务清单
 
-### Task 0：第三阶段技术设计补遗批准（依赖用户审阅）
-- [ ] 用户逐项审阅并批准契约 E–J；把采纳情况与修改写入补遗 §11，补遗状态由「草稿 · 待批准」更新为「已批准」。
-- [ ] 确认契约 H 与需求 §3.5.1 的差异：第三币费用只记录、不估值（用户 2026-12-02 意见）；批准后同步修订需求对应表述。
-- [ ] **验证**：补遗与需求 §3.5.1/§6.2/§11、技术设计 §7/§11.3 一致性；链接、引用、术语检查。
+### Task 0：第三阶段技术设计补遗批准（已完成 · 6 类契约已批准锁定）
+- [x] 用户逐项审阅并批准契约 E–J；把采纳情况与修改写入补遗 §11，补遗状态由「草稿 · 待批准」更新为「已批准」。
+- [x] 确认契约 H 与需求 §3.5.1 的差异：第三币费用只记录、不估值（用户 2026-12-02 意见）；需求对应表述的修订安排在 Task 5。
+- [x] **验证**：补遗与需求 §3.5.1/§6.2/§11、技术设计 §7/§11.3 一致性；链接、引用、术语检查（H-需求 登记的一处差异已单列）。
 - **提交主题**：`docs(core): approve phase three binance adapter design addendum`
 
 ### Task 1：依赖引入与 Adapter 骨架（依赖 Task 0 契约 E、F 批准）
@@ -146,7 +146,7 @@
 
 第三阶段（阶段 3）仅在以下条件全部满足时完成：
 
-- [ ] 契约 E–J 经用户逐项批准，补遗状态更新为「已批准」。
+- [x] 契约 E–J 经用户逐项批准，补遗状态更新为「已批准」。
 - [ ] `adapter-binance` 可编译，通过适用的测试、格式、lint、构建检查；SDK 版本与 feature 按契约锁定，`Cargo.lock` 已更新；最低工具链有验证证据。
 - [ ] 映射表 G1–G17 每行有测试证据；交易提交与撤单不被自动重试；结果未知不被当作明确结果；私有流不以重连代替核实。
 - [ ] 真实形态的费用下闭环、结算与预算守恒成立；不以毛买入数量超额挂卖。
