@@ -12,14 +12,15 @@ pub mod mapping;
 pub mod models;
 pub mod rest;
 pub mod rules;
+pub mod streams;
 pub mod transport;
 
 use binance_sdk::config::ConfigurationRestApi;
 use binance_sdk::spot::rest_api::RestApi;
 use exchange_api::{
-    AdapterError, AdapterEventStream, AdapterFuture, BalanceSnapshot, CancelObservation,
-    Capabilities, ExchangeAdapter, FillPage, OrderDraft, OrderFillQuery, PreparedOrder,
-    QueryObservation, SubmitObservation, SubscriptionRequest, ValidationResult,
+    AdapterEventStream, AdapterFuture, BalanceSnapshot, CancelObservation, Capabilities,
+    ExchangeAdapter, FillPage, OrderDraft, OrderFillQuery, PreparedOrder, QueryObservation,
+    SubmitObservation, SubscriptionRequest, ValidationResult,
 };
 use grid_core::fees::FeeEstimate;
 use grid_core::model::ids::{InstrumentId, OrderKey};
@@ -66,10 +67,6 @@ impl BinanceAdapter {
     pub fn rest(&self) -> &RestApi {
         &self.rest
     }
-
-    fn unsupported<T>(&self) -> AdapterFuture<'_, T> {
-        Box::pin(async { Err(AdapterError::Unsupported) })
-    }
 }
 
 impl ExchangeAdapter for BinanceAdapter {
@@ -79,9 +76,9 @@ impl ExchangeAdapter for BinanceAdapter {
 
     fn instrument_rules<'a>(
         &'a self,
-        _instrument: &'a InstrumentId,
+        instrument: &'a InstrumentId,
     ) -> AdapterFuture<'a, InstrumentRules> {
-        self.unsupported()
+        Box::pin(async move { rules::instrument_rules(&self.rest, instrument).await })
     }
 
     fn best_book<'a>(&'a self, instrument: &'a InstrumentId) -> AdapterFuture<'a, BookSnapshot> {
@@ -119,7 +116,7 @@ impl ExchangeAdapter for BinanceAdapter {
         Box::pin(async move { rest::order_fills(&self.rest, query).await })
     }
 
-    fn subscribe(&self, _request: SubscriptionRequest) -> AdapterFuture<'_, AdapterEventStream> {
-        self.unsupported()
+    fn subscribe(&self, request: SubscriptionRequest) -> AdapterFuture<'_, AdapterEventStream> {
+        Box::pin(async move { Ok(streams::subscribe(&self.config, request)) })
     }
 }
