@@ -157,21 +157,25 @@ fn health_stream(n: usize) -> AdapterEventStream {
     )
 }
 
-/// 已核实的终态查单回执（NotFound 会保持隔离、禁止 RecoverComplete）。
-fn verified_canceled() -> QueryObservation {
+/// 指定订单的已核实撤销回执；恢复按请求的订单身份核对回执，键必须真实。
+fn canceled_for(client: &str) -> QueryObservation {
     QueryObservation::Found(OrderSnapshot {
-        key: order_key("buy-920"),
+        key: order_key(client),
         status: OrderStatus::Canceled,
         filled_qty: qty("0"),
         cumulative_quote: quote("0"),
     })
 }
 
-/// 为一次成功恢复准备充足的确定性响应，避免队列耗尽造成误判。
 fn prime_recovery(adapter: &MockAdapter) {
     adapter.push_subscription(Ok(health_stream(2)));
+    for _ in 0..8 {
+        // 已知订单按客户端 ID 升序查询：回执按同一顺序带真实订单键。
+        for client in ["buy-920", "buy-930", "buy-940"] {
+            adapter.push_query(Ok(canceled_for(client)));
+        }
+    }
     for _ in 0..24 {
-        adapter.push_query(Ok(verified_canceled()));
         adapter.push_fills(Ok(exchange_api::FillPage {
             fills: Vec::new(),
             next_cursor: None,

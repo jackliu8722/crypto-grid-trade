@@ -31,7 +31,8 @@ pub struct RuntimeConfig {
     pub exchange: String,
     pub account: String,
     pub market: String,
-    /// 策略资金上限：必须显式配置，构造器校验必填且为正。
+    /// 每个策略各自的资金上限（按策略独立维护，不跨策略汇总）：必须显式配置，
+    /// 构造器校验必填且为正。
     pub strategy_budget: QuoteAmount,
     pub book_max_age_ms: u64,
     /// 卖单挂出后的追价等待周期（毫秒）：必须显式配置且为正，从交易所确认挂出起算。
@@ -486,7 +487,7 @@ impl Coordinator {
             }
         }
 
-        // 累计资金占用，不能用单笔比较替代策略预算。候选买单自身的预占已计入
+        // 本策略的累计资金占用，不能用单笔比较替代策略预算。候选买单自身的预占已计入
         // 状态（待买占位或活动买单），检查时只计一次。
         if action_key.action == ActionKind::NewBuy
             && let ExternalAction::PlaceMakerOrder {
@@ -500,7 +501,7 @@ impl Coordinator {
                 .get()
                 .checked_mul(qty.get())
                 .ok_or(WaitReason::Funds)?;
-            let used = occupied_notional(&self.state)?;
+            let used = occupied_notional(strategy_state)?;
             let own = own_reservation(strategy_state, action_key, client_order_id)?;
             let other = used.checked_sub(own).ok_or(WaitReason::Funds)?;
             let total = other.checked_add(notional).ok_or(WaitReason::Funds)?;
@@ -699,45 +700,46 @@ fn cost(price: Decimal, qty: Decimal) -> Result<Decimal, WaitReason> {
     price.checked_mul(qty).ok_or(WaitReason::Funds)
 }
 
-/// 所有策略的共享计价币占用（从已持久化状态重建，跨重启有效）：
-/// 待买占位 + 活动买单全额预占 + 未闭环轮次中尚未卖出的买入成本。
-/// 买单成交后预占转为批次成本，随卖出结算释放，不因订单状态迁移而消失。
-fn occupied_notional(state: &AccountState) -> Result<Decimal, WaitReason> {
+/// 单个策略的计价币占用（从已持久化状态重建，跨重启有效）：
+/// 待买占位 + 活动买单全额预占 + 未闭环轮次中尚未完成结算的买入成本。
+/// 买入成交后预占转为批次成本；只有费用完成且已结算的卖出份额才释放这部分成本，
+/// 仅成交而未结算的份额继续占用。每个策略独立维护自己的上限，不跨策略汇总。
+fn occupied_notional(
+    strategy_state: &grid_core::model::state::StrategyState,
+) -> Result<Decimal, WaitReason> {
+    let rt = &strategy_state.runtime;
     let mut total = Decimal::ZERO;
-    for strategy_state in state.strategies.values() {
-        let rt = &strategy_state.runtime;
-        for pending in rt.pending_buys.values() {
+    for pending in rt.pending_buys.values() {
+        total = total
+            .checked_add(cost(pending.price.get(), pending.qty.get())?)
+            .ok_or(WaitReason::Funds)?;
+    }
+    for cell in rt.cells.values() {
+        if let Some(buy) = &cell.buy
+            && !buy.status.is_terminal()
+        {
             total = total
-                .checked_add(cost(pending.price.get(), pending.qty.get())?)
+                .checked_add(cost(cell.price.get(), buy.planned_qty.get())?)
                 .ok_or(WaitReason::Funds)?;
         }
-        for cell in rt.cells.values() {
-            if let Some(buy) = &cell.buy
-                && !buy.status.is_terminal()
-            {
-                total = total
-                    .checked_add(cost(cell.price.get(), buy.planned_qty.get())?)
-                    .ok_or(WaitReason::Funds)?;
-            }
-            if let Some(round) = &cell.round
-                && !round.closed
-            {
-                let sold = round
-                    .sell_attempts
-                    .values()
-                    .try_fold(Decimal::ZERO, |sum, attempt| {
-                        sum.checked_add(attempt.filled_qty.get())
-                    })
-                    .ok_or(WaitReason::Funds)?;
-                let unsold = round
-                    .batch_qty
-                    .get()
-                    .checked_sub(sold)
-                    .ok_or(WaitReason::Funds)?;
-                total = total
-                    .checked_add(cost(cell.price.get(), unsold)?)
-                    .ok_or(WaitReason::Funds)?;
-            }
+        if let Some(round) = &cell.round
+            && !round.closed
+        {
+            let settled = round
+                .sell_attempts
+                .values()
+                .flat_map(|attempt| attempt.slices.values())
+                .filter(|slice| slice.fee_complete && slice.settled)
+                .try_fold(Decimal::ZERO, |sum, slice| sum.checked_add(slice.qty.get()))
+                .ok_or(WaitReason::Funds)?;
+            let unsold = round
+                .batch_qty
+                .get()
+                .checked_sub(settled)
+                .ok_or(WaitReason::Funds)?;
+            total = total
+                .checked_add(cost(cell.price.get(), unsold)?)
+                .ok_or(WaitReason::Funds)?;
         }
     }
     Ok(total)

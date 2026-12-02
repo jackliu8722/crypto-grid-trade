@@ -164,14 +164,82 @@ fn collect_known(
     Ok(by_client.into_values().collect())
 }
 
-/// 私有流事件映射为核心输入；只接收本策略可证明归属的订单与成交，
-/// 其它策略的订单不归并到当前策略。
+/// 订单是否属于本策略的已知订单：账户、交易对、客户端 ID 全部一致，
+/// 双方都带交易所订单 ID 时还必须相同。
+fn owned_by(known: &[KnownOrder], key: &OrderKey) -> bool {
+    known
+        .iter()
+        .any(|order| order.key.matches(key) && key.matches(&order.key))
+}
+
+/// 一笔成交进入核心：成交事实本身；若属于本策略的卖单代次，同一份额紧接着
+/// 记费用完成、再记结算完成，都带真实订单身份，不依赖后续查单。
+fn fill_with_settlement(
+    strategy: &StrategyId,
+    run_id: &RunId,
+    owners: &BTreeMap<String, (GridId, RoundId, OrderKey)>,
+    fill: &FillObservation,
+    event_id: &str,
+) -> Vec<InputEvent> {
+    let mut inputs = vec![InputEvent::Observation {
+        event_id: EventId::new(event_id),
+        strategy: strategy.clone(),
+        observation: Observation::Fill(fill.clone()),
+    }];
+    let fill_key = OrderKey::new(
+        fill.fill_key.account.clone(),
+        fill.fill_key.instrument.clone(),
+        fill.fill_key.client_order_id.clone(),
+        None,
+    );
+    if let Some((grid_id, round_id, order_key)) = owners.get(&fill.fill_key.client_order_id)
+        && order_key.matches(&fill_key)
+    {
+        let slice = SliceId::new(fill.fill_key.exchange_fill_id.clone());
+        for (suffix, observation) in [
+            (
+                "fee",
+                Observation::FeeCompleted {
+                    run_id: run_id.clone(),
+                    grid_id: grid_id.clone(),
+                    round_id: round_id.clone(),
+                    order_key: order_key.clone(),
+                    slice_id: slice.clone(),
+                    qty: fill.qty,
+                },
+            ),
+            (
+                "settle",
+                Observation::SettlementCompleted {
+                    run_id: run_id.clone(),
+                    grid_id: grid_id.clone(),
+                    round_id: round_id.clone(),
+                    order_key: order_key.clone(),
+                    slice_id: slice,
+                    qty: fill.qty,
+                },
+            ),
+        ] {
+            inputs.push(InputEvent::Observation {
+                event_id: EventId::new(format!("{event_id}-{suffix}")),
+                strategy: strategy.clone(),
+                observation,
+            });
+        }
+    }
+    inputs
+}
+
+/// 私有流事件映射为核心输入；只接收本策略可证明归属（完整订单身份）的订单与成交，
+/// 其它策略或其它交易对的订单不归并到当前策略。卖单成交按归属生成费用与结算事实。
 fn map_stream_events(
     strategy: &StrategyId,
     instrument: &InstrumentId,
     events: Vec<AdapterEvent>,
     tag: &str,
-    owned: &BTreeSet<String>,
+    known: &[KnownOrder],
+    run_id: &RunId,
+    owners: &BTreeMap<String, (GridId, RoundId, OrderKey)>,
 ) -> (Vec<InputEvent>, bool, Vec<String>) {
     let mut inputs = Vec::new();
     let mut healthy = true;
@@ -201,7 +269,7 @@ fn map_stream_events(
                 }
             }
             AdapterEvent::Order(snapshot) => {
-                if !owned.contains(&snapshot.key.client_order_id) {
+                if !owned_by(known, &snapshot.key) {
                     continue;
                 }
                 inputs.push(InputEvent::Observation {
@@ -216,7 +284,13 @@ fn map_stream_events(
                 });
             }
             AdapterEvent::Fill(record) => {
-                if !owned.contains(&record.fill_key.client_order_id) {
+                let fill_key = OrderKey::new(
+                    record.fill_key.account.clone(),
+                    record.fill_key.instrument.clone(),
+                    record.fill_key.client_order_id.clone(),
+                    None,
+                );
+                if !owned_by(known, &fill_key) {
                     continue;
                 }
                 // 与查询结果按成交身份去重；费用未恢复如实记为未完成，不填零值。
@@ -232,16 +306,21 @@ fn map_stream_events(
                 match record.fee {
                     Some(actual) if actual.recovered && actual.asset == FeeAsset::Quote => {
                         match QuoteAmount::new(actual.amount) {
-                            Ok(fee) => inputs.push(InputEvent::Observation {
-                                event_id: next_id(),
-                                strategy: strategy.clone(),
-                                observation: Observation::Fill(FillObservation {
-                                    fill_key: record.fill_key,
+                            Ok(fee) => {
+                                let fill = FillObservation {
+                                    fill_key: record.fill_key.clone(),
                                     qty: record.qty,
                                     quote: record.quote,
                                     fee,
-                                }),
-                            }),
+                                };
+                                inputs.extend(fill_with_settlement(
+                                    strategy,
+                                    run_id,
+                                    owners,
+                                    &fill,
+                                    next_id().as_str(),
+                                ));
+                            }
                             Err(e) => errors.push(format!("invalid quote fee: {e:?}")),
                         }
                     }
@@ -327,7 +406,8 @@ impl QuerySeen {
 type QueryResults = BTreeMap<String, QuerySeen>;
 
 /// 查询一批已知订单并把 Found 结果归并进核心；NotFound 只记录，不伪造观察。
-/// 返回（结果、失败的调用数）。
+/// 以请求身份建立结果槽位：回执必须与请求的账户、交易对、客户端 ID（及已知的
+/// 交易所订单 ID）一致；回执错配或缺少回执的请求都按失败计，阻止放行。
 fn query_round(
     runner: &TaskRunner,
     adapter: &dyn ExchangeAdapter,
@@ -350,24 +430,24 @@ fn query_round(
             )
         })
         .collect();
-    let (events, failures) = execute(runner, adapter, coord, instrument, &actions)?;
-    let mut seen = QueryResults::new();
+    let (events, mut failures) = execute(runner, adapter, coord, instrument, &actions)?;
+    let mut slots: BTreeMap<String, Option<QuerySeen>> = known
+        .iter()
+        .map(|order| (order.client_order_id(), None))
+        .collect();
     let mut found_events = Vec::new();
     for event in events {
-        match &event {
+        let (key, seen) = match &event {
             InputEvent::Observation {
                 observation: Observation::Order(status),
                 ..
-            } => {
-                seen.insert(
-                    status.key.client_order_id.clone(),
-                    QuerySeen::Found {
-                        status: status.status,
-                        filled_qty: status.cumulative_qty.map(|q| q.get()).unwrap_or_default(),
-                    },
-                );
-                found_events.push(event);
-            }
+            } => (
+                &status.key,
+                QuerySeen::Found {
+                    status: status.status,
+                    filled_qty: status.cumulative_qty.map(|q| q.get()).unwrap_or_default(),
+                },
+            ),
             InputEvent::Control {
                 command:
                     ControlCommand::ActionResult {
@@ -376,13 +456,34 @@ fn query_round(
                         ..
                     },
                 ..
-            } => {
-                seen.insert(order_key.client_order_id.clone(), QuerySeen::NotFound);
+            } => (order_key, QuerySeen::NotFound),
+            _ => continue,
+        };
+        match slots.get_mut(&key.client_order_id) {
+            Some(slot)
+                if known.iter().any(|order| {
+                    order.client_order_id() == key.client_order_id
+                        && order.key.matches(key)
+                        && key.matches(&order.key)
+                }) && slot.is_none() =>
+            {
+                let found = matches!(seen, QuerySeen::Found { .. });
+                *slot = Some(seen);
+                if found {
+                    found_events.push(event);
+                }
             }
-            _ => {}
+            // 回执不属于任何请求（身份不符或重复）：按失败计，不归并。
+            _ => failures += 1,
         }
     }
     submit_all(coord, &found_events)?;
+    // 没有匹配回执的请求同样按失败计。
+    failures += slots.values().filter(|slot| slot.is_none()).count();
+    let seen = slots
+        .into_iter()
+        .filter_map(|(cid, slot)| slot.map(|seen| (cid, seen)))
+        .collect();
     Ok((seen, failures))
 }
 
@@ -648,13 +749,18 @@ pub fn recover_known_orders(
         raw_events.push(event);
     }
     outcome.buffered_events = raw_events.len();
-    let owned: BTreeSet<String> = collect_known(coord.state(), strategy)?
-        .iter()
-        .map(KnownOrder::client_order_id)
-        .collect();
+    let known = collect_known(coord.state(), strategy)?;
+    let owners = sell_owners(coord.state(), strategy);
     let stream_tag = coord.allocate_event_tag();
-    let (stream_inputs, healthy, stream_errors) =
-        map_stream_events(strategy, instrument, raw_events, &stream_tag, &owned);
+    let (stream_inputs, healthy, stream_errors) = map_stream_events(
+        strategy,
+        instrument,
+        raw_events,
+        &stream_tag,
+        &known,
+        &run_id,
+        &owners,
+    );
     outcome.stream_facts = stream_inputs.len();
     submit_all(coord, &stream_inputs)?;
     if !healthy {
@@ -673,7 +779,7 @@ pub fn recover_known_orders(
         ));
     }
 
-    // 3) 已知订单（归并流事实后从完整状态重建）并逐个查询。
+    // 3) 已知订单（归并流事实后从完整状态重建，含流中出现的占位买单）并逐个查询。
     let known = collect_known(coord.state(), strategy)?;
     let (mut seen, failures) =
         query_round(runner, adapter, coord, strategy, instrument, &known, now_ms)?;
@@ -765,7 +871,6 @@ pub fn recover_known_orders(
         .cloned()
         .collect();
     if !with_fills.is_empty() {
-        let owners = sell_owners(coord.state(), strategy);
         let fill_actions: Vec<QueuedAction> = with_fills
             .iter()
             .map(|order| {
@@ -804,45 +909,21 @@ pub fn recover_known_orders(
             ));
         }
         let tag = coord.allocate_event_tag();
+        let owners = sell_owners(coord.state(), strategy);
         let mut facts = Vec::new();
         for (index, event) in events.into_iter().enumerate() {
-            let fill = match &event {
+            match &event {
                 InputEvent::Observation {
                     observation: Observation::Fill(fill),
                     ..
-                } => Some(fill.clone()),
-                _ => None,
-            };
-            let owner = fill
-                .as_ref()
-                .and_then(|f| owners.get(&f.fill_key.client_order_id).cloned());
-            facts.push(event);
-            // 卖单成交：同一份额先记费用完成、再记结算完成，都带真实订单归属。
-            if let (Some(fill), Some((grid_id, round_id, order_key))) = (fill, owner) {
-                facts.push(InputEvent::Observation {
-                    event_id: EventId::new(format!("{tag}-{index}-fee")),
-                    strategy: strategy.clone(),
-                    observation: Observation::FeeCompleted {
-                        run_id: run_id.clone(),
-                        grid_id: grid_id.clone(),
-                        round_id: round_id.clone(),
-                        order_key: order_key.clone(),
-                        slice_id: SliceId::new(fill.fill_key.exchange_fill_id.clone()),
-                        qty: fill.qty,
-                    },
-                });
-                facts.push(InputEvent::Observation {
-                    event_id: EventId::new(format!("{tag}-{index}-settle")),
-                    strategy: strategy.clone(),
-                    observation: Observation::SettlementCompleted {
-                        run_id: run_id.clone(),
-                        grid_id,
-                        round_id,
-                        order_key,
-                        slice_id: SliceId::new(fill.fill_key.exchange_fill_id.clone()),
-                        qty: fill.qty,
-                    },
-                });
+                } => facts.extend(fill_with_settlement(
+                    strategy,
+                    &run_id,
+                    &owners,
+                    fill,
+                    &format!("{tag}-{index}"),
+                )),
+                _ => facts.push(event),
             }
         }
         submit_all(coord, &facts)?;

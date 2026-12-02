@@ -212,6 +212,8 @@ struct KeyState {
     queried: Vec<String>,
     /// 撤单后订单变为撤销；置为 false 时撤单结果未知且订单仍然活动。
     cancel_works: bool,
+    /// 置位后所有查单回执都带这个客户端 ID（模拟错配回执）。
+    fixed_query_key: Option<String>,
 }
 
 /// 按客户端订单 ID 决定查询结果的确定性 Adapter；记录查询与撤单调用。
@@ -229,6 +231,7 @@ impl KeyAdapter {
                 stream: None,
                 queried: Vec::new(),
                 cancel_works: true,
+                fixed_query_key: None,
             }),
             cancels: AtomicUsize::new(0),
         }
@@ -256,6 +259,10 @@ impl KeyAdapter {
     }
     fn stream(&self, events: Vec<AdapterEvent>) -> &Self {
         self.state.lock().unwrap().stream = Some(AdapterEventStream::new(events));
+        self
+    }
+    fn reply_with_key(&self, cid: &str) -> &Self {
+        self.state.lock().unwrap().fixed_query_key = Some(cid.to_owned());
         self
     }
     fn cancel_fails(&self) -> &Self {
@@ -306,11 +313,15 @@ impl ExchangeAdapter for KeyAdapter {
     fn query_order<'a>(&'a self, key: &'a OrderKey) -> AdapterFuture<'a, QueryObservation> {
         let mut st = self.state.lock().unwrap();
         st.queried.push(key.client_order_id.clone());
+        let fixed = st.fixed_query_key.clone();
         let found = st
             .statuses
             .get(&key.client_order_id)
             .map(|s| OrderSnapshot {
-                key: key.clone(),
+                key: match &fixed {
+                    Some(cid) => OrderKey::new(account(), key.instrument.clone(), cid, None),
+                    None => key.clone(),
+                },
                 status: *s,
                 filled_qty: if *s == OrderStatus::Filled {
                     qty("0.1")
@@ -1220,4 +1231,206 @@ fn s2_reprice_timer_cancels_stale_sell_after_wait_period() {
     }
     let _ = &receipt;
     assert_eq!(cancel, Some(old), "stale sell is cancelled for repricing");
+}
+
+// ===== 第三轮回归 =====
+
+// ---- #1 查询回执必须对应请求的订单身份 ----
+#[test]
+fn p1_mismatched_query_receipt_blocks_release() {
+    let dir = TestDir::new("p1");
+    {
+        let (c, _) = boot(&dir, "1000", THREE, 3);
+        drop(c);
+    }
+    let runner = TaskRunner::new(16).unwrap();
+    let (mut c, _) = Coordinator::open(cfg(&dir, "1000")).unwrap();
+    let a = KeyAdapter::new();
+    for cid in ["buy-920", "buy-930", "buy-940"] {
+        a.status(cid, OrderStatus::Canceled);
+    }
+    let a = a.reply_with_key("buy-920").stream(healthy());
+    let out = recover_known_orders(&runner, a, &mut c, &sid(), &btc(), 1_000).unwrap();
+    assert!(!out.released, "{out:?}");
+    assert!(
+        out.blocked_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("query calls failed")),
+        "mismatched or missing receipts count as failed verification"
+    );
+    assert_eq!(
+        c.state().strategies[&sid()].lifecycle,
+        Lifecycle::Recovering
+    );
+    assert!(c.recovery_barrier());
+    let open = c.state().strategies[&sid()]
+        .runtime
+        .cells
+        .values()
+        .filter(|cell| cell.buy.is_some())
+        .count();
+    assert!(
+        open >= 2,
+        "orders without a matching receipt stay untouched: {open}"
+    );
+}
+
+// ---- #2 未完成费用与结算的卖出份额不释放预算 ----
+#[test]
+fn p2_unsettled_sell_slice_keeps_its_cost_occupied() {
+    let dir = TestDir::new("p2");
+    let (mut c, _) = boot(&dir, "200", &HIGH_FIRST[..2], 2);
+    for (g, notional) in [("940", "94"), ("930", "93")] {
+        let cid = format!("buy-{g}");
+        c.submit(order_status(
+            &sid(),
+            btc(),
+            &format!("o{g}"),
+            &cid,
+            OrderStatus::Filled,
+        ))
+        .unwrap();
+        c.submit(fill_input(&sid(), btc(), &format!("f{g}"), &cid, notional))
+            .unwrap();
+    }
+    // 940 的卖单已全部成交，但费用与结算事实尚未到达。
+    c.submit(InputEvent::Observation {
+        event_id: EventId::new("st940"),
+        strategy: sid(),
+        observation: Observation::SellTerminal {
+            run_id: RunId::new("run-1"),
+            grid_id: GridId::new("940"),
+            round_id: RoundId::new("r-0"),
+            order_key: OrderKey::new(account(), btc(), sell_key(&c, "940"), None),
+            final_filled_qty: qty("0.1"),
+            residual: qty("0"),
+        },
+    })
+    .unwrap();
+    let round = open_round(&c, &sid(), "940").unwrap();
+    assert!(round.contains("fee_complete=false"), "{round}");
+    // 真实占用 92 + 93 + 92 = 277 > 200：补买必须等待资金。
+    for _ in 0..10 {
+        let out = c.dispatch_next();
+        if let Some((ActionKind::NewBuy, _, cid)) = placed_cid(&out) {
+            panic!("unsettled sell must keep its cost occupied: {cid}");
+        }
+        if let DispatchOutcome::Idle = out {
+            break;
+        }
+    }
+}
+
+// ---- #3 私有流卖单成交按归属生成费用与结算事实 ----
+#[test]
+fn p3_stream_sell_fill_is_settled_by_ownership() {
+    let dir = TestDir::new("p3");
+    let runner = TaskRunner::new(16).unwrap();
+    persisted_with_open_sell(&dir, &runner);
+    let (mut c, _) = Coordinator::open(cfg(&dir, "1000")).unwrap();
+    let sell = sell_key(&c, "920");
+    let a = KeyAdapter::new();
+    let a = a
+        .status("buy-920", OrderStatus::Filled)
+        .status(&sell, OrderStatus::Filled)
+        .fills("buy-920", btc(), "92");
+    // 卖单成交只来自私有流，成交明细查询返回空页。
+    a.stream(vec![
+        AdapterEvent::Health { connected: true },
+        AdapterEvent::Fill(FillRecord {
+            fill_key: FillKey::new(account(), btc(), sell.clone(), "fx-stream"),
+            qty: qty("0.1"),
+            quote: quote("93"),
+            fee: fee(),
+            at: TimestampMillis(1_000),
+        }),
+    ]);
+    let out = recover_known_orders(&runner, a, &mut c, &sid(), &btc(), 1_000).unwrap();
+    assert!(out.released, "{out:?}");
+    let rt = &c.state().strategies[&sid()].runtime;
+    let archived = &rt.archived_rounds[0].round;
+    let slice = &archived.sell_attempts[&sell].slices[&SliceId::new("fx-stream")];
+    assert!(
+        slice.fee_complete && slice.settled,
+        "stream sell fill is settled"
+    );
+}
+
+// ---- #4 私有流归属按完整订单身份匹配 ----
+#[test]
+fn p4_stream_events_with_foreign_identity_are_not_merged() {
+    let dir = TestDir::new("p4");
+    let runner = TaskRunner::new(16).unwrap();
+    persisted_with_open_sell(&dir, &runner);
+    let (mut c, _) = Coordinator::open(cfg(&dir, "1000")).unwrap();
+    let sell = sell_key(&c, "920");
+    let a = KeyAdapter::new();
+    let a = a
+        .status("buy-920", OrderStatus::Filled)
+        .status(&sell, OrderStatus::Canceled)
+        .fills("buy-920", btc(), "92");
+    // 另一个交易对复用同一客户端 ID 的订单与成交。
+    let foreign = OrderKey::new(account(), eth(), sell.clone(), Some("eth-ex".to_owned()));
+    a.stream(vec![
+        AdapterEvent::Health { connected: true },
+        AdapterEvent::Order(OrderSnapshot {
+            key: foreign.clone(),
+            status: OrderStatus::PartiallyFilled,
+            filled_qty: qty("0.1"),
+            cumulative_quote: quote("0"),
+        }),
+        AdapterEvent::Fill(FillRecord {
+            fill_key: FillKey::new(account(), eth(), sell.clone(), "fx-eth"),
+            qty: qty("0.1"),
+            quote: quote("93"),
+            fee: fee(),
+            at: TimestampMillis(1_000),
+        }),
+    ]);
+    let out = recover_known_orders(&runner, a, &mut c, &sid(), &btc(), 1_000).unwrap();
+    assert_eq!(out.stream_facts, 0, "foreign events are not merged");
+    assert!(out.released, "{out:?}");
+    let rt = &c.state().strategies[&sid()].runtime;
+    let slices = rt
+        .archived_rounds
+        .iter()
+        .map(|a| &a.round)
+        .chain(rt.cells.values().filter_map(|c| c.round.as_ref()))
+        .flat_map(|r| r.sell_attempts.values())
+        .flat_map(|attempt| attempt.slices.keys())
+        .cloned()
+        .collect::<Vec<_>>();
+    assert!(
+        !slices.contains(&SliceId::new("fx-eth")),
+        "foreign fill never becomes a settlement slice: {slices:?}"
+    );
+}
+
+// ---- #5 预算按策略独立维护（方案 A） ----
+#[test]
+fn p5_budget_is_enforced_per_strategy() {
+    let dir = TestDir::new("p5");
+    let (mut c, _) = boot(&dir, "100", &THREE[..1], 1);
+    c.submit(start_on(
+        &eth_sid(),
+        eth(),
+        "se",
+        "run-eth",
+        &[("920", "eth-buy-1")],
+    ))
+    .unwrap();
+    c.submit(book_on(&eth_sid(), eth(), "be", 1_000)).unwrap();
+    // BTC 已占用 92，不影响 ETH 使用自己的 100 上限。
+    let DispatchOutcome::Ready(item) = c.dispatch_next() else {
+        panic!("ETH first buy must be ready under its own budget");
+    };
+    assert!(matches!(
+        &item.action,
+        ExternalAction::PlaceMakerOrder {
+            side: OrderSide::Buy,
+            client_order_id,
+            ..
+        } if client_order_id == "eth-buy-1"
+    ));
+    // 同一策略内的累计上限由 q2/q8/r7 覆盖；这里只验证策略之间互不占用。
 }
