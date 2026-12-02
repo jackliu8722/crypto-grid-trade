@@ -48,7 +48,10 @@ impl TaskRunner {
                 "task queue capacity must be positive".to_owned(),
             ));
         }
+        // 阶段 3 的真实 REST future 需要 IO/时间驱动；模拟 Adapter 的立即就绪
+        // future 在此运行时上行为不变。
         let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
             .build()
             .map_err(|e| RuntimeError::Config(format!("build current-thread executor: {e}")))?;
         Ok(Self {

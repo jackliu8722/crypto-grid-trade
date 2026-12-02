@@ -76,6 +76,11 @@ impl MockExchange {
     pub fn requests(&self) -> Vec<RecordedRequest> {
         self.state.lock().unwrap().requests.clone()
     }
+
+    /// 在队头插入响应，供测试在拿到运行期生成的标识后补齐脚本。
+    pub fn push_front_response(&self, response: MockResponse) {
+        self.state.lock().unwrap().responses.push_front(response);
+    }
 }
 
 impl Drop for MockExchange {

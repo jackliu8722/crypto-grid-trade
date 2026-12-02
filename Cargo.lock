@@ -10,6 +10,7 @@ dependencies = [
  "exchange-api",
  "futures-util",
  "grid-core",
+ "grid-runtime",
  "http",
  "rust_decimal",
  "serde",

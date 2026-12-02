@@ -238,15 +238,33 @@ pub async fn cancel_order(
 
 /// 契约 G10、H1：已知订单成交明细与实际费用。
 pub async fn order_fills(rest: &RestApi, query: &OrderFillQuery) -> Result<FillPage, AdapterError> {
-    let Some(order_id) = query
+    let order_id = match query
         .key
         .exchange_order_id
         .as_deref()
         .and_then(|raw| raw.parse::<i64>().ok())
-    else {
-        return Err(AdapterError::Unavailable(
-            "exchange order id is required for myTrades".to_owned(),
-        ));
+    {
+        Some(id) => id,
+        // 标准 QueryFillDetails 只带客户端 ID；myTrades 需要交易所订单 ID。
+        // 先按客户端 ID 查单换取订单 ID，不猜测、不换 ID 重发。
+        None => {
+            let resolved: OrderResponse = call(
+                rest,
+                "/api/v3/order",
+                Method::GET,
+                params([
+                    ("symbol", json!(symbol(&query.key.instrument))),
+                    (
+                        "origClientOrderId",
+                        json!(query.key.client_order_id.clone()),
+                    ),
+                ]),
+                true,
+            )
+            .await
+            .map_err(|e| e.into_adapter_error())?;
+            resolved.order_id
+        }
     };
     let mut query_params = params([
         ("symbol", json!(symbol(&query.key.instrument))),
