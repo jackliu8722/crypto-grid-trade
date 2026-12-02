@@ -21,7 +21,7 @@
 | 命令 | 结果 |
 | --- | --- |
 | `cargo fmt --all -- --check` | 退出码 0，无差异 |
-| `cargo test --workspace --locked --offline` | 退出码 0；292 passed / 0 failed |
+| `cargo test --workspace --locked --offline` | 退出码 0；314 passed / 0 failed |
 | `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` | 退出码 0，无 warning / error |
 | `cargo build --workspace --locked --offline` | 退出码 0 |
 | `cargo +1.89.0 check --workspace --all-targets --locked --offline` | 退出码 0 |
@@ -33,7 +33,7 @@
 
 ## 3. 测试清单
 
-数量来自最终整仓测试实际输出与 `cargo test --workspace --locked --offline -- --list`（292 项一致）。时间、标识、成交与 Adapter 响应全部显式注入，不用 `sleep`、真实凭证或交易所。
+数量来自最终整仓测试实际输出与 `cargo test --workspace --locked --offline -- --list`（314 项一致）。时间、标识、成交与 Adapter 响应全部显式注入，不用 `sleep`、真实凭证或交易所。
 
 | 测试文件（均位于 crates/ 下） | 数量 | 阶段 |
 | --- | --- | --- |
@@ -50,14 +50,16 @@
 | `exchange-api/tests/adapter_contract.rs` | 13 | 第一阶段 |
 | `exchange-api/tests/closed_loop.rs` | 32 | 第一阶段 |
 | `grid-store/tests/store.rs` | 15 | Task 1 |
-| `grid-store/tests/locks_rotation_recovery.rs` | 18 | Task 2 / 契约回归 |
+| `grid-store/tests/locks_rotation_recovery.rs` | 23 | Task 2 / 契约回归 / 第二轮 #4 #5 #13 |
+| `grid-store/src/layout.rs`（lib 单元测试） | 1 | 第二轮 #12 |
 | `grid-runtime/tests/commit_gate.rs` | 14 | Task 3 / 审阅回归 |
 | `grid-runtime/tests/recovery.rs` | 17 | Task 4 / Task 5 / 审阅回归 |
 | `grid-runtime/tests/crash_windows.rs` | 10 | Task 5 |
 | `grid-runtime/tests/contract_regressions.rs` | 13 | 14 项契约缺陷回归 |
-| **合计** | **292** | |
+| `grid-runtime/tests/recovery_gate_regressions.rs` | 16 | 第二轮 13 项缺陷回归（§11） |
+| **合计** | **314** | |
 
-另有各 crate 的 lib / doc-test，各 0 项。较第一阶段基线（205 项）新增 87 项，未删除或放宽任何既有断言；未改动 `grid-core`/`exchange-api` 公共接口。Task 5 编写崩溃窗口证据时发现「重启后未决计划动作未纳入查询」缺口，已补 `restart_queries_unresolved_planned_actions_by_original_client_id` 失败优先回归；合并前独立审阅又发现两处确定性缺陷并各补一项失败优先回归（见 §9）；用户随后提出的 14 项契约缺陷逐项复现并修复后，新增 `contract_regressions.rs` 13 项回归（见 §10）。
+除上表所列 lib 单元测试外，其余 lib / doc-test 各 0 项。较第一阶段基线（205 项）新增 109 项，未删除或放宽任何既有断言；未改动 `grid-core`/`exchange-api` 公共接口。Task 5 编写崩溃窗口证据时发现「重启后未决计划动作未纳入查询」缺口，已补 `restart_queries_unresolved_planned_actions_by_original_client_id` 失败优先回归；合并前独立审阅又发现两处确定性缺陷并各补一项失败优先回归（见 §9）；用户随后提出的 14 项契约缺陷逐项复现并修复后，新增 `contract_regressions.rs` 13 项回归（见 §10）；第二轮 13 项缺陷修复后新增 22 项回归（见 §11）。
 
 ## 4. 崩溃窗口与重启证据（Task 5）
 
@@ -116,7 +118,7 @@
 
 ## 8. Git / PR 状态
 
-Task 1–6、合并前独立审阅修复、以及用户提出的 14 项契约缺陷修复均以本地提交位于 `feat/task1-grid-store-journal`；阶段 2 计划、设计补遗与验收记录均已纳入版本控制，仅在本分支。无 push、无 PR、无合并、无部署。合并须按 AGENTS.md §7 单独授权并满足目标仓库检查。
+Task 1–6、合并前独立审阅修复、用户提出的 14 项契约缺陷修复、以及第二轮 13 项缺陷修复均以本地提交位于 `feat/task1-grid-store-journal`；阶段 2 计划、设计补遗与验收记录均已纳入版本控制，仅在本分支。无 push、无 PR、无合并、无部署。合并须按 AGENTS.md §7 单独授权并满足目标仓库检查。
 
 ## 9. 合并前独立审阅（只读复核 + 已修缺陷）
 
@@ -159,3 +161,40 @@ Task 1–6、合并前独立审阅修复、以及用户提出的 14 项契约缺
 实现偏差说明：#7 的累计占用从已持久化 `AccountState` 重建（等价于来源/成本/预占的快照），未新增独立的 `AccountFunds` 持久化字段，避免未经方案批准改动磁盘格式；#1 的执行身份以持久化账本序号为命名空间（非随机源、非墙上时钟），符合契约 A4/D3。既有测试随行为变更同步（注入已验证盘口、恢复 mock 改为核实终态），未删除或放宽断言。
 
 修复后全套验证重新执行：fmt / **292 项测试** / clippy `-D warnings` / build / MSRV 1.89 / `git diff --check` 全部退出码 0；生产路径无 `unwrap`/`expect`/`panic!`/`#[allow]`。
+
+## 11. 第二轮 13 项缺陷（已全部修复）
+
+用户逐项列出 13 项问题并要求核查。核查方法：重新读取 `coordinator.rs`、`recovery.rs`、`tasks.rs`、`persist.rs`、`ledger.rs`、`layout.rs`、`journal.rs`、`segments.rs` 当前内容，并用临时探针测试文件（未跟踪，核验后删除，`git status` 干净）复现行为，**核查阶段未修改仓库**。13 项全部 `Confirmed`；两处与描述有出入：#2 的「预算 200」序列在修复前被 #8 的重复计入先行拦截（记账空洞独立存在）；#4 仅在回退上一快照且更早的段同时缺失时静默跳过（更早段仍在时报 `sequence gap`）。随后用户授权「修」，在当前分支逐项修复。
+
+| 编号 | 修复要点 | 回归 |
+| --- | --- | --- |
+| #1 | 发送闸门按动作类型核对意图：`NewBuy` 查待买占位/活动买单，`SourceSell` 查所属轮次当前代次（未关闭、未终结），`ReplaceSell` 查追价上下文的当前代次；不再对全部下单动作只认买单身份 | `q1_source_sell_passes_the_dispatch_gate`、`q1_replace_sell_passes_the_dispatch_gate` |
+| #2 | 共享占用从已持久化状态重建为「待买占位 + 活动买单全额预占 + 未闭环轮次未卖出数量的买入成本」；成交后预占转为批次成本，不随订单状态迁移消失 | `q2_unsold_round_cost_counts_against_budget` |
+| #3 | 恢复只查询并归并**所属策略**的已知订单；私有流的订单/成交按策略归属过滤；`Coordinator` 以 `recovery_pending` 集合记录待恢复策略，全部完成才解除账户级屏障（`mark_strategy_recovered`） | `q3_recovery_keeps_strategy_ownership_and_account_barrier` |
+| #4 | `recover()` 要求快照之后第一条记录恰为 `last_seq + 1`，否则 `MissingHistory` | `journal_gap_right_after_snapshot_is_error_protected`、`snapshot_anchored_history_still_replays_when_contiguous` |
+| #5 | 日志末序号落后于快照视为历史不完整，`Ledger::open` 拒绝（`MissingHistory`）；`last_seq` 不低于快照序号，写入器不再从快照之前的序号续写 | `journal_behind_snapshot_is_rejected_not_resumed`、`snapshot_written_before_rotation_resumes_in_place` |
+| #6 | 恢复先提交 `ManualRecover` 进入 `Recovering`，再归并缓冲的流事实；轮次创建时预置、尚未登记代次的 `sell_key` 不作为已知订单查询；从未确认的请求连续两次 `NotFound` 后按原客户端 ID 重新调度 | `q6_buffered_fill_is_merged_inside_recovering`、`q6d_emitted_but_unsent_sell_is_redispatched`、`q6b_never_sent_intents_are_redispatched_with_original_ids` |
+| #7 | 卖单成交按订单归属生成逐笔份额的 `FeeCompleted` 与 `SettlementCompleted`；放行前检查每个未闭环代次的费用与结算覆盖，未覆盖计入未决 | `q7_sell_fill_with_fee_settles_the_round`、`q7_sell_fill_without_recovered_fee_blocks_release` |
+| #8 | 候选买单自身的预占（占位或活动买单）从占用中扣除后再比较预算，只计一次 | `q8_candidate_reservation_is_counted_once` |
+| #9 | 按每笔订单的恢复目标判定：核实为 Open 的旧卖单保留并计入 `retained_orders`；旧买单撤销后重新查询，确认终态与竞态成交后才放行 | `q9_open_sell_is_retained_and_recovery_completes`、`q9b_normal_recovery_cancels_old_buys` |
+| #10 | `Stopping` 重启后按持久化停止意图重建撤单（全部活动订单），撤单后重新查询；订单全部终结且无未知请求才发 `StopProgress(true, true)`，否则保持 `Stopping` | `q10_stopping_restart_cancels_and_completes`、`q10_stopping_stays_stopping_while_orders_remain_open` |
+| #11 | 等待中的交易动作在新的已验证盘口到达后重新核验（`prepared_at_ms` 更新为该盘口时间），不再因创建时间永久滞留；盘口本身过期时仍等待 | `q11_stale_action_is_revalidated_by_fresh_book` |
+| #12 | `create_dirs` 逐级创建目录链，每新建一级同步该目录及其父目录；数据根新建时同步其父目录 | `create_dirs_builds_the_full_chain`（仅验证目录链创建；断电持久性见下方边界） |
+| #13 | `JournalWriter::open` 统一使用私有文件选项：新建即 0600，已存在文件校正为 0600 | `journal_writer_creates_and_corrects_private_files` |
+
+既有测试的同步修改（未删除或放宽断言）：
+
+- `r5_not_found_requests_block_recovery_completion`：原场景是三笔**从未发出**的 `Prepared` 意图 `NotFound`，按技术设计 §8.3「已准备但尚未发送一律按可能已发出核实旧标识」，核实 `NotFound` 即为从未发出，原断言会造成永久卡死。改为「已确认订单 `NotFound` 保持隔离」，原断言全部保留。
+- 恢复类 mock 原先对任意订单都返回同一 `buy-920` 订单键；恢复按客户端 ID 归并结果后，改为按真实订单键返回（`canceled_for`），`incomplete_fill_page_blocks_release` 改由首笔 `Filled` 触发成交明细查询。断言不变。
+- 新增结果未知的在途请求场景 `q6c_sent_unknown_request_not_found_stays_isolated`，覆盖 `SentUnknown` + `NotFound` 的隔离。
+
+修复后全套验证重新执行：fmt / **314 项测试** / clippy `-D warnings` / build / MSRV 1.89 / `git diff --check` 全部退出码 0。§10 中 #5「`pending_buys` 计入未决」与 #7「累计占用只含待买与活动买单」的表述以本节为准。
+
+本轮仍未验证或需决策的边界：
+
+- #12 的断电持久性为 `Inferred`：未做真实断电实验，跨平台目录 `fsync` 语义未验证。
+- 「连续两次 `NotFound` 即从未发出」依赖交易所按客户端订单 ID 查询的最终一致性；真实交易所行为 `Unverified`。重新调度沿用原客户端 ID，重复提交被交易所拒绝时按明确拒单处理。
+- 普通恢复撤销旧买单依据技术设计 §8.4；多策略同账户是否属于阶段 2 验收范围尚未由用户确认。
+- 部分成交后被撤销的卖单，其余量重挂依赖核心追价状态机的后续触发，本轮未验证。
+- 核查 #1 时观察到：`TaskRunner` 不会向核心提供 `SellListed`，追价上下文停留在 `AwaitingListing`，追价计时在运行时不会启动。该问题不在本轮 13 项范围内，**未修改**。
+- 累计占用包含尚未发送的待买占位：预算小于网格全部意图之和时（如预算 200、三格 92/93/94），第一笔买单即等待资金。这是累计预算的直接结果，是否符合预期需用户确认。
