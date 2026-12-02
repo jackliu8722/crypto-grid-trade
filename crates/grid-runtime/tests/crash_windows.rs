@@ -90,6 +90,7 @@ fn config(dir: &TestDir) -> RuntimeConfig {
         market: "BTCUSDT".to_owned(),
         strategy_budget: quote("100000"),
         book_max_age_ms: 5_000,
+        sell_reprice_wait_ms: 60_000,
         snapshot_every_commits: 1000,
         snapshot_every_ms: 60_000,
         max_queue_depth: 64,

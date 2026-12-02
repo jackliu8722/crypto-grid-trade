@@ -83,6 +83,7 @@ fn cfg(dir: &TestDir, budget: &str) -> RuntimeConfig {
         market: "BTCUSDT".to_owned(),
         strategy_budget: quote(budget),
         book_max_age_ms: 5_000,
+        sell_reprice_wait_ms: 60_000,
         snapshot_every_commits: 1000,
         snapshot_every_ms: 60_000,
         max_queue_depth: 64,
@@ -1087,4 +1088,136 @@ fn q6d_emitted_but_unsent_sell_is_redispatched() {
     let (side, cid) = resent.expect("committed sell must be re-dispatched");
     assert_eq!(side, OrderSide::Sell);
     assert_eq!(cid, "sell-5-run-1-920-1", "original client id is reused");
+}
+
+// ---- 卖单确认挂出后启动追价计时 ----
+fn book_at(
+    s: &StrategyId,
+    instr: InstrumentId,
+    id: &str,
+    ms: u64,
+    bid: &str,
+    ask: &str,
+) -> InputEvent {
+    InputEvent::Environment {
+        event_id: EventId::new(id),
+        strategy: s.clone(),
+        change: EnvironmentChange::Book(BookSnapshot {
+            instrument: instr,
+            best_bid: px(bid),
+            best_ask: px(ask),
+            received_at: TimestampMillis(ms),
+        }),
+    }
+}
+
+fn reprice_ctx(c: &Coordinator) -> grid_core::model::order::RepriceContext {
+    c.state().strategies[&sid()]
+        .runtime
+        .reprice
+        .get(&GridId::new("920"))
+        .cloned()
+        .expect("sell context exists")
+}
+
+/// 买单在卖一 950 时成交，卖单挂出价高于目标卖价 930，后续才有更低的合法追价候选。
+fn listed_sell(dir: &TestDir) -> (Coordinator, TaskRunner, String) {
+    let runner = TaskRunner::new(16).unwrap();
+    let (mut c, _) = Coordinator::open(cfg(dir, "1000")).unwrap();
+    c.submit(start_on(&sid(), btc(), "s", "run-1", &THREE[..1]))
+        .unwrap();
+    c.submit(book_at(&sid(), btc(), "b", 1_000, "949", "950"))
+        .unwrap();
+    run_ready(&mut c, &runner, &KeyAdapter::new(), btc());
+    c.submit(order_status(
+        &sid(),
+        btc(),
+        "o920",
+        "buy-920",
+        OrderStatus::Filled,
+    ))
+    .unwrap();
+    let cid = sell_key(&c, "920");
+    let mut sent = false;
+    for _ in 0..4 {
+        let out = c.dispatch_next();
+        if let DispatchOutcome::Ready(item) = &out
+            && matches!(item.action, ExternalAction::PlaceMakerOrder { .. })
+        {
+            let a = KeyAdapter::new();
+            let out = runner
+                .run(&a, &account(), &btc(), &[item.as_ref().clone()], "sell")
+                .unwrap();
+            assert!(out.failed.is_empty());
+            for e in &out.events {
+                c.submit(e.clone()).unwrap();
+            }
+            sent = true;
+        }
+        if let DispatchOutcome::Idle = out {
+            break;
+        }
+    }
+    assert!(sent, "source sell is sent");
+    (c, runner, cid)
+}
+
+#[test]
+fn s1_confirmed_sell_is_reported_listed_and_starts_reprice_timer() {
+    let (c, _, _) = listed_sell(&TestDir::new("s1"));
+    let ctx = reprice_ctx(&c);
+    assert_eq!(ctx.state, grid_core::model::order::RepriceState::Idle);
+    assert_eq!(ctx.listed_price, px("950"));
+    assert_eq!(ctx.wait_ms, 60_000);
+    assert_eq!(ctx.listed_at_ms, 1_000);
+}
+
+#[test]
+fn s2_reprice_timer_cancels_stale_sell_after_wait_period() {
+    let (mut c, _, old) = listed_sell(&TestDir::new("s2"));
+    // 等待周期内不追价。
+    c.clock_mut().set(30_000);
+    c.submit(book_at(&sid(), btc(), "b2", 30_000, "920", "921"))
+        .unwrap();
+    c.submit(InputEvent::Environment {
+        event_id: EventId::new("t1"),
+        strategy: sid(),
+        change: EnvironmentChange::Time(TimestampMillis(30_000)),
+    })
+    .unwrap();
+    assert_eq!(
+        reprice_ctx(&c).state,
+        grid_core::model::order::RepriceState::Idle
+    );
+
+    // 超过等待周期且出现更低的合法候选：撤销旧卖单。
+    c.clock_mut().set(61_001);
+    c.submit(book_at(&sid(), btc(), "b3", 61_001, "920", "921"))
+        .unwrap();
+    let receipt = c
+        .submit(InputEvent::Environment {
+            event_id: EventId::new("t2"),
+            strategy: sid(),
+            change: EnvironmentChange::Time(TimestampMillis(61_001)),
+        })
+        .unwrap()
+        .expect("timer tick commits");
+    assert_eq!(
+        reprice_ctx(&c).state,
+        grid_core::model::order::RepriceState::CancelPrepared
+    );
+    let mut cancel = None;
+    for _ in 0..4 {
+        let out = c.dispatch_next();
+        if let DispatchOutcome::Ready(item) = &out
+            && let ExternalAction::CancelOrder { key, .. } = &item.action
+        {
+            cancel = Some(key.client_order_id.clone());
+        }
+        if let DispatchOutcome::Idle = out {
+            break;
+        }
+    }
+    let _ = &receipt;
+    assert_eq!(cancel, Some(old), "stale sell is cancelled for repricing");
 }

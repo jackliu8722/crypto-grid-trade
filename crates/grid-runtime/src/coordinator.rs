@@ -8,9 +8,12 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 
 use grid_core::model::amount::QuoteAmount;
-use grid_core::model::event::{ActionKind, DomainEvent, ExternalAction, InputEvent};
+use grid_core::model::event::{
+    ActionKind, ActionOutcome, ControlCommand, DomainEvent, EventId, ExternalAction, InputEvent,
+};
 use grid_core::model::ids::{AccountKey, StrategyId};
 use grid_core::model::market::MarketKind;
+use grid_core::model::order::RepriceState;
 use grid_core::model::state::{AccountState, WaitReason};
 use grid_core::risk::{Permission, check_permission};
 use grid_core::strategy::decide;
@@ -31,6 +34,8 @@ pub struct RuntimeConfig {
     /// 策略资金上限：必须显式配置，构造器校验必填且为正。
     pub strategy_budget: QuoteAmount,
     pub book_max_age_ms: u64,
+    /// 卖单挂出后的追价等待周期（毫秒）：必须显式配置且为正，从交易所确认挂出起算。
+    pub sell_reprice_wait_ms: u64,
     pub snapshot_every_commits: u64,
     pub snapshot_every_ms: u64,
     pub max_queue_depth: usize,
@@ -189,25 +194,46 @@ impl Coordinator {
     }
 
     /// 处理队首输入：纯 `decide` → 持久化意图与候选 → 提交成功后安装状态并排队动作。
+    /// 卖单的确认回执提交后，紧接着提交同一笔卖单的「已挂出」事实，启动追价计时。
     pub fn step(&mut self) -> Result<Option<CommitReceipt>, RuntimeError> {
         let Some(input) = self.event_queue.front().cloned() else {
             return Ok(None);
         };
+        let receipt = match self.commit(&input) {
+            Ok(receipt) => receipt,
+            Err((e, rejected)) => {
+                // 核心明确拒绝或持久化映射失败的输入必须移出队首并上抛结构化错误，
+                // 否则同一确定性失败会反复阻塞后续所有输入。
+                if rejected {
+                    self.event_queue.pop_front();
+                }
+                return Err(e);
+            }
+        };
+        self.event_queue.pop_front();
+        if receipt.is_some() {
+            self.report_sell_listed(&input)?;
+        }
+        Ok(receipt)
+    }
+
+    /// 单个输入的提交闸门：`decide` → 持久化 → 安装状态并排队动作。
+    /// 错误带 `rejected`：true 表示核心/映射拒绝该输入（应丢弃），false 表示
+    /// 提交失败（候选丢弃、账本屏障置位，输入保留给调用方处置）。
+    fn commit(
+        &mut self,
+        input: &InputEvent,
+    ) -> Result<Option<CommitReceipt>, (RuntimeError, bool)> {
         let now = self.clock.now();
         let strategy = input.strategy().clone();
-        // 核心明确拒绝或持久化映射失败的输入必须移出队首并上抛结构化错误，
-        // 否则同一确定性失败会反复阻塞后续所有输入。提交闸门本身不持久化。
         let built = (|| {
-            let transition = decide(&self.state, &input, now)?;
-            let payload = PersistedBatch::build(&input, &transition)?.encode()?;
+            let transition = decide(&self.state, input, now)?;
+            let payload = PersistedBatch::build(input, &transition)?.encode()?;
             Ok::<_, RuntimeError>((transition, payload))
         })();
         let (transition, payload) = match built {
             Ok(value) => value,
-            Err(e) => {
-                self.event_queue.pop_front();
-                return Err(e);
-            }
+            Err(e) => return Err((e, true)),
         };
         let batch_id = format!("{}-{}", strategy.as_str(), input.event_id().as_str());
         let queued: Vec<QueuedAction> = transition
@@ -221,21 +247,26 @@ impl Coordinator {
             .collect();
 
         if self.pending_actions.len().saturating_add(queued.len()) > self.config.max_queue_depth {
-            return Err(RuntimeError::QueueFull {
-                capacity: self.config.max_queue_depth,
-            });
+            return Err((
+                RuntimeError::QueueFull {
+                    capacity: self.config.max_queue_depth,
+                },
+                false,
+            ));
         }
 
         if self.commit_fault == CommitFault::FailAppend {
             self.journal_barrier = true;
-            return Err(RuntimeError::CommitFailed(
-                "injected append fault: intent not persisted".to_owned(),
+            return Err((
+                RuntimeError::CommitFailed(
+                    "injected append fault: intent not persisted".to_owned(),
+                ),
+                false,
             ));
         }
 
         match self.ledger.append(&batch_id, now.0, &payload) {
             Ok(seq) => {
-                self.event_queue.pop_front();
                 self.state = transition.next;
                 for item in &queued {
                     self.pending_actions.push_back(item.clone());
@@ -249,7 +280,89 @@ impl Coordinator {
             Err(e) => {
                 // 候选状态不安装、动作不发送；账户级屏障阻止后续任何发送。
                 self.journal_barrier = true;
-                Err(RuntimeError::CommitFailed(e.to_string()))
+                Err((RuntimeError::CommitFailed(e.to_string()), false))
+            }
+        }
+    }
+
+    /// 卖单被交易所接受（确认回执已落账）后，向核心上报同一代次的「已挂出」事实：
+    /// 挂出时间取注入时钟，等待周期取配置。核心只在收到该事实后才启动追价计时；
+    /// 上下文不处于等待挂出确认（重复回执、代次不符）时不产生输入。
+    fn report_sell_listed(&mut self, input: &InputEvent) -> Result<(), RuntimeError> {
+        let InputEvent::Control {
+            strategy,
+            command:
+                ControlCommand::ActionResult {
+                    action_key,
+                    outcome: ActionOutcome::Confirmed,
+                    order_key,
+                },
+            ..
+        } = input
+        else {
+            return Ok(());
+        };
+        if !matches!(
+            action_key.action,
+            ActionKind::SourceSell | ActionKind::ReplaceSell
+        ) {
+            return Ok(());
+        }
+        let Some(ctx) = self
+            .state
+            .strategies
+            .get(strategy)
+            .and_then(|state| state.runtime.reprice.get(&action_key.grid_id))
+            .cloned()
+        else {
+            return Ok(());
+        };
+        let client_order_id = &order_key.client_order_id;
+        if ctx.round_id != action_key.round_id
+            || ctx.client_order_id != *client_order_id
+            || ctx.state != RepriceState::AwaitingListing
+            || ctx.maker_rejected
+            || !ctx.old_order_key.matches(order_key)
+        {
+            return Ok(());
+        }
+        let Some(qty) = ctx
+            .order_progress
+            .get(client_order_id)
+            .map(|progress| progress.planned_qty)
+        else {
+            return Ok(());
+        };
+        let tag = self.allocate_event_tag();
+        let listed_at_ms = self.clock.now_ms();
+        let wait_ms = self.config.sell_reprice_wait_ms;
+        let listed = InputEvent::Observation {
+            event_id: EventId::new(format!("{tag}-listed")),
+            strategy: strategy.clone(),
+            observation: grid_core::model::event::Observation::SellListed {
+                grid_id: ctx.grid_id.clone(),
+                round_id: ctx.round_id.clone(),
+                target_price: ctx.target_price,
+                listed_price: ctx.listed_price,
+                qty,
+                listed_at_ms,
+                wait_ms,
+                generation: ctx.generation,
+                client_order_id: ctx.client_order_id.clone(),
+                attempt_id: ctx.attempt_id.clone(),
+                order_key: ctx.old_order_key.clone(),
+            },
+        };
+        match self.commit(&listed) {
+            // 挂出事实只是登记观察；核心判为过期观察时不算错误。
+            Ok(_) => Ok(()),
+            Err((e, true)) => Err(e),
+            Err((e, false)) => {
+                // 提交失败：挂出事实留在事件队列，下一次 `step` 重试，不静默丢失。
+                if self.event_queue.len() < self.config.max_queue_depth {
+                    self.event_queue.push_back(listed);
+                }
+                Err(e)
             }
         }
     }
@@ -641,9 +754,11 @@ fn validate_config(config: &RuntimeConfig) -> Result<(), RuntimeError> {
         || config.snapshot_every_commits == 0
         || config.snapshot_every_ms == 0
         || config.book_max_age_ms == 0
+        || config.sell_reprice_wait_ms == 0
     {
         return Err(RuntimeError::Config(
-            "queue depths, snapshot thresholds and book max age must be positive".to_owned(),
+            "queue depths, snapshot thresholds, book max age and sell wait must be positive"
+                .to_owned(),
         ));
     }
     Ok(())
