@@ -6,7 +6,6 @@ use binance_sdk::errors::ConnectorError;
 use exchange_api::AdapterError;
 use grid_core::fees::FeeAsset;
 use grid_core::model::ids::InstrumentId;
-use grid_core::model::market::MarketKind;
 use grid_core::model::state::OrderStatus;
 
 use crate::error::ErrorClass;
@@ -17,8 +16,11 @@ pub fn symbol(instrument: &InstrumentId) -> String {
 }
 
 /// 私有流事件里的 symbol → 领域交易对；只接受调用方显式登记的交易对。
-pub fn instrument_from_symbol(symbol: &str, known: &[InstrumentId]) -> Option<InstrumentId> {
-    known.iter().find(|i| symbol.eq_ignore_ascii_case(&symbol(i))).cloned()
+pub fn instrument_from_symbol(raw: &str, known: &[InstrumentId]) -> Option<InstrumentId> {
+    known
+        .iter()
+        .find(|i| raw.eq_ignore_ascii_case(&symbol(i)))
+        .cloned()
 }
 
 /// 契约 G2：客户端订单 ID 保守校验。字符集与长度的官方出处待核验，
@@ -107,7 +109,7 @@ fn code_of(error: &ConnectorError) -> Option<i64> {
     }
 }
 
-fn classify_code_msg(code: Option<i64>, msg: &str) -> ErrorClass {
+pub fn classify_code_msg(code: Option<i64>, msg: &str) -> ErrorClass {
     match code {
         Some(-2013 | -2026) => ErrorClass::NotFound,
         Some(-2010 | -1010) => {
@@ -136,8 +138,8 @@ fn classify_code_msg(code: Option<i64>, msg: &str) -> ErrorClass {
 }
 
 /// 任何 SDK 请求错误（含 `send_*` 直接返回的 anyhow 错误）转成类别。
-pub fn classify_anyhow(error: &dyn std::error::Error) -> ErrorClass {
-    let mut source: Option<&dyn std::error::Error> = Some(error);
+pub fn classify_anyhow(error: &(dyn std::error::Error + 'static)) -> ErrorClass {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
     while let Some(current) = source {
         if let Some(connector) = current.downcast_ref::<ConnectorError>() {
             return error_class(connector);
@@ -165,14 +167,4 @@ pub fn reject_reason_from_stream(r: &str) -> Option<ErrorClass> {
 /// 把类别转成标准错误（供只读入口使用）；交易入口另行转成三态观察。
 pub fn adapter_error(class: ErrorClass) -> AdapterError {
     class.into_adapter_error()
-}
-
-/// 新秤：仅用于 fixture 测试，构造带数值码与消息的 SDK 错误。
-#[cfg(test)]
-pub fn connector_error(code: i64, msg: &str) -> ConnectorError {
-    ConnectorError::BadRequestError {
-        msg: msg.to_owned(),
-        code: Some(code),
-        body: None,
-    }
 }

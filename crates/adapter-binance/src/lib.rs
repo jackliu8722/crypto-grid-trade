@@ -8,6 +8,10 @@
 
 pub mod config;
 pub mod error;
+pub mod mapping;
+pub mod models;
+pub mod rules;
+pub mod transport;
 
 use binance_sdk::config::ConfigurationRestApi;
 use binance_sdk::spot::rest_api::RestApi;
@@ -91,8 +95,8 @@ impl ExchangeAdapter for BinanceAdapter {
         self.unsupported()
     }
 
-    fn validate_order<'a>(&'a self, _draft: &'a OrderDraft) -> AdapterFuture<'a, ValidationResult> {
-        self.unsupported()
+    fn validate_order<'a>(&'a self, draft: &'a OrderDraft) -> AdapterFuture<'a, ValidationResult> {
+        Box::pin(async move { rules::validate_order(&self.rest, draft, self.clock()).await })
     }
 
     fn place_maker<'a>(

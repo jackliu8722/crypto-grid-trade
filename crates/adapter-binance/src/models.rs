@@ -98,7 +98,10 @@ pub struct Filter {
 
 impl Filter {
     pub fn str_field(&self, key: &str) -> Option<String> {
-        self.values.get(key).and_then(|v| v.as_str()).map(str::to_owned)
+        self.values
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(str::to_owned)
     }
 }
 
