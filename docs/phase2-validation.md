@@ -21,7 +21,7 @@
 | 命令 | 结果 |
 | --- | --- |
 | `cargo fmt --all -- --check` | 退出码 0，无差异 |
-| `cargo test --workspace --locked --offline` | 退出码 0；316 passed / 0 failed |
+| `cargo test --workspace --locked --offline` | 退出码 0；321 passed / 0 failed |
 | `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` | 退出码 0，无 warning / error |
 | `cargo build --workspace --locked --offline` | 退出码 0 |
 | `cargo +1.89.0 check --workspace --all-targets --locked --offline` | 退出码 0 |
@@ -33,7 +33,7 @@
 
 ## 3. 测试清单
 
-数量来自最终整仓测试实际输出与 `cargo test --workspace --locked --offline -- --list`（316 项一致）。时间、标识、成交与 Adapter 响应全部显式注入，不用 `sleep`、真实凭证或交易所。
+数量来自最终整仓测试实际输出与 `cargo test --workspace --locked --offline -- --list`（321 项一致）。时间、标识、成交与 Adapter 响应全部显式注入，不用 `sleep`、真实凭证或交易所。
 
 | 测试文件（均位于 crates/ 下） | 数量 | 阶段 |
 | --- | --- | --- |
@@ -56,10 +56,10 @@
 | `grid-runtime/tests/recovery.rs` | 17 | Task 4 / Task 5 / 审阅回归 |
 | `grid-runtime/tests/crash_windows.rs` | 10 | Task 5 |
 | `grid-runtime/tests/contract_regressions.rs` | 13 | 14 项契约缺陷回归 |
-| `grid-runtime/tests/recovery_gate_regressions.rs` | 18 | 第二轮 13 项缺陷回归与卖单挂出上报（§11） |
-| **合计** | **316** | |
+| `grid-runtime/tests/recovery_gate_regressions.rs` | 23 | 第二轮 13 项缺陷回归、卖单挂出上报（§11）、第三轮 5 项回归（§12） |
+| **合计** | **321** | |
 
-除上表所列 lib 单元测试外，其余 lib / doc-test 各 0 项。较第一阶段基线（205 项）新增 111 项，未删除或放宽任何既有断言；未改动 `grid-core`/`exchange-api` 公共接口。Task 5 编写崩溃窗口证据时发现「重启后未决计划动作未纳入查询」缺口，已补 `restart_queries_unresolved_planned_actions_by_original_client_id` 失败优先回归；合并前独立审阅又发现两处确定性缺陷并各补一项失败优先回归（见 §9）；用户随后提出的 14 项契约缺陷逐项复现并修复后，新增 `contract_regressions.rs` 13 项回归（见 §10）；第二轮 13 项缺陷修复后新增 22 项回归，卖单挂出上报修复后新增 2 项（见 §11）。
+除上表所列 lib 单元测试外，其余 lib / doc-test 各 0 项。较第一阶段基线（205 项）新增 116 项，未删除或放宽任何既有断言；未改动 `grid-core`/`exchange-api` 公共接口。Task 5 编写崩溃窗口证据时发现「重启后未决计划动作未纳入查询」缺口，已补 `restart_queries_unresolved_planned_actions_by_original_client_id` 失败优先回归；合并前独立审阅又发现两处确定性缺陷并各补一项失败优先回归（见 §9）；用户随后提出的 14 项契约缺陷逐项复现并修复后，新增 `contract_regressions.rs` 13 项回归（见 §10）；第二轮 13 项缺陷修复后新增 22 项回归，卖单挂出上报修复后新增 2 项（见 §11），第三轮 5 项缺陷修复后新增 5 项（见 §12）。
 
 ## 4. 崩溃窗口与重启证据（Task 5）
 
@@ -199,3 +199,24 @@ Task 1–6、合并前独立审阅修复、用户提出的 14 项契约缺陷修
 - 普通恢复撤销旧买单（技术设计 §8.4）与多策略同账户隔离均已由用户确认（2026-12-02）：网格可能变化，重启后旧买单必须撤销；多策略隔离保留在阶段 2 范围内。
 - 部分成交后被撤销的卖单，其余量重挂依赖核心追价状态机的后续触发，本轮未验证。
 - 累计预算口径为「同时占用」，包含尚未发送的待买占位：预算小于网格全部意图之和时（如预算 200、三格 92/93/94），第一笔买单即等待资金。该口径已由用户确认（2026-12-02）。
+
+## 12. 第三轮 5 项缺陷（已全部修复）
+
+用户列出 5 项问题。核查方法同 §11：读取当前源码并用临时探针复现，探针核验后删除，核查阶段未修改仓库。1、2、4、5 项 `Confirmed`；第 3 项与描述有出入——私有流卖单成交在查单仍为零成交时**不会放行**（成交数量进入卖单代次，覆盖检查因缺少费用与结算事实而拦截），但该成交不会生成结算事实、也不会被成交明细查询覆盖，恢复会一直卡住。性质是可用性而非安全性，修法不变。随后用户对第 5 项选定方案 A 并授权修复。
+
+| 编号 | 修复要点 | 回归（先失败后转绿） |
+| --- | --- | --- |
+| #1 | `query_round` 以请求身份建立结果槽位；回执必须与请求的账户、交易对、客户端 ID 一致（双方都带交易所订单 ID 时还须相同）；回执错配或缺少回执的请求都按失败计并阻止放行 | `p1_mismatched_query_receipt_blocks_release` |
+| #2 | 未闭环批次成本只按「费用完成且已结算」的卖出份额释放；仅成交未结算的份额继续占用 | `p2_unsettled_sell_slice_keeps_its_cost_occupied` |
+| #3 | 私有流卖单成交按归属同时生成费用完成与结算完成事实（与查单成交共用 `fill_with_settlement`），不再依赖后续查单 | `p3_stream_sell_fill_is_settled_by_ownership` |
+| #4 | 私有流订单与成交按完整订单身份判断归属（账户、交易对、客户端 ID、交易所订单 ID 兼容），不再只按客户端 ID | `p4_stream_events_with_foreign_identity_are_not_merged` |
+| #5 | 预算按策略独立：`strategy_budget` 是每个策略各自的上限，占用只统计本策略，不跨策略汇总（用户确认方案 A，2026-12-02） | `p5_budget_is_enforced_per_strategy` |
+
+既有测试同步修改（未删除或放宽断言）：`crash_windows.rs` 的恢复 mock 原先对所有订单返回同一 `buy-920` 订单键，#1 修复后会被判为错配回执；改为按查询顺序返回带真实订单键的撤销回执，三个崩溃窗口场景的断言不变。
+
+未纳入本轮的边界：
+
+- 账户级共享余额协调未实现：运行时的余额查询只检查非空，不参与拦截。方案 A 只区分策略上限，多策略合计仍可能超过账户实际可用余额；需要单独设计（余额快照到资金预占的映射）。
+- `persist::unresolved_actions` 的计划动作与回执配对仍按客户端 ID，仅用于恢复报告，不驱动恢复决策。
+
+修复后全套验证重新执行：fmt / **321 项测试** / clippy `-D warnings` / build / MSRV 1.89 / `git diff --check` 全部退出码 0。
