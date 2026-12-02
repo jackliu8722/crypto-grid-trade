@@ -21,7 +21,7 @@
 | 命令 | 结果 |
 | --- | --- |
 | `cargo fmt --all -- --check` | 退出码 0，无差异 |
-| `cargo test --workspace --locked --offline` | 退出码 0；314 passed / 0 failed |
+| `cargo test --workspace --locked --offline` | 退出码 0；316 passed / 0 failed |
 | `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` | 退出码 0，无 warning / error |
 | `cargo build --workspace --locked --offline` | 退出码 0 |
 | `cargo +1.89.0 check --workspace --all-targets --locked --offline` | 退出码 0 |
@@ -33,7 +33,7 @@
 
 ## 3. 测试清单
 
-数量来自最终整仓测试实际输出与 `cargo test --workspace --locked --offline -- --list`（314 项一致）。时间、标识、成交与 Adapter 响应全部显式注入，不用 `sleep`、真实凭证或交易所。
+数量来自最终整仓测试实际输出与 `cargo test --workspace --locked --offline -- --list`（316 项一致）。时间、标识、成交与 Adapter 响应全部显式注入，不用 `sleep`、真实凭证或交易所。
 
 | 测试文件（均位于 crates/ 下） | 数量 | 阶段 |
 | --- | --- | --- |
@@ -56,10 +56,10 @@
 | `grid-runtime/tests/recovery.rs` | 17 | Task 4 / Task 5 / 审阅回归 |
 | `grid-runtime/tests/crash_windows.rs` | 10 | Task 5 |
 | `grid-runtime/tests/contract_regressions.rs` | 13 | 14 项契约缺陷回归 |
-| `grid-runtime/tests/recovery_gate_regressions.rs` | 16 | 第二轮 13 项缺陷回归（§11） |
-| **合计** | **314** | |
+| `grid-runtime/tests/recovery_gate_regressions.rs` | 18 | 第二轮 13 项缺陷回归与卖单挂出上报（§11） |
+| **合计** | **316** | |
 
-除上表所列 lib 单元测试外，其余 lib / doc-test 各 0 项。较第一阶段基线（205 项）新增 109 项，未删除或放宽任何既有断言；未改动 `grid-core`/`exchange-api` 公共接口。Task 5 编写崩溃窗口证据时发现「重启后未决计划动作未纳入查询」缺口，已补 `restart_queries_unresolved_planned_actions_by_original_client_id` 失败优先回归；合并前独立审阅又发现两处确定性缺陷并各补一项失败优先回归（见 §9）；用户随后提出的 14 项契约缺陷逐项复现并修复后，新增 `contract_regressions.rs` 13 项回归（见 §10）；第二轮 13 项缺陷修复后新增 22 项回归（见 §11）。
+除上表所列 lib 单元测试外，其余 lib / doc-test 各 0 项。较第一阶段基线（205 项）新增 111 项，未删除或放宽任何既有断言；未改动 `grid-core`/`exchange-api` 公共接口。Task 5 编写崩溃窗口证据时发现「重启后未决计划动作未纳入查询」缺口，已补 `restart_queries_unresolved_planned_actions_by_original_client_id` 失败优先回归；合并前独立审阅又发现两处确定性缺陷并各补一项失败优先回归（见 §9）；用户随后提出的 14 项契约缺陷逐项复现并修复后，新增 `contract_regressions.rs` 13 项回归（见 §10）；第二轮 13 项缺陷修复后新增 22 项回归，卖单挂出上报修复后新增 2 项（见 §11）。
 
 ## 4. 崩溃窗口与重启证据（Task 5）
 
@@ -188,7 +188,9 @@ Task 1–6、合并前独立审阅修复、用户提出的 14 项契约缺陷修
 - 恢复类 mock 原先对任意订单都返回同一 `buy-920` 订单键；恢复按客户端 ID 归并结果后，改为按真实订单键返回（`canceled_for`），`incomplete_fill_page_blocks_release` 改由首笔 `Filled` 触发成交明细查询。断言不变。
 - 新增结果未知的在途请求场景 `q6c_sent_unknown_request_not_found_stays_isolated`，覆盖 `SentUnknown` + `NotFound` 的隔离。
 
-修复后全套验证重新执行：fmt / **314 项测试** / clippy `-D warnings` / build / MSRV 1.89 / `git diff --check` 全部退出码 0。§10 中 #5「`pending_buys` 计入未决」与 #7「累计占用只含待买与活动买单」的表述以本节为准。
+范围外缺陷（用户授权后修复）：核查 #1 时观察到运行时在卖单被交易所接受后只上报「下单已确认」，从不上报「已挂出」（`SellListed`），核心的追价上下文停留在 `AwaitingListing`，追价计时在运行时永不启动，卖单不会跟随行情重挂。修复：`Coordinator::step` 在卖单确认回执提交后，紧接着按追价上下文提交同一代次的 `SellListed`（挂出时间取注入时钟，等待周期取新增的显式配置 `RuntimeConfig::sell_reprice_wait_ms`，校验为正、无默认值）；该提交失败时挂出事实留在事件队列由下一次 `step` 重试，不静默丢失。回归先失败后转绿：`s1_confirmed_sell_is_reported_listed_and_starts_reprice_timer`、`s2_reprice_timer_cancels_stale_sell_after_wait_period`（等待周期内不追价，超过周期且出现更低合法候选时撤销旧卖单）。
+
+修复后全套验证重新执行：fmt / **316 项测试** / clippy `-D warnings` / build / MSRV 1.89 / `git diff --check` 全部退出码 0。§10 中 #5「`pending_buys` 计入未决」与 #7「累计占用只含待买与活动买单」的表述以本节为准。
 
 本轮仍未验证或需决策的边界：
 
@@ -196,5 +198,4 @@ Task 1–6、合并前独立审阅修复、用户提出的 14 项契约缺陷修
 - 「连续两次 `NotFound` 即从未发出」依赖交易所按客户端订单 ID 查询的最终一致性；真实交易所行为 `Unverified`。重新调度沿用原客户端 ID，重复提交被交易所拒绝时按明确拒单处理。
 - 普通恢复撤销旧买单（技术设计 §8.4）与多策略同账户隔离均已由用户确认（2026-12-02）：网格可能变化，重启后旧买单必须撤销；多策略隔离保留在阶段 2 范围内。
 - 部分成交后被撤销的卖单，其余量重挂依赖核心追价状态机的后续触发，本轮未验证。
-- 核查 #1 时观察到：`TaskRunner` 不会向核心提供 `SellListed`，追价上下文停留在 `AwaitingListing`，追价计时在运行时不会启动。该问题不在本轮 13 项范围内，**未修改**。
 - 累计预算口径为「同时占用」，包含尚未发送的待买占位：预算小于网格全部意图之和时（如预算 200、三格 92/93/94），第一笔买单即等待资金。该口径已由用户确认（2026-12-02）。
