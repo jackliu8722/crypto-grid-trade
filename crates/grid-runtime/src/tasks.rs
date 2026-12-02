@@ -8,8 +8,6 @@ use exchange_api::{
     AdapterFuture, CancelObservation, ExchangeAdapter, FillPage, OrderDraft, OrderFillQuery,
     PreparedOrder, QueryObservation, SubmitObservation,
 };
-use grid_core::fees::FeeAsset;
-use grid_core::model::amount::QuoteAmount;
 use grid_core::model::event::{
     ActionOutcome, ControlCommand, EnvironmentChange, EventId, ExternalAction, InputEvent,
     Observation,
@@ -279,18 +277,9 @@ impl TaskRunner {
                 }
                 let mut events = Vec::with_capacity(page.fills.len());
                 for record in page.fills {
-                    let fee = match record.fee {
-                        Some(actual) if actual.recovered && actual.asset == FeeAsset::Quote => {
-                            QuoteAmount::new(actual.amount).map_err(|e| {
-                                RuntimeError::Adapter(format!("invalid quote fee: {e:?}"))
-                            })?
-                        }
-                        _ => {
-                            return Err(RuntimeError::Adapter(
-                                "fill fee not recovered in quote asset".to_owned(),
-                            ));
-                        }
-                    };
+                    // 契约 H1/H4：如实上报扣费资产与数量；费用缺失为 None，
+                    // 不填零、不按计价币强制转换。三种资产都可入账。
+                    let fee = record.fee.filter(|actual| actual.recovered);
                     events.push(InputEvent::Observation {
                         event_id: self.event_id(tag, counter),
                         strategy: strategy.clone(),

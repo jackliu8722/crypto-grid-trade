@@ -191,7 +191,12 @@ fn fill_input(
             fill_key: FillKey::new(account(), instr, cid, format!("fx-{id}")),
             qty: qty("0.1"),
             quote: quote(notional),
-            fee: quote("0.1"),
+            fee: Some(grid_core::fees::ActualFee {
+                asset: grid_core::fees::FeeAsset::Quote,
+                amount: rust_decimal::Decimal::new(1, 1),
+                valuation: None,
+                recovered: true,
+            }),
         }),
     }
 }
@@ -794,8 +799,9 @@ fn q7_sell_fill_without_recovered_fee_blocks_release() {
     );
     a.stream(healthy());
     let out = recover_known_orders(&runner, a, &mut c, &sid(), &btc(), 1_000).unwrap();
-    assert!(!out.released);
-    assert!(out.blocked_reason.unwrap().contains("fill"));
+    assert!(!out.released, "{out:?}");
+    // 费用缺失改为「份额待结算」而非 Adapter 报错，仍必须阻止放行。
+    assert!(out.unresolved_requests >= 1);
     assert_eq!(
         c.state().strategies[&sid()].lifecycle,
         Lifecycle::Recovering

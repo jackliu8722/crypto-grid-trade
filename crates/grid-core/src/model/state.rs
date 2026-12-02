@@ -171,6 +171,10 @@ pub struct CellBuy {
     pub fill_cumulative: BaseQty,
     /// 最近一次状态观察报告的累计值。
     pub status_cumulative: Option<BaseQty>,
+    /// 买入手续费扣基础币时的累计扣费；净到账 = 累计成交 − 该值（契约 H2）。
+    /// 新增字段：旧状态缺字段时按 0 处理，不改既有快照格式语义。
+    #[serde(default)]
+    pub base_fee_qty: Option<BaseQty>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
