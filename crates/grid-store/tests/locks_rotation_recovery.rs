@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use grid_store::{
-    DataLayout, FileLock, JournalRecord, Ledger, LedgerConfig, StoreError, encode_line,
-    list_segments, read_snapshot, recover, rotate, segment_name, validate_id,
+    DataLayout, FileLock, JournalRecord, JournalWriter, Ledger, LedgerConfig, StoreError,
+    encode_line, list_segments, read_snapshot, recover, rotate, segment_name, validate_id,
 };
 
 struct TestDir(PathBuf);
@@ -418,4 +418,101 @@ fn snapshot_fallback_when_current_missing_keeps_recovery_chain() {
     assert_eq!(recovered.snapshot.as_ref().unwrap().last_seq, 2);
     let seqs: Vec<u64> = recovered.records.iter().map(|r| r.seq).collect();
     assert_eq!(seqs, vec![3]);
+}
+
+// ---------- 第二轮回归：快照锚定、日志落后于快照、公开写入端权限 ----------
+
+/// 三段布局：段 1 含 seq1，快照 seq1 后段 2 含 seq2，快照 seq2 后段 3 含 seq3。
+fn three_segment_ledger(dir: &TestDir) -> grid_store::DataLayout {
+    let (mut ledger, _) = Ledger::open(config(dir)).unwrap();
+    ledger.append("b-1", 10, r#"{"events":[]}"#).unwrap();
+    ledger.take_snapshot(r#"{"s":1}"#).unwrap();
+    ledger.append("b-2", 20, r#"{"events":[]}"#).unwrap();
+    ledger.take_snapshot(r#"{"s":2}"#).unwrap();
+    ledger.append("b-3", 30, r#"{"events":[]}"#).unwrap();
+    DataLayout::new(dir.path(), "sim-exchange", "acct-1", "BTCUSDT").unwrap()
+}
+
+#[test]
+fn journal_gap_right_after_snapshot_is_error_protected() {
+    // 回退到 seq1 快照、seq2 日志缺失、仅保留 seq3：不能静默回放 [3]。
+    let dir = TestDir::new("anchor-gap");
+    let layout = three_segment_ledger(&dir);
+    fs::remove_file(layout.journal_dir.join(segment_name(1))).unwrap();
+    fs::remove_file(layout.journal_dir.join(segment_name(2))).unwrap();
+    // 当前快照丢失，回退到上一快照（seq1）。
+    fs::remove_file(layout.account_dir.join(grid_store::SNAPSHOT_FILE)).unwrap();
+    assert!(matches!(
+        recover(&layout),
+        Err(StoreError::MissingHistory(_))
+    ));
+}
+
+#[test]
+fn snapshot_anchored_history_still_replays_when_contiguous() {
+    // 对照：回退 seq1 快照但 seq2、seq3 连续，正常回放 [2, 3]。
+    let dir = TestDir::new("anchor-ok");
+    let layout = three_segment_ledger(&dir);
+    fs::remove_file(layout.account_dir.join(grid_store::SNAPSHOT_FILE)).unwrap();
+    let recovered = recover(&layout).unwrap();
+    let seqs: Vec<u64> = recovered.records.iter().map(|r| r.seq).collect();
+    assert_eq!(seqs, vec![2, 3]);
+    assert_eq!(recovered.last_seq, Some(3));
+}
+
+#[test]
+fn journal_behind_snapshot_is_rejected_not_resumed() {
+    // 快照 seq2、日志只剩 seq1：不得返回 last_seq=1 并从 2 续写。
+    let dir = TestDir::new("behind");
+    let layout = three_segment_ledger(&dir);
+    fs::remove_file(layout.journal_dir.join(segment_name(2))).unwrap();
+    fs::remove_file(layout.journal_dir.join(segment_name(3))).unwrap();
+    assert!(matches!(
+        Ledger::open(config(&dir)),
+        Err(StoreError::MissingHistory(_))
+    ));
+}
+
+#[test]
+fn snapshot_written_before_rotation_resumes_in_place() {
+    // 对照：快照已持久化、轮换前崩溃（段 2 含 seq2 且是活动段），续写 seq3 并可恢复。
+    let dir = TestDir::new("in-place");
+    {
+        let (mut ledger, _) = Ledger::open(config(&dir)).unwrap();
+        ledger.append("b-1", 10, r#"{"events":[]}"#).unwrap();
+        ledger.take_snapshot(r#"{"s":1}"#).unwrap();
+        ledger.append("b-2", 20, r#"{"events":[]}"#).unwrap();
+        // 不调用 take_snapshot，直接丢弃：活动段仍是含 seq2 的段。
+    }
+    let (mut ledger, recovered) = Ledger::open(config(&dir)).unwrap();
+    assert_eq!(recovered.last_seq, Some(2));
+    assert_eq!(ledger.append("b-3", 30, r#"{"events":[]}"#).unwrap(), 3);
+    drop(ledger);
+    let (_, recovered) = Ledger::open(config(&dir)).unwrap();
+    let seqs: Vec<u64> = recovered.records.iter().map(|r| r.seq).collect();
+    assert_eq!(seqs, vec![2, 3]);
+}
+
+#[cfg(unix)]
+#[test]
+fn journal_writer_creates_and_corrects_private_files() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TestDir::new("writer-perms");
+    let fresh = dir.path().join("fresh.jsonl");
+    assert!(JournalWriter::open(&fresh, 1).is_ok());
+    assert_eq!(
+        fs::metadata(&fresh).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    // 已存在的宽松文件也必须被校正为 0600。
+    let loose = dir.path().join("loose.jsonl");
+    fs::write(&loose, "").unwrap();
+    let mut perms = fs::metadata(&loose).unwrap().permissions();
+    perms.set_mode(0o644);
+    fs::set_permissions(&loose, perms).unwrap();
+    assert!(JournalWriter::open(&loose, 1).is_ok());
+    assert_eq!(
+        fs::metadata(&loose).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
 }

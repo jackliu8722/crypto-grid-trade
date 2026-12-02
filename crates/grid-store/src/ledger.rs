@@ -140,6 +140,8 @@ pub fn recover(layout: &DataLayout) -> Result<Recovered, StoreError> {
     let mut quarantined = Vec::new();
     // 跨段连续游标：遍历所有有效记录（含快照之前的历史），不静默跳过开头缺失。
     let mut chain: Option<u64> = None;
+    // 快照之后的第一条记录必须恰为 `last_seq + 1`：日志不能从快照未覆盖的位置开始。
+    let mut anchored = since.is_none();
 
     for (index, (first, path)) in segments.iter().enumerate() {
         let mut replay: JournalReplay = read_journal(path)?;
@@ -200,6 +202,18 @@ pub fn recover(layout: &DataLayout) -> Result<Recovered, StoreError> {
                 }
             }
             chain = Some(record.seq);
+            if let (Some(s), false) = (since, anchored)
+                && record.seq > s
+            {
+                if record.seq != s.saturating_add(1) {
+                    return Err(StoreError::MissingHistory(format!(
+                        "first journal record after snapshot is {}, expected {}; missing history",
+                        record.seq,
+                        s.saturating_add(1)
+                    )));
+                }
+                anchored = true;
+            }
             if since.is_some_and(|s| record.seq <= s) {
                 continue;
             }
@@ -207,7 +221,16 @@ pub fn recover(layout: &DataLayout) -> Result<Recovered, StoreError> {
         }
     }
 
-    let last_seq = chain.or(since);
+    // 快照覆盖的提交必须仍在日志里：日志落后于快照说明历史不完整，
+    // 否则写入器会从快照之前的序号续写，重启后被快照覆盖而丢失已应答提交。
+    if let (Some(s), Some(c)) = (since, chain)
+        && c < s
+    {
+        return Err(StoreError::MissingHistory(format!(
+            "journal ends at seq {c} but snapshot covers seq {s}; missing history"
+        )));
+    }
+    let last_seq = chain.max(since);
     Ok(Recovered {
         snapshot,
         records,

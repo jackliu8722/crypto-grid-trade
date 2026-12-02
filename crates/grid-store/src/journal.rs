@@ -1,10 +1,11 @@
 //! 追加事件日志：完整行 + 换行 + `sync_all` 成功后应答；恢复时严格回放。
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{Read, Write};
 use std::path::Path;
 
 use crate::error::StoreError;
+use crate::layout::{enforce_private, private_options};
 use crate::record::{JournalRecord, decode_line, encode_line};
 
 /// 一个日志文件的写入端；序号由写入端严格递增维护。
@@ -27,12 +28,11 @@ impl JournalWriter {
     /// 已存在内容时先回放校验：若存在未隔离的残段或未通过校验的完整行，
     /// 拒绝续写，避免在损坏的日志上追加。
     pub fn open(path: &Path, start_seq: u64) -> Result<Self, StoreError> {
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .read(true)
+        // 与其余状态文件一致：新建即 0600，已存在文件也校正为 0600（契约 C3）。
+        let file = private_options(true, false)
             .open(path)
             .map_err(|e| StoreError::Io(format!("open journal: {e}")))?;
+        enforce_private(&file, path)?;
         let replay = read_journal(path)?;
         if !replay.trailing_bytes.is_empty() {
             return Err(StoreError::InvalidRecord(

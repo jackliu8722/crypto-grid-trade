@@ -4,7 +4,7 @@ use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::path::{Path, PathBuf};
 
 use crate::error::StoreError;
-use crate::snapshot::{SNAPSHOT_FILE, SNAPSHOT_PREVIOUS_FILE, SNAPSHOT_TMP_FILE};
+use crate::snapshot::{SNAPSHOT_FILE, SNAPSHOT_PREVIOUS_FILE, SNAPSHOT_TMP_FILE, sync_dir};
 
 /// 独占文件锁句柄；持有期间不关闭文件，进程退出时由 OS 释放。
 pub struct FileLock {
@@ -86,10 +86,26 @@ impl DataLayout {
 
     /// 创建数据目录（0700）与日志/隔离子目录；已存在时保留原内容。
     /// 数据根由用户指定，只创建、不改写其权限，避免影响外部目录。
+    /// 新建的每一级目录都同步自身与父目录：首批提交被确认前，目录项必须已持久化。
     pub fn create_dirs(&self) -> Result<(), StoreError> {
+        let root_existed = self.root.exists();
         fs::create_dir_all(&self.root)
             .map_err(|e| StoreError::Io(format!("create data root: {e}")))?;
-        create_dir_mode(&self.account_dir)?;
+        if !root_existed {
+            sync_parent(&self.root)?;
+        }
+        let relative = self.account_dir.strip_prefix(&self.root).map_err(|_| {
+            StoreError::Io(format!(
+                "account dir {} is not under data root {}",
+                self.account_dir.display(),
+                self.root.display()
+            ))
+        })?;
+        let mut current = self.root.clone();
+        for component in relative.components() {
+            current.push(component.as_os_str());
+            create_dir_mode(&current)?;
+        }
         create_dir_mode(&self.journal_dir)?;
         create_dir_mode(&self.quarantine_dir)?;
         Ok(())
@@ -98,8 +114,20 @@ impl DataLayout {
 
 /// 以 0600 创建或打开状态文件；已存在文件也校正为 0600（契约 C3）。
 pub(crate) fn create_private_file(path: &Path, truncate: bool) -> Result<File, StoreError> {
+    let file = private_options(false, truncate)
+        .open(path)
+        .map_err(|e| StoreError::Io(format!("open state file {}: {e}", path.display())))?;
+    enforce_private(&file, path)?;
+    Ok(file)
+}
+
+/// 状态文件的打开选项：新建即 0600，不受进程 umask 影响。
+pub(crate) fn private_options(append: bool, truncate: bool) -> OpenOptions {
     let mut opts = OpenOptions::new();
     opts.create(true).read(true).write(true);
+    if append {
+        opts.append(true);
+    }
     if truncate {
         opts.truncate(true);
     }
@@ -108,30 +136,27 @@ pub(crate) fn create_private_file(path: &Path, truncate: bool) -> Result<File, S
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let file = opts
-        .open(path)
-        .map_err(|e| StoreError::Io(format!("open state file {}: {e}", path.display())))?;
+    opts
+}
+
+/// 已存在的状态文件同样必须是 0600，否则校正。
+pub(crate) fn enforce_private(file: &File, path: &Path) -> Result<(), StoreError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if file
+        let metadata = file
             .metadata()
-            .map_err(|e| StoreError::Io(format!("stat state file {}: {e}", path.display())))?
-            .permissions()
-            .mode()
-            & 0o777
-            != 0o600
-        {
-            let mut perms = file
-                .metadata()
-                .map_err(|e| StoreError::Io(format!("stat state file {}: {e}", path.display())))?
-                .permissions();
+            .map_err(|e| StoreError::Io(format!("stat state file {}: {e}", path.display())))?;
+        if metadata.permissions().mode() & 0o777 != 0o600 {
+            let mut perms = metadata.permissions();
             perms.set_mode(0o600);
             file.set_permissions(perms)
                 .map_err(|e| StoreError::Io(format!("chmod state file {}: {e}", path.display())))?;
         }
     }
-    Ok(file)
+    #[cfg(not(unix))]
+    let _ = (file, path);
+    Ok(())
 }
 
 /// 校验已有状态文件与目录权限（目录 0700、文件 0600），不满足则错误保护。
@@ -202,17 +227,23 @@ pub fn verify_permissions(layout: &DataLayout) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// 创建（非递归）单级 0700 目录；新建时同步该目录及其父目录，使目录项在
+/// 任何文件提交被确认之前已经持久化。已存在目录只校正权限。
 fn create_dir_mode(path: &Path) -> Result<(), StoreError> {
-    let mut builder = DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
+    let existed = path.exists();
+    if !existed {
+        let mut builder = DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder
+            .create(path)
+            .map_err(|e| StoreError::Io(format!("create dir {}: {e}", path.display())))?;
+        sync_dir(path)?;
+        sync_parent(path)?;
     }
-    builder
-        .create(path)
-        .map_err(|e| StoreError::Io(format!("create dir {}: {e}", path.display())))?;
     // 已存在目录也要保证 0700。
     #[cfg(unix)]
     {
@@ -225,4 +256,33 @@ fn create_dir_mode(path: &Path) -> Result<(), StoreError> {
             .map_err(|e| StoreError::Io(format!("chmod dir {}: {e}", path.display())))?;
     }
     Ok(())
+}
+
+/// 同步 `path` 的父目录，使 `path` 自身的目录项持久化；无父目录时忽略。
+fn sync_parent(path: &Path) -> Result<(), StoreError> {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => sync_dir(parent),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_dirs_builds_the_full_chain() {
+        let root = std::env::temp_dir().join(format!(
+            "grid-store-layout-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let layout = DataLayout::new(&root, "sim", "acct-1", "BTCUSDT").unwrap();
+        layout.create_dirs().unwrap();
+        layout.create_dirs().unwrap();
+        assert!(layout.quarantine_dir.is_dir());
+        assert!(layout.journal_dir.is_dir());
+        let _ = fs::remove_dir_all(&root);
+    }
 }
