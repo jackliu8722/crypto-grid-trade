@@ -402,28 +402,27 @@ fn task_queue_is_bounded() {
 
 // ---------- 已知订单恢复 ----------
 
-/// 已核实的终态查单回执；NotFound 会保持隔离并禁止 RecoverComplete。
-fn verified_canceled() -> QueryObservation {
+/// 指定订单的已核实撤销回执；恢复按客户端 ID 归并结果，回执必须带真实订单键。
+fn canceled_for(client: &str) -> QueryObservation {
     QueryObservation::Found(OrderSnapshot {
-        key: order_key("buy-920"),
+        key: order_key(client),
         status: OrderStatus::Canceled,
         filled_qty: qty("0"),
         cumulative_quote: quote("0"),
     })
 }
 
+/// 三笔已知买单均已核实撤销。
+fn push_canceled_queries(adapter: &MockAdapter) {
+    for client in ["buy-920", "buy-930", "buy-940"] {
+        adapter.push_query(Ok(canceled_for(client)));
+    }
+}
+
 fn prime_recovery(adapter: &MockAdapter, query_count: usize, fill_count: usize) {
     adapter.push_subscription(Ok(health_stream(3)));
-    for _ in 0..query_count {
-        adapter.push_query(Ok(verified_canceled()));
-    }
-    for _ in 0..fill_count {
-        adapter.push_fills(Ok(exchange_api::FillPage {
-            fills: Vec::new(),
-            next_cursor: None,
-            complete: true,
-        }));
-    }
+    let _ = (query_count, fill_count);
+    push_canceled_queries(adapter);
     adapter.push_balances(Ok(balances()));
 }
 
@@ -497,14 +496,7 @@ fn recovery_does_not_release_when_balance_unavailable() {
     coord.submit(start_input()).unwrap().unwrap();
     let adapter = MockAdapter::new();
     adapter.push_subscription(Ok(health_stream(1)));
-    for _ in 0..16 {
-        adapter.push_query(Ok(verified_canceled()));
-        adapter.push_fills(Ok(exchange_api::FillPage {
-            fills: Vec::new(),
-            next_cursor: None,
-            complete: true,
-        }));
-    }
+    push_canceled_queries(&adapter);
     // 余额队列为空。
     let runner = TaskRunner::new(64).unwrap();
     let outcome = recover_known_orders(
@@ -576,8 +568,15 @@ fn incomplete_fill_page_blocks_release() {
     coord.submit(start_input()).unwrap().unwrap();
     let adapter = MockAdapter::new();
     adapter.push_subscription(Ok(health_stream(1)));
-    for _ in 0..16 {
-        adapter.push_query(Ok(verified_canceled()));
+    // 首笔买单已全部成交：必须查询成交明细与费用。
+    adapter.push_query(Ok(QueryObservation::Found(OrderSnapshot {
+        key: order_key("buy-920"),
+        status: OrderStatus::Filled,
+        filled_qty: qty("0.1"),
+        cumulative_quote: quote("92"),
+    })));
+    for client in ["buy-930", "buy-940"] {
+        adapter.push_query(Ok(canceled_for(client)));
     }
     adapter.push_fills(Ok(exchange_api::FillPage {
         fills: Vec::new(),

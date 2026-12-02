@@ -201,13 +201,20 @@ fn recovered_fill() -> FillRecord {
     }
 }
 
-fn verified_canceled() -> QueryObservation {
+/// 指定订单的已核实撤销回执；恢复按客户端 ID 归并结果，回执必须带真实订单键。
+fn canceled_for(client: &str) -> QueryObservation {
     QueryObservation::Found(OrderSnapshot {
-        key: order_key("buy-920"),
+        key: order_key(client),
         status: OrderStatus::Canceled,
         filled_qty: qty("0"),
         cumulative_quote: quote("0"),
     })
+}
+
+fn push_canceled_queries(adapter: &MockAdapter) {
+    for client in ["buy-920", "buy-930", "buy-940"] {
+        adapter.push_query(Ok(canceled_for(client)));
+    }
 }
 
 fn stream(n: usize) -> AdapterEventStream {
@@ -431,10 +438,7 @@ fn r4_stream_facts_are_merged_and_disconnect_blocks_release() {
         AdapterEvent::Fill(recovered_fill()),
         AdapterEvent::Health { connected: false },
     ])));
-    for _ in 0..24 {
-        adapter.push_query(Ok(verified_canceled()));
-        adapter.push_fills(Ok(empty_fills()));
-    }
+    push_canceled_queries(&adapter);
     adapter.push_balances(Ok(balances()));
     let runner = TaskRunner::new(64).unwrap();
     let outcome = grid_runtime::recover_known_orders(
@@ -461,10 +465,7 @@ fn r4_stream_facts_are_merged_and_disconnect_blocks_release() {
         AdapterEvent::Fill(recovered_fill()),
         AdapterEvent::Health { connected: true },
     ])));
-    for _ in 0..24 {
-        adapter.push_query(Ok(verified_canceled()));
-        adapter.push_fills(Ok(empty_fills()));
-    }
+    push_canceled_queries(&adapter);
     adapter.push_balances(Ok(balances()));
     let runner = TaskRunner::new(64).unwrap();
     let outcome = grid_runtime::recover_known_orders(
@@ -489,12 +490,40 @@ fn r4_stream_facts_are_merged_and_disconnect_blocks_release() {
 }
 
 // ---- #5 NotFound 未解决禁止 RecoverComplete ----
+/// 挂出并确认首笔买单，使状态中存在带交易所订单 ID 的已确认订单。
+fn confirm_first_buy(coord: &mut Coordinator) {
+    let runner = TaskRunner::new(8).unwrap();
+    let adapter = MockAdapter::new();
+    adapter.push_submit(Ok(SubmitObservation::Accepted {
+        key: OrderKey::new(
+            account(),
+            instrument(),
+            "buy-920",
+            Some("ex-920".to_owned()),
+        ),
+    }));
+    let DispatchOutcome::Ready(item) = coord.dispatch_next() else {
+        panic!("first buy must be ready");
+    };
+    let out = runner
+        .run(&adapter, &account(), &instrument(), &[*item], "place")
+        .unwrap();
+    assert!(out.failed.is_empty());
+    for event in &out.events {
+        coord.submit(event.clone()).unwrap();
+    }
+}
+
 #[test]
 fn r5_not_found_requests_block_recovery_completion() {
+    // 已确认挂出的订单查不到 = 结果未知，必须保持隔离；只有从未确认的请求
+    // 连续 NotFound 才可认定为从未发出（技术设计 §8.3）。
     let dir = TestDir::new("r5");
     {
         let (mut coord, _) = Coordinator::open(cfg(&dir, "100000")).unwrap();
         coord.submit(start_input()).unwrap().unwrap();
+        coord.submit(book_input("ev-book", 1_000)).unwrap();
+        confirm_first_buy(&mut coord);
     }
     let (mut coord, _) = Coordinator::open(cfg(&dir, "100000")).unwrap();
     let adapter = MockAdapter::new();
@@ -552,10 +581,7 @@ fn r6_restart_sets_recovery_barrier_until_verified() {
 
     let adapter = MockAdapter::new();
     adapter.push_subscription(Ok(stream(0)));
-    for _ in 0..24 {
-        adapter.push_query(Ok(verified_canceled()));
-        adapter.push_fills(Ok(empty_fills()));
-    }
+    push_canceled_queries(&adapter);
     adapter.push_balances(Ok(balances()));
     let runner = TaskRunner::new(64).unwrap();
     let outcome = grid_runtime::recover_known_orders(
@@ -684,10 +710,7 @@ fn r13_stopping_restart_completes_stop_verification() {
     let (mut coord, _) = Coordinator::open(cfg(&dir, "100000")).unwrap();
     let adapter = MockAdapter::new();
     adapter.push_subscription(Ok(stream(0)));
-    for _ in 0..24 {
-        adapter.push_query(Ok(verified_canceled()));
-        adapter.push_fills(Ok(empty_fills()));
-    }
+    push_canceled_queries(&adapter);
     adapter.push_balances(Ok(balances()));
     let runner = TaskRunner::new(64).unwrap();
     let outcome = grid_runtime::recover_known_orders(

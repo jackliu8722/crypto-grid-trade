@@ -4,7 +4,7 @@
 //! 标识先于外部动作），`sync_all` 确认后才安装状态并把动作放入待发队列；
 //! 提交失败保留原已提交状态、丢弃候选、置账户级账本屏障并禁止动作发送。
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 
 use grid_core::model::amount::QuoteAmount;
@@ -77,6 +77,18 @@ pub struct RecoveryReport {
     pub quarantined: Vec<PathBuf>,
     pub unresolved_actions: Vec<ExternalAction>,
     pub last_seq: Option<u64>,
+    /// 打开时仍需完成已知订单恢复的策略。
+    pub pending_recovery: Vec<StrategyId>,
+}
+
+/// 需要先核实已知订单才允许继续的生命周期。
+fn needs_recovery(lifecycle: grid_core::model::state::Lifecycle) -> bool {
+    matches!(
+        lifecycle,
+        grid_core::model::state::Lifecycle::Running
+            | grid_core::model::state::Lifecycle::Recovering
+            | grid_core::model::state::Lifecycle::Stopping
+    )
 }
 
 pub struct Coordinator {
@@ -94,8 +106,9 @@ pub struct Coordinator {
     commit_fault: CommitFault,
     /// 执行标识计数器；与持久化账本序号组合，避免跨批次/跨重启重复。
     event_tag_counter: u64,
-    /// 已有运行记录时置位，完成已知订单恢复前禁止发送新交易动作（#6）。
-    recovery_barrier: bool,
+    /// 尚未完成已知订单恢复的策略；非空即保持账户级恢复屏障，
+    /// 禁止任何策略发送新交易动作，直到全部策略核实完成。
+    recovery_pending: BTreeSet<StrategyId>,
 }
 
 impl Coordinator {
@@ -121,13 +134,19 @@ impl Coordinator {
             },
         };
         let unresolved = unresolved_actions(&recovered, &state)?;
-        let had_strategies = !state.strategies.is_empty();
+        let recovery_pending: BTreeSet<StrategyId> = state
+            .strategies
+            .iter()
+            .filter(|(_, s)| needs_recovery(s.lifecycle))
+            .map(|(id, _)| id.clone())
+            .collect();
         let report = RecoveryReport {
             had_snapshot: recovered.snapshot.is_some(),
             replayed_records: recovered.records.len(),
             quarantined: recovered.quarantined.clone(),
             unresolved_actions: unresolved.clone(),
             last_seq: recovered.last_seq,
+            pending_recovery: recovery_pending.iter().cloned().collect(),
         };
         let now = config.initial_now_ms;
         Ok((
@@ -145,8 +164,8 @@ impl Coordinator {
                 commit_fault: CommitFault::None,
                 // 以持久化账本序号为起点，重启后不会与崩溃前的执行标识重合。
                 event_tag_counter: recovered.last_seq.unwrap_or(0),
-                // 已有策略运行记录 -> 必须先核实已知订单才能放行新动作。
-                recovery_barrier: had_strategies,
+                // 有运行中的策略 -> 全部核实已知订单后才能放行新动作。
+                recovery_pending,
             },
             report,
         ))
@@ -274,6 +293,7 @@ impl Coordinator {
         let Some(item) = self.pending_actions.pop_front() else {
             return DispatchOutcome::Idle;
         };
+        let item = self.rearm(item);
         match self.pre_send_check(&item) {
             Ok(()) => DispatchOutcome::Ready(Box::new(item)),
             Err(reason) => {
@@ -300,7 +320,7 @@ impl Coordinator {
     }
 
     fn pre_send_check(&self, item: &QueuedAction) -> Result<(), WaitReason> {
-        if self.recovery_barrier {
+        if self.recovery_barrier() {
             return Err(WaitReason::PrivateStreamUnverified);
         }
         if self.journal_barrier {
@@ -322,31 +342,14 @@ impl Coordinator {
             return Err(WaitReason::Lifecycle);
         }
 
-        // #10：发送前核对当前格、实际客户端 ID、人工取消与有效意图。
+        // 发送前按动作类型核对意图仍有效：买单查占位/活动买单，卖单查所属轮次的
+        // 当前代次，追价替换查追价上下文；人工取消的买单不得发出。
         if let ExternalAction::PlaceMakerOrder {
             client_order_id, ..
         } = &item.action
+            && !intent_alive(strategy_state, action_key, client_order_id)
         {
-            if strategy_state
-                .runtime
-                .manual_invalidated
-                .contains(action_key)
-            {
-                return Err(WaitReason::Lifecycle);
-            }
-            let alive = strategy_state
-                .runtime
-                .pending_buys
-                .values()
-                .any(|p| p.client_order_id == *client_order_id)
-                || strategy_state.runtime.cells.values().any(|cell| {
-                    cell.buy
-                        .as_ref()
-                        .is_some_and(|buy| buy.key.client_order_id == *client_order_id)
-                });
-            if !alive {
-                return Err(WaitReason::Lifecycle);
-            }
+            return Err(WaitReason::Lifecycle);
         }
 
         // #11：新买/卖/替换必须以已验证盘口与规则为准；查询、撤单不受旧报价阻塞。
@@ -370,49 +373,29 @@ impl Coordinator {
             }
         }
 
-        // #7：累计资金占用，不能用单笔比较替代策略预算。
+        // 累计资金占用，不能用单笔比较替代策略预算。候选买单自身的预占已计入
+        // 状态（待买占位或活动买单），检查时只计一次。
         if action_key.action == ActionKind::NewBuy
-            && let ExternalAction::PlaceMakerOrder { price, qty, .. } = &item.action
+            && let ExternalAction::PlaceMakerOrder {
+                price,
+                qty,
+                client_order_id,
+                ..
+            } = &item.action
         {
             let notional = price
                 .get()
                 .checked_mul(qty.get())
                 .ok_or(WaitReason::Funds)?;
-            let used = self.occupied_notional()?;
-            let total = used.checked_add(notional).ok_or(WaitReason::Funds)?;
+            let used = occupied_notional(&self.state)?;
+            let own = own_reservation(strategy_state, action_key, client_order_id)?;
+            let other = used.checked_sub(own).ok_or(WaitReason::Funds)?;
+            let total = other.checked_add(notional).ok_or(WaitReason::Funds)?;
             if total > self.config.strategy_budget.get() {
                 return Err(WaitReason::Funds);
             }
         }
         Ok(())
-    }
-
-    /// 从已持久化状态重建所有策略的共享计价币占用（跨重启有效）。
-    fn occupied_notional(&self) -> Result<Decimal, WaitReason> {
-        let mut total = Decimal::ZERO;
-        for strategy_state in self.state.strategies.values() {
-            for pending in strategy_state.runtime.pending_buys.values() {
-                let amount = pending
-                    .price
-                    .get()
-                    .checked_mul(pending.qty.get())
-                    .ok_or(WaitReason::Funds)?;
-                total = total.checked_add(amount).ok_or(WaitReason::Funds)?;
-            }
-            for cell in strategy_state.runtime.cells.values() {
-                if let Some(buy) = &cell.buy
-                    && !buy.status.is_terminal()
-                {
-                    let amount = cell
-                        .price
-                        .get()
-                        .checked_mul(buy.planned_qty.get())
-                        .ok_or(WaitReason::Funds)?;
-                    total = total.checked_add(amount).ok_or(WaitReason::Funds)?;
-                }
-            }
-        }
-        Ok(total)
     }
 
     pub fn state(&self) -> &AccountState {
@@ -457,12 +440,60 @@ impl Coordinator {
     }
 
     pub fn recovery_barrier(&self) -> bool {
-        self.recovery_barrier
+        !self.recovery_pending.is_empty()
     }
 
-    /// 已知订单核实完成后解除恢复屏障；仅由恢复流程在逐项放行后调用。
-    pub fn clear_recovery_barrier(&mut self) {
-        self.recovery_barrier = false;
+    pub fn pending_recovery(&self) -> Vec<StrategyId> {
+        self.recovery_pending.iter().cloned().collect()
+    }
+
+    /// 恢复核实为「从未发出」的意图，在恢复完成后按原客户端 ID 重新调度；
+    /// 仍经过发送闸门（身份、权限、盘口、预算），不绕过任何检查。
+    pub(crate) fn redispatch(
+        &mut self,
+        strategy: &StrategyId,
+        actions: Vec<ExternalAction>,
+        prepared_at_ms: u64,
+    ) -> Result<(), RuntimeError> {
+        if self.pending_actions.len().saturating_add(actions.len()) > self.config.max_queue_depth {
+            return Err(RuntimeError::QueueFull {
+                capacity: self.config.max_queue_depth,
+            });
+        }
+        for action in actions {
+            self.pending_actions.push_back(QueuedAction {
+                strategy: strategy.clone(),
+                action,
+                prepared_at_ms,
+            });
+        }
+        Ok(())
+    }
+
+    /// 某策略的已知订单核实完成后登记；全部策略完成才解除账户级恢复屏障，
+    /// 返回解除后的屏障状态。仅由恢复流程在逐项放行后调用。
+    pub fn mark_strategy_recovered(&mut self, strategy: &StrategyId) -> bool {
+        self.recovery_pending.remove(strategy);
+        !self.recovery_barrier()
+    }
+
+    /// 新盘口到达后，等待中的交易动作以最新已验证盘口时间重新核验。
+    /// 动作内容与客户端 ID 不变（意图已持久化）；`prepared_at_ms` 只是内存中的
+    /// 调度属性，不参与持久化，重启后未发送的动作按未知请求核实而非重发。
+    fn rearm(&self, mut item: QueuedAction) -> QueuedAction {
+        if !matches!(
+            item.action.action_key().action,
+            ActionKind::NewBuy | ActionKind::SourceSell | ActionKind::ReplaceSell
+        ) {
+            return item;
+        }
+        if let Some(strategy_state) = self.state.strategies.get(&item.strategy)
+            && let Some(book_at) = strategy_state.runtime.book_at_ms
+            && book_at > item.prepared_at_ms
+        {
+            item.prepared_at_ms = book_at;
+        }
+        item
     }
 
     pub fn layout(&self) -> &DataLayout {
@@ -473,6 +504,130 @@ impl Coordinator {
     pub fn set_commit_fault(&mut self, fault: CommitFault) {
         self.commit_fault = fault;
     }
+}
+
+/// 发送前判断下单动作对应的意图是否仍然有效（按动作类型分别核对身份）。
+fn intent_alive(
+    strategy_state: &grid_core::model::state::StrategyState,
+    action_key: &grid_core::model::event::ActionKey,
+    client_order_id: &str,
+) -> bool {
+    let rt = &strategy_state.runtime;
+    match action_key.action {
+        ActionKind::NewBuy => {
+            if rt.manual_invalidated.contains(action_key) {
+                return false;
+            }
+            rt.pending_buys
+                .values()
+                .any(|p| p.client_order_id == client_order_id)
+                || rt
+                    .cells
+                    .get(&action_key.grid_id)
+                    .and_then(|cell| cell.buy.as_ref())
+                    .is_some_and(|buy| buy.key.client_order_id == client_order_id)
+        }
+        ActionKind::SourceSell => rt
+            .cells
+            .get(&action_key.grid_id)
+            .and_then(|cell| cell.round.as_ref())
+            .is_some_and(|round| {
+                !round.closed
+                    && !round.sell_terminal
+                    && round.round_id == action_key.round_id
+                    && round
+                        .sell_key
+                        .as_ref()
+                        .is_some_and(|key| key.client_order_id == client_order_id)
+            }),
+        ActionKind::ReplaceSell => rt.reprice.get(&action_key.grid_id).is_some_and(|ctx| {
+            ctx.round_id == action_key.round_id
+                && ctx.client_order_id == client_order_id
+                && ctx.old_order_key.client_order_id == client_order_id
+        }),
+        _ => false,
+    }
+}
+
+/// 候选买单自身已占用的预占额（待买占位或活动买单），检查预算时只计一次。
+fn own_reservation(
+    strategy_state: &grid_core::model::state::StrategyState,
+    action_key: &grid_core::model::event::ActionKey,
+    client_order_id: &str,
+) -> Result<Decimal, WaitReason> {
+    let rt = &strategy_state.runtime;
+    if let Some(pending) = rt
+        .pending_buys
+        .values()
+        .find(|p| p.client_order_id == client_order_id)
+    {
+        return cost(pending.price.get(), pending.qty.get());
+    }
+    match rt.cells.get(&action_key.grid_id) {
+        Some(cell)
+            if cell
+                .buy
+                .as_ref()
+                .is_some_and(|buy| buy.key.client_order_id == client_order_id) =>
+        {
+            cost(
+                cell.price.get(),
+                cell.buy
+                    .as_ref()
+                    .map(|buy| buy.planned_qty.get())
+                    .unwrap_or(Decimal::ZERO),
+            )
+        }
+        _ => Ok(Decimal::ZERO),
+    }
+}
+
+fn cost(price: Decimal, qty: Decimal) -> Result<Decimal, WaitReason> {
+    price.checked_mul(qty).ok_or(WaitReason::Funds)
+}
+
+/// 所有策略的共享计价币占用（从已持久化状态重建，跨重启有效）：
+/// 待买占位 + 活动买单全额预占 + 未闭环轮次中尚未卖出的买入成本。
+/// 买单成交后预占转为批次成本，随卖出结算释放，不因订单状态迁移而消失。
+fn occupied_notional(state: &AccountState) -> Result<Decimal, WaitReason> {
+    let mut total = Decimal::ZERO;
+    for strategy_state in state.strategies.values() {
+        let rt = &strategy_state.runtime;
+        for pending in rt.pending_buys.values() {
+            total = total
+                .checked_add(cost(pending.price.get(), pending.qty.get())?)
+                .ok_or(WaitReason::Funds)?;
+        }
+        for cell in rt.cells.values() {
+            if let Some(buy) = &cell.buy
+                && !buy.status.is_terminal()
+            {
+                total = total
+                    .checked_add(cost(cell.price.get(), buy.planned_qty.get())?)
+                    .ok_or(WaitReason::Funds)?;
+            }
+            if let Some(round) = &cell.round
+                && !round.closed
+            {
+                let sold = round
+                    .sell_attempts
+                    .values()
+                    .try_fold(Decimal::ZERO, |sum, attempt| {
+                        sum.checked_add(attempt.filled_qty.get())
+                    })
+                    .ok_or(WaitReason::Funds)?;
+                let unsold = round
+                    .batch_qty
+                    .get()
+                    .checked_sub(sold)
+                    .ok_or(WaitReason::Funds)?;
+                total = total
+                    .checked_add(cost(cell.price.get(), unsold)?)
+                    .ok_or(WaitReason::Funds)?;
+            }
+        }
+    }
+    Ok(total)
 }
 
 fn validate_config(config: &RuntimeConfig) -> Result<(), RuntimeError> {
