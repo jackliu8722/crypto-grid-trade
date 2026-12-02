@@ -86,6 +86,10 @@ fn place_maker_uses_native_limit_maker_and_decimal_strings() {
     assert_eq!(observed.client_order_id, "buy-920");
     let request = &server.requests()[0];
     assert_eq!(request.method, "POST");
+    assert!(
+        request.body.is_empty(),
+        "parameters are signed in the query string"
+    );
     assert!(request.target.starts_with("/api/v3/order?"));
     for expected in [
         "symbol=BTCUSDT",

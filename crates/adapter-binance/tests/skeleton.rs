@@ -3,6 +3,8 @@
 use adapter_binance::BinanceAdapter;
 use adapter_binance::config::{BinanceConfig, Clock, Credentials, Endpoints};
 use exchange_api::{Capabilities, ExchangeAdapter};
+use grid_core::model::ids::AccountKey;
+use grid_core::model::market::MarketKind;
 
 fn config(rest: &str, ws_streams: &str, ws_api: &str) -> BinanceConfig {
     BinanceConfig {

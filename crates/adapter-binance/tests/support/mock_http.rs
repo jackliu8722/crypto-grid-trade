@@ -76,10 +76,6 @@ impl MockExchange {
     pub fn requests(&self) -> Vec<RecordedRequest> {
         self.state.lock().unwrap().requests.clone()
     }
-
-    pub fn push_response(&self, response: MockResponse) {
-        self.state.lock().unwrap().responses.push_back(response);
-    }
 }
 
 impl Drop for MockExchange {
@@ -111,10 +107,10 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<Mutex<State>>) {
         if line == "\r\n" || line == "\n" {
             break;
         }
-        if let Some((name, value)) = line.split_once(':') {
-            if name.eq_ignore_ascii_case("content-length") {
-                content_length = value.trim().parse().unwrap_or(0);
-            }
+        if let Some((name, value)) = line.split_once(':')
+            && name.eq_ignore_ascii_case("content-length")
+        {
+            content_length = value.trim().parse().unwrap_or(0);
         }
     }
     let mut body = vec![0u8; content_length];
