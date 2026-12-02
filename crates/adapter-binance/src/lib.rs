@@ -10,6 +10,7 @@ pub mod config;
 pub mod error;
 pub mod mapping;
 pub mod models;
+pub mod rest;
 pub mod rules;
 pub mod transport;
 
@@ -83,16 +84,16 @@ impl ExchangeAdapter for BinanceAdapter {
         self.unsupported()
     }
 
-    fn best_book<'a>(&'a self, _instrument: &'a InstrumentId) -> AdapterFuture<'a, BookSnapshot> {
-        self.unsupported()
+    fn best_book<'a>(&'a self, instrument: &'a InstrumentId) -> AdapterFuture<'a, BookSnapshot> {
+        Box::pin(async move { rest::best_book(&self.rest, instrument, self.clock()).await })
     }
 
     fn balances(&self) -> AdapterFuture<'_, Vec<BalanceSnapshot>> {
-        self.unsupported()
+        Box::pin(async move { rest::balances(&self.rest, &self.config.account).await })
     }
 
-    fn estimate_fees<'a>(&'a self, _order: &'a OrderDraft) -> AdapterFuture<'a, FeeEstimate> {
-        self.unsupported()
+    fn estimate_fees<'a>(&'a self, order: &'a OrderDraft) -> AdapterFuture<'a, FeeEstimate> {
+        Box::pin(async move { rest::estimate_fees(&self.rest, order, self.clock()).await })
     }
 
     fn validate_order<'a>(&'a self, draft: &'a OrderDraft) -> AdapterFuture<'a, ValidationResult> {
@@ -101,21 +102,21 @@ impl ExchangeAdapter for BinanceAdapter {
 
     fn place_maker<'a>(
         &'a self,
-        _request: &'a PreparedOrder,
+        request: &'a PreparedOrder,
     ) -> AdapterFuture<'a, SubmitObservation> {
-        self.unsupported()
+        Box::pin(async move { rest::place_maker(&self.rest, &self.config.account, request).await })
     }
 
-    fn query_order<'a>(&'a self, _key: &'a OrderKey) -> AdapterFuture<'a, QueryObservation> {
-        self.unsupported()
+    fn query_order<'a>(&'a self, key: &'a OrderKey) -> AdapterFuture<'a, QueryObservation> {
+        Box::pin(async move { rest::query_order(&self.rest, key).await })
     }
 
-    fn cancel_order<'a>(&'a self, _key: &'a OrderKey) -> AdapterFuture<'a, CancelObservation> {
-        self.unsupported()
+    fn cancel_order<'a>(&'a self, key: &'a OrderKey) -> AdapterFuture<'a, CancelObservation> {
+        Box::pin(async move { rest::cancel_order(&self.rest, key).await })
     }
 
-    fn order_fills<'a>(&'a self, _query: &'a OrderFillQuery) -> AdapterFuture<'a, FillPage> {
-        self.unsupported()
+    fn order_fills<'a>(&'a self, query: &'a OrderFillQuery) -> AdapterFuture<'a, FillPage> {
+        Box::pin(async move { rest::order_fills(&self.rest, query).await })
     }
 
     fn subscribe(&self, _request: SubscriptionRequest) -> AdapterFuture<'_, AdapterEventStream> {

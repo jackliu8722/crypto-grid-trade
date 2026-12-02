@@ -6,6 +6,7 @@ use exchange_api::{Capabilities, ExchangeAdapter};
 
 fn config(rest: &str, ws_streams: &str, ws_api: &str) -> BinanceConfig {
     BinanceConfig {
+        account: AccountKey::new("binance", "sim-account", MarketKind::Spot),
         endpoints: Endpoints {
             rest: rest.to_owned(),
             ws_streams: ws_streams.to_owned(),

@@ -7,6 +7,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::error::ConfigError;
+use grid_core::model::ids::AccountKey;
 
 /// 注入的毫秒时钟：生产用系统时钟，测试用固定值。
 #[derive(Clone)]
@@ -74,6 +75,8 @@ impl fmt::Debug for Credentials {
 /// Adapter 构造所需的全部外部输入。
 #[derive(Clone, Debug)]
 pub struct BinanceConfig {
+    /// 本地账户标签；用于构造 `OrderKey`，不发送到交易所。
+    pub account: AccountKey,
     pub endpoints: Endpoints,
     pub credentials: Credentials,
     pub clock: Clock,
