@@ -97,7 +97,12 @@ pub fn fill(
         fill_key: fill_key(client, exchange_fill, "BTC"),
         qty: BaseQty::new(dec(qty)).unwrap(),
         quote: QuoteAmount::new(dec(quote)).unwrap(),
-        fee: QuoteAmount::new(dec(fee)).unwrap(),
+        fee: Some(grid_core::fees::ActualFee {
+            asset: grid_core::fees::FeeAsset::Quote,
+            amount: dec(fee),
+            valuation: None,
+            recovered: true,
+        }),
     }
 }
 

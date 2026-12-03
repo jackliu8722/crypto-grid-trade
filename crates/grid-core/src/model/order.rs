@@ -1,5 +1,6 @@
 //! 订单记录、归属与逐笔成交去重。
 
+use crate::fees::{ActualFee, FeeAsset};
 use crate::model::CoreError;
 use crate::model::amount::{BaseQty, Price, QuoteAmount};
 use crate::model::event::ActionKey;
@@ -31,7 +32,9 @@ pub struct FillObservation {
     pub fill_key: FillKey,
     pub qty: BaseQty,
     pub quote: QuoteAmount,
-    pub fee: QuoteAmount,
+    /// 实际手续费；缺费用时为 `None`，不填充零值。
+    /// 买入扣基础币时，策略按「数量 − 基础币费用」记净到账（契约 H2）。
+    pub fee: Option<ActualFee>,
 }
 
 /// 订单状态观察；携带可选累计成交量与本次动作键。
@@ -82,7 +85,15 @@ impl OrderRecord {
         self.seen_fills.insert(fill.fill_key.clone());
         self.filled_qty = next;
         self.filled_quote = self.filled_quote.checked_add(fill.quote)?;
-        self.fee = self.fee.checked_add(fill.fee)?;
+        // 只有计价币费用计入本记录的计价币费用累计；基础币/第三币费用
+        // 保留在 FillObservation.fee 原币种事实中，不折算、不填零。
+        if let Some(actual) = &fill.fee
+            && matches!(actual.asset, FeeAsset::Quote)
+        {
+            let amount = crate::model::amount::QuoteAmount::new(actual.amount)
+                .map_err(|_| CoreError::AssetAnomaly("invalid quote fee amount".to_owned()))?;
+            self.fee = self.fee.checked_add(amount)?;
+        }
         Ok(true)
     }
 

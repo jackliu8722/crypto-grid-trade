@@ -7,16 +7,31 @@ use std::fmt;
 pub enum StoreError {
     /// 文件 IO 失败（带操作上下文）。
     Io(String),
+    /// 新版账户状态缺失，不自动初始化。
+    MissingState,
+    /// 状态版本之外的结构或负载损坏。
+    StateCorrupt(String),
+    StateIdentityMismatch,
+    IncompatibleStateDirectory,
+    /// IO 提交失败后须重新打开并核实磁盘实际状态。
+    StateReopenRequired,
     /// 一条完整日志行无法解析，或字段缺失 / 非 UTF-8。
     InvalidRecord(String),
     /// 日志行校验和与锁定字段不一致。
-    ChecksumMismatch { seq: u64 },
+    ChecksumMismatch {
+        seq: u64,
+    },
     /// 日志序号不连续。
-    SequenceGap { expected: u64, found: u64 },
+    SequenceGap {
+        expected: u64,
+        found: u64,
+    },
     /// 序号自增溢出。
     SequenceOverflow,
     /// 未知 schema 版本，拒绝写入 / 回放，不自动迁移或跳过。
-    UnknownSchemaVersion { version: u32 },
+    UnknownSchemaVersion {
+        version: u32,
+    },
     /// 当前与上一快照都不存在；不得当作空账户。
     MissingSnapshot,
     /// 快照解析或校验失败。
@@ -36,6 +51,15 @@ pub enum StoreError {
 impl fmt::Display for StoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::MissingState => write!(f, "account state is missing"),
+            Self::StateCorrupt(s) => write!(f, "account state corrupt: {s}"),
+            Self::StateIdentityMismatch => write!(f, "account state identity mismatch"),
+            Self::IncompatibleStateDirectory => {
+                write!(f, "account directory is nonempty or incompatible")
+            }
+            Self::StateReopenRequired => {
+                write!(f, "state save failed; reopen and verify before proceeding")
+            }
             Self::Io(s) => write!(f, "store io error: {s}"),
             Self::InvalidRecord(s) => write!(f, "invalid record: {s}"),
             Self::ChecksumMismatch { seq } => write!(f, "checksum mismatch at seq {seq}"),

@@ -9,6 +9,7 @@ use grid_core::model::market::BookSnapshot;
 use grid_core::model::order::OrderSide;
 use grid_core::model::state::OrderStatus;
 use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 
 /// 必需能力；缺能力在启动前明确拒绝对应策略，不伪造能力。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -188,24 +189,103 @@ pub enum AdapterEvent {
     Health { connected: bool },
 }
 
-/// 可控事件流：由 Adapter 显式排队，第一阶段无网络与异步运行时。
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// 可控事件流：由 Adapter 显式排队，或由后台连接持续写入（`shared`）。
+#[derive(Clone, Debug)]
 pub struct AdapterEventStream {
     events: VecDeque<AdapterEvent>,
+    shared: Option<Arc<Mutex<SharedQueue>>>,
+}
+
+#[derive(Debug)]
+struct SharedQueue {
+    events: VecDeque<AdapterEvent>,
+    capacity: usize,
+    /// 队列溢出时不静默丢弃：下一次读取先报告不健康，由恢复流程重新核实。
+    unhealthy: bool,
+}
+
+/// 后台连接写入端；可由任意线程持有。
+#[derive(Clone, Debug)]
+pub struct AdapterEventSender {
+    queue: Arc<Mutex<SharedQueue>>,
+}
+
+impl AdapterEventSender {
+    /// 队列已满时返回 false，并把流标记为不健康。
+    pub fn push(&self, event: AdapterEvent) -> bool {
+        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if queue.events.len() >= queue.capacity {
+            queue.unhealthy = true;
+            return false;
+        }
+        queue.events.push_back(event);
+        true
+    }
+
+    /// 主动报告连接不健康（断开、订阅失效、队列溢出）。
+    pub fn mark_unhealthy(&self) {
+        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        queue.unhealthy = true;
+    }
 }
 
 impl AdapterEventStream {
     pub fn new(events: Vec<AdapterEvent>) -> Self {
         Self {
             events: events.into(),
+            shared: None,
         }
     }
 
+    /// 增量的共享有界队列：后台线程写入，`next_event()` 非阻塞读取。
+    /// 既有 `new(events)` 的语义不变。
+    pub fn shared(capacity: usize) -> (Self, AdapterEventSender) {
+        let queue = Arc::new(Mutex::new(SharedQueue {
+            events: VecDeque::new(),
+            capacity,
+            unhealthy: false,
+        }));
+        (
+            Self {
+                events: VecDeque::new(),
+                shared: Some(queue.clone()),
+            },
+            AdapterEventSender { queue },
+        )
+    }
+
     pub fn next_event(&mut self) -> Option<AdapterEvent> {
+        if let Some(shared) = &self.shared {
+            let mut queue = shared.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(event) = queue.events.pop_front() {
+                return Some(event);
+            }
+            if queue.unhealthy {
+                queue.unhealthy = false;
+                return Some(AdapterEvent::Health { connected: false });
+            }
+            return None;
+        }
         self.events.pop_front()
     }
 
     pub fn remaining(&self) -> usize {
-        self.events.len()
+        match &self.shared {
+            Some(shared) => shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .events
+                .len(),
+            None => self.events.len(),
+        }
     }
 }
+
+impl PartialEq for AdapterEventStream {
+    fn eq(&self, other: &Self) -> bool {
+        // 共享流按内容比较；不比较内部队列句柄。
+        self.events == other.events && self.shared.is_none() && other.shared.is_none()
+    }
+}
+
+impl Eq for AdapterEventStream {}

@@ -180,6 +180,11 @@ decimal_newtype!(
     validate_non_negative
 );
 decimal_newtype!(
+    /// 原始费用资产数量，币种保存在费用事实中，非负。
+    AssetAmount,
+    validate_non_negative
+);
+decimal_newtype!(
     /// 已实现损益（计价币），允许负数。
     QuotePnl,
     validate_any
@@ -219,3 +224,16 @@ pub fn align_qty_down(qty: BaseQty, step: BaseQty) -> Result<BaseQty, AmountErro
     let aligned = units.checked_mul(step_value).ok_or(AmountError::Overflow)?;
     BaseQty::new(aligned)
 }
+
+fn validate_sell_ratio(value: Decimal) -> Result<(), AmountError> {
+    if value <= Decimal::ZERO || value > Decimal::ONE {
+        Err(AmountError::RatioOutOfRange)
+    } else {
+        Ok(())
+    }
+}
+decimal_newtype!(
+    /// 固定卖出数量比例，范围 (0, 1]，与旧利润留币比例无关。
+    SellRatio,
+    validate_sell_ratio
+);

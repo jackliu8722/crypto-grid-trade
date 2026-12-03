@@ -9,8 +9,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use exchange_api::{AdapterEvent, ExchangeAdapter, SubscriptionRequest};
-use grid_core::fees::FeeAsset;
-use grid_core::model::amount::QuoteAmount;
 use grid_core::model::event::{
     ActionKey, ActionKind, ActionOutcome, ControlCommand, EnvironmentChange, EventId,
     ExternalAction, InputEvent, Observation,
@@ -192,7 +190,8 @@ fn fill_with_settlement(
         fill.fill_key.client_order_id.clone(),
         None,
     );
-    if let Some((grid_id, round_id, order_key)) = owners.get(&fill.fill_key.client_order_id)
+    if fill.fee.is_some()
+        && let Some((grid_id, round_id, order_key)) = owners.get(&fill.fill_key.client_order_id)
         && order_key.matches(&fill_key)
     {
         let slice = SliceId::new(fill.fill_key.exchange_fill_id.clone());
@@ -240,10 +239,9 @@ fn map_stream_events(
     known: &[KnownOrder],
     run_id: &RunId,
     owners: &BTreeMap<String, (GridId, RoundId, OrderKey)>,
-) -> (Vec<InputEvent>, bool, Vec<String>) {
+) -> (Vec<InputEvent>, bool) {
     let mut inputs = Vec::new();
     let mut healthy = true;
-    let mut errors = Vec::new();
     let mut seen_fills: BTreeSet<String> = BTreeSet::new();
     let mut counter = 0u64;
     let mut next_id = || {
@@ -303,29 +301,21 @@ fn map_stream_events(
                 if !seen_fills.insert(identity) {
                     continue;
                 }
-                match record.fee {
-                    Some(actual) if actual.recovered && actual.asset == FeeAsset::Quote => {
-                        match QuoteAmount::new(actual.amount) {
-                            Ok(fee) => {
-                                let fill = FillObservation {
-                                    fill_key: record.fill_key.clone(),
-                                    qty: record.qty,
-                                    quote: record.quote,
-                                    fee,
-                                };
-                                inputs.extend(fill_with_settlement(
-                                    strategy,
-                                    run_id,
-                                    owners,
-                                    &fill,
-                                    next_id().as_str(),
-                                ));
-                            }
-                            Err(e) => errors.push(format!("invalid quote fee: {e:?}")),
-                        }
-                    }
-                    _ => errors.push("stream fill fee not recovered in quote asset".to_owned()),
-                }
+                // 三种扣费资产都如实上报；费用缺失为 None，不填零、不阻塞入账。
+                // 结算事实只在费用存在时生成（契约 H4）。
+                let fill = FillObservation {
+                    fill_key: record.fill_key.clone(),
+                    qty: record.qty,
+                    quote: record.quote,
+                    fee: record.fee.filter(|actual| actual.recovered),
+                };
+                inputs.extend(fill_with_settlement(
+                    strategy,
+                    run_id,
+                    owners,
+                    &fill,
+                    next_id().as_str(),
+                ));
             }
             AdapterEvent::Balance(_) => inputs.push(InputEvent::Environment {
                 event_id: next_id(),
@@ -334,7 +324,7 @@ fn map_stream_events(
             }),
         }
     }
-    (inputs, healthy, errors)
+    (inputs, healthy)
 }
 
 /// 从完整账户状态重建全部已知订单的查询动作，覆盖 `pending_buys`、活动买单、
@@ -752,7 +742,7 @@ pub fn recover_known_orders(
     let known = collect_known(coord.state(), strategy)?;
     let owners = sell_owners(coord.state(), strategy);
     let stream_tag = coord.allocate_event_tag();
-    let (stream_inputs, healthy, stream_errors) = map_stream_events(
+    let (stream_inputs, healthy) = map_stream_events(
         strategy,
         instrument,
         raw_events,
@@ -769,16 +759,6 @@ pub fn recover_known_orders(
             "private stream reported disconnected; recovery blocked",
         ));
     }
-    if !stream_errors.is_empty() {
-        return Ok(blocked(
-            outcome,
-            format!(
-                "private stream facts incomplete: {}",
-                stream_errors.join("; ")
-            ),
-        ));
-    }
-
     // 3) 已知订单（归并流事实后从完整状态重建，含流中出现的占位买单）并逐个查询。
     let known = collect_known(coord.state(), strategy)?;
     let (mut seen, failures) =

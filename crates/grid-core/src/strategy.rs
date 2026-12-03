@@ -3,6 +3,7 @@
 //! `decide` 接收当前状态、显式输入与显式时间，返回候选状态、领域事件及待执行动作；
 //! 不修改传入状态，不执行 IO，失败时不产生部分生效的转换。
 
+use crate::fees::{ActualFee, FeeAsset};
 use crate::model::CoreError;
 use crate::model::amount::{BaseQty, Price, align_price_up, align_qty_down};
 use crate::model::event::{
@@ -305,6 +306,7 @@ fn dispatch(
                     filled_qty: zero_qty()?,
                     fill_cumulative: zero_qty()?,
                     status_cumulative: None,
+                    base_fee_qty: None,
                 });
                 min_index = Some(min_index.map_or(idx, |m| m.min(idx)));
                 let akey = key_of(run_id, &g, &r0(), ActionKind::NewBuy);
@@ -384,7 +386,15 @@ fn dispatch(
                                             .to_owned(),
                                     ));
                                 }
-                                (cell.index, cell.price, confirmed)
+                                // 扣基础币的买入手续费从毛成交量扣除，卖单来源按净到账。
+                                let net = confirmed
+                                    .checked_sub(buy.base_fee_qty.unwrap_or(zero_qty()?))
+                                    .map_err(|_| {
+                                        CoreError::AssetAnomaly(
+                                            "base fee exceeds confirmed buy quantity".to_owned(),
+                                        )
+                                    })?;
+                                (cell.index, cell.price, net)
                             };
                             let target = prices.get(idx + 1).copied().unwrap_or(cell_price);
                             // 初次挂单价取 max(原网格目标卖价, 新鲜卖一)，向上对齐 tick；
@@ -482,7 +492,15 @@ fn dispatch(
                                     if let Some(c) = o.cumulative_qty {
                                         merge_status_cumulative(buy, c)?;
                                     }
-                                    Some(buy.filled_qty)
+                                    Some(
+                                        buy.filled_qty
+                                            .checked_sub(buy.base_fee_qty.unwrap_or(zero_qty()?))
+                                            .map_err(|_| {
+                                                CoreError::AssetAnomaly(
+                                                    "base fee exceeds residual quantity".to_owned(),
+                                                )
+                                            })?,
+                                    )
                                 } else {
                                     None
                                 };
@@ -548,12 +566,25 @@ fn dispatch(
                             &instr,
                         )?;
                         rt.seen_fills.insert(f.fill_key.clone());
+                        let base_fee = buy_base_fee(f)?;
                         for cell in rt.cells.values_mut() {
                             if let Some(buy) = &mut cell.buy
                                 && buy.key.client_order_id == f.fill_key.client_order_id
                                 && buy.key.account == f.fill_key.account
                                 && buy.key.instrument == f.fill_key.instrument
                             {
+                                if let Some(fee) = base_fee {
+                                    let accumulated = buy
+                                        .base_fee_qty
+                                        .unwrap_or(zero_qty()?)
+                                        .checked_add(fee)
+                                        .map_err(|_| {
+                                            CoreError::AssetAnomaly(
+                                                "base fee accumulation overflow".to_owned(),
+                                            )
+                                        })?;
+                                    buy.base_fee_qty = Some(accumulated);
+                                }
                                 merge_fill(buy, f.qty)?;
                             }
                         }
@@ -1297,6 +1328,7 @@ fn dispatch(
                                 filled_qty: zero_qty()?,
                                 fill_cumulative: zero_qty()?,
                                 status_cumulative: None,
+                                base_fee_qty: None,
                             });
                         } else {
                             let actual = order_key;
@@ -1579,6 +1611,7 @@ fn materialize_pending_buy(
             filled_qty: zero_qty()?,
             fill_cumulative: zero_qty()?,
             status_cumulative: None,
+            base_fee_qty: None,
         });
     }
     Ok(())
@@ -1926,6 +1959,20 @@ fn merge_status_cumulative(buy: &mut CellBuy, c: BaseQty) -> Result<(), CoreErro
 }
 
 /// 逐笔成交累计；超过计划量必须报资产异常，不得静默截断。
+/// 契约 H2：买入手续费扣基础币时取出费用数量；其它扣费资产不改变基础币到账。
+fn buy_base_fee(f: &crate::model::order::FillObservation) -> Result<Option<BaseQty>, CoreError> {
+    match &f.fee {
+        Some(ActualFee {
+            asset: FeeAsset::Base,
+            amount,
+            ..
+        }) => Ok(Some(BaseQty::new(*amount).map_err(|_| {
+            CoreError::AssetAnomaly("base fee is not a valid quantity".to_owned())
+        })?)),
+        _ => Ok(None),
+    }
+}
+
 fn merge_fill(buy: &mut CellBuy, q: BaseQty) -> Result<(), CoreError> {
     let sum = buy.fill_cumulative.checked_add(q)?;
     if sum > buy.planned_qty {

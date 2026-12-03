@@ -1,4 +1,364 @@
-# 第二阶段「可靠运行」验收与实际验证记录
+# 阶段 2 数据目录初始化收敛验证（2026-12-03）
+
+基线 `beee016`，分支 `feat/phase1-simplified`，开始时工作区干净。用户明确数据目录启动时提供，可为进程当前目录，无权限直接报错；取消待确认的额外边界参数方案。本记录补齐二次复核剩余的外层目录权限兼容问题，下方原“待确认”记录保留为历史事实。
+
+## 实现与回归
+
+- `create_state_root` 简化为创建传入数据目录并同步该目录，不再枚举和同步外部祖先；现有初始化参数、相对路径和缺失多级目录创建行为保持。
+- 以数据目录为范围，创建、读写、同步失败仍直接返回；内部交易所、账户目录同步、失败重试、独占锁、私有文件权限及原子保存保持。外层路径及数据目录在其父目录中的目录项不在本程序的断电持久性保证内，见技术设计 §10、计划 §7。
+- 原四项祖先同步单元测试依据新确认的行为调整为：只同步传入目录、同步失败返回、失败后重试确认、既有目录不额外同步外层路径。修改后先执行旧生产代码，观察四项预期失败，再简化实现并通过；没有删除账户目录自身/父目录同步失败后的重试断言。
+- 新增真实权限测试 `initialization_accepts_a_search_only_external_parent`：外层目录 `0111`、数据目录可读写，旧实现先因 `Permission denied` 失败，修复后初始化、加载及重开成功。另覆盖数据目录不可写时直接返回 IO 错误；特权测试用户可能绕过 Unix mode bits，测试按实际写入能力判断。
+- 新增子进程测试 `initialization_uses_the_child_process_working_directory_for_relative_paths`，分别使用 `.` 和 `relative/data` 初始化、加载、重开，并检查正式状态文件位置；不修改并行测试进程的当前目录。
+
+## 实际验证
+
+最终代码修改后执行以下命令，全部退出 0：
+
+| 命令 | 观察结果 |
+| --- | --- |
+| `cargo test -p grid-store --locked --offline` | **67 passed / 0 failed**，含状态文件 19 项、目录等单元 7 项、原子保存 3 项及旧存储测试 |
+| `cargo fmt --all -- --check` | 无格式差异 |
+| `cargo test --workspace --locked --offline` | **490 passed / 0 failed / 0 ignored / 0 filtered**，含全部测试目标和 doc-tests |
+| `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` | 无 warning/error |
+| `cargo build --workspace --locked --offline` | 构建完成 |
+| `cargo +1.89.0 check --workspace --all-targets --locked --offline` | MSRV 全目标检查完成 |
+| `git diff --check`、本次文档相对链接核查 | 无空白诊断，链接目标存在 |
+
+独立只读审查重新读取差异、存储调用方、初始化/打开/保存及目录辅助函数，独立运行 `cargo test -p grid-store --locked`，67 项通过，结论为 `No issues found in the inspected scope.` 主代理另审查最终差异；未新增公共接口、配置、依赖或存储格式，`AGENTS.md` 未修改。无真实断电、跨平台文件系统或远端 CI 结论，无真实账户、Testnet、推送、PR、合并和部署。
+
+---
+
+# 阶段 2 二次复核修复验证（2026-12-03）
+
+基线 `2564d87`，分支 `feat/phase1-simplified`，开始时工作区干净。用户要求修复二次复核发现的五项问题；本轮完成其中四项，祖先目录权限兼容涉及持久化边界契约，已提出选择、尚未收到答复。不得把下方历史审查结论当作当前五项全部完成。
+
+## 本轮修复与回归
+
+| 问题 | 实现与实际证据 |
+| --- | --- |
+| 持久化成交来源绕过入站验证 | 核心在状态关系检查前复验每笔订单：原委托量、最终累计上界、Filled 数量一致性，以及复用 `merge_fill` 检查身份、费用、成交数量并拒绝持久化重复成交。`persisted_order_facts_must_be_valid_before_they_can_fund_new_actions` 覆盖正常待卖状态单字段损坏、外来成交、重复成交及最终数量越界；`restart_rejects_buy_fills_exceeding_original_order_before_trading` 覆盖保存、重开拒绝和锁释放。两项先失败后通过 |
+| 后排序策略基础配置未被账户预检阻断 | 核心导出已有 `validate_polling_config`，运行时在任何请求前复用。`account_preflight_rejects_each_invalid_static_config_before_any_request` 对零初始买单数、零单格金额、零预算逐一验证 `InvalidState`、零 Adapter 调用及重开屏障；先失败后通过 |
+| 固定目标不合法误挡实际卖价合法的返买 | `try_buy` 使用与实际卖单一致的 `ceil(max(target, best_ask))`。`changed_tick_rebuy_checks_the_aligned_actual_sell_price` 验证 930 返买、940.02 卖价、940 固定目标和网格不变；`rebuy_sell_notional_uses_the_current_ask_instead_of_raw_target` 覆盖卖一抬高使名义金额合法。两项先失败后通过 |
+| 账户目录失败残留重试漏刷父目录 | 初始化落盘标记后同时确认账户、交易所与根目录；私有同步回调贯通目录创建，生产调用仍为真实 `sync_dir`。既有空账户目录测试先因未确认交易所目录失败，修复后通过；另对创建账户目录时同步自身和父目录失败逐一注入，确认残留为空、重试成功且全部必要目录已同步 |
+
+## 实际验证
+
+最终代码修改后执行以下命令，全部退出 0：
+
+| 命令 | 观察结果 |
+| --- | --- |
+| `cargo fmt --all -- --check` | 无格式差异 |
+| `cargo test --workspace --locked --offline` | **487 passed / 0 failed / 0 ignored / 0 filtered**，含全部测试目标和 doc-tests |
+| `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` | 无 warning/error |
+| `cargo build --workspace --locked --offline` | 构建完成 |
+| `cargo +1.89.0 check --workspace --all-targets --locked --offline` | MSRV 全目标检查完成 |
+| `git diff --check` | 无空白诊断 |
+
+新增七项测试（核心三项、执行/重启两项、目录单元两项）。核心和运行时 54 项聚焦测试通过，相关修复获独立只读审查；目录重试修复已由主代理检查差异和故障回归，独立存储审查任务因工具后端错误未执行，不能称其已独立复核。
+
+## 未完成项与边界
+
+祖先权限回归仍存在。当前 `initialize(root, …)` 不携带“哪些祖先由部署持久化”的信息；遇到仅可遍历祖先就停止同步，会漏掉上次失败留下的目录，不能以此修复。待用户确认引入明确持久化边界的初始化接口，或保留严格同步并明确权限约束；未增加该接口、未改目录权限、未忽略任何同步错误。
+
+JSON、schema、依赖及锁文件未改；仅增加纯配置校验导出和私有同步回调，旧目录创建工具的生产行为不变。无真实断电、跨平台文件系统验证，无真实账户、Testnet、推送、PR、合并、部署或远端 CI 结论。进度仅在开发规划维护，`AGENTS.md` 未修改。
+
+---
+
+# 阶段 2 整体审查修复验证（2026-12-03）
+
+基线 `6a55247`，分支 `feat/phase1-simplified`，开始时工作区干净。用户在整体只读审查后要求修复五项问题；本记录只描述本轮实际观察，下面原验收及旧版记录保留历史事实。实施依据为阶段 2 计划 §5，开发进度只维护在开发规划，未修改 `AGENTS.md`。
+
+## 修复与回归证据
+
+| 问题 | 修复与可复现证据 |
+| --- | --- |
+| 状态语义损坏造成同格重复买入 | `validate_polling_state` 在恢复前核对固定网格、阶段、方向、目标格、唯一占用、批次原始买入与历史卖出事实；禁止待卖阶段隐藏活动卖单、伪造批次完成及降低累计已卖缓存。`polling_plan` 中 `inconsistent_persisted_cell_ownership_is_rejected_before_new_orders`、`awaiting_sell_cannot_hide_an_active_sell_or_a_false_completed_batch`、`persisted_sold_quantity_must_cover_terminal_sell_facts_before_replacement` 均先见预期断言失败，修复后通过 |
+| 内部归属损坏未阻断账户 | `PollingRuntime::open/from_store` 先校验整个账户，`run_once` 在首个请求前检查全部策略配置和来源，失败返回结构化 `ExecutionError::InvalidState` 并保留屏障。`restart_rejects_semantically_corrupt_state_and_releases_its_locks`、`account_preflight_checks_later_strategy_before_any_earlier_pair_request` 先失败后通过；分别验证坏状态拒绝、锁释放和零请求。原来源损坏测试改为断言更早拒绝，未放宽资产断言 |
+| 规则收紧阻断停止 | 仅首次无订单启动做全网格静态校验；运行期当前规则检查对应新动作，不阻断旧订单事实与停止撤单。`changed_rules_keep_known_facts_and_wait_for_legal_new_actions`、`changed_exchange_rules_do_not_block_stop_cancels_or_terminal_fact_saves` 先因 RuleViolation 失败后通过，覆盖最小数量、最小名义金额及价格步长变化，确认有 DELETE、成交落盘、重开仍 Stopped、新单零提交 |
+| 多级数据根目录刷盘遗漏 | `create_state_root` 逐级创建并同步目录与父目录；既有祖先也同步，补齐失败或中断留下的路径。状态根单元回归先失败后通过，覆盖逐级顺序、每个同步点失败立即返回、失败后重试和完整既有路径；集成验证多级初始化/重开及已有内容权限保留 |
+| 卖单追价提前计时 | 接受回执保存确认时间；Prepared/Unknown 首次查到活动订单时保守计时，后续不重置。`polling_listing_time` 两项先失败后通过，验证规划到确认延迟 4 秒、实际挂单 56 秒不撤/满 60 秒才撤、落盘重开及原 ID/价格/数量不变 |
+
+## 本轮实际执行结果
+
+新增回归分别观察到预期失败后再实现修复。最终全量命令在所有代码修复后重新执行，全部退出 0：
+
+| 命令 | 观察结果 |
+| --- | --- |
+| `cargo fmt --all -- --check` | 无格式差异 |
+| `cargo test --workspace --locked --offline` | **480 passed / 0 failed / 0 ignored / 0 filtered**，含所有测试目标及 doc-tests |
+| `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` | 无 warning/error |
+| `cargo build --workspace --locked --offline` | 构建完成 |
+| `cargo +1.89.0 check --workspace --all-targets --locked --offline` | MSRV 检查完成 |
+| `git diff --check`、新增测试文件独立空白检查 | 无空白错误 |
+
+最终新增 15 项回归；核心规划 24 项，新版运行时 54 项（查询 15、计时 2、执行/重启 25、停止 12），新版存储状态/原子保存 19 项及根目录单元测试 4 项。全量 480 项同时包含兼容保留的旧路径，不把全部测试称为新版运行时测试。
+
+独立规格与代码质量审查重新核对当前差异，确认正常拒单历史、终态待费用、卖单替换、原格返买、停止、普通重启和请求失败隔离回归兼容；复核发现的累计已卖缓存、目录同步失败后重试缺口均加入失败回归并修复。最终审查范围内未发现剩余高置信高/中问题。
+
+JSON 字段、schema 版本、已有订单 ID/参数、固定网格和未知请求保守保留语义未变。公共 Rust API 新增 `validate_polling_state` 和 `ExecutionError::InvalidState`；仓库内调用方已检查并通过全目标编译。配置/持久化语义不一致现在阻断账户；普通 Adapter 请求错误仍按交易对隔离。
+
+目录同步为本机真实文件 IO 配合确定性故障注入，未做真实断电、跨平台文件系统实验。未接入真实账户、Testnet、生产 CLI 或部署；无推送、PR、合并和远端 CI 结论。阶段 3 仍待实施。
+
+---
+
+# 新版阶段 2 整体验收（Task 6）
+
+日期：2026-12-03。依据[新版阶段 2 计划](superpowers/plans/2026-12-01-phase2-reliable-runtime.md) Task 6 及完成判据。代码基线 `487ce7d`（已包含 Task 1–5），分支 `feat/phase1-simplified`，沿用指定 worktree；开始时工作区干净。本轮只更新本记录、计划和 AGENTS 索引，无生产代码、测试、依赖或存储格式变更；验证与差异审查完成后按用户要求创建本地提交。
+
+**Confirmed：新版阶段 2 Task 1–6 本地验收完成。** 验收对象是账户单 JSON、REST 事实收集、先持久化再执行、未知订单保留及同一轮询入口的运行/重启/停止。下方 Task 1–5 分项和旧事件账本记录保留为各自历史证据；旧账本测试通过不作为新版 JSON 已验证的依据。
+
+## 完成判据与可复现证据
+
+以下路径均为当前仓库实际测试，全部在本轮 workspace 命令中执行。新版运行时聚焦 **49 项**（15 查询 + 23 执行/重启 + 11 停止），新版 JSON 存储 **17 项**（14 状态文件 + 3 原子保存）。它们属于全 workspace 465 项的一部分，不能把全部 465 项都称为新版运行时测试。
+
+| 完成判据 / 范围 | 当前证据与结果 |
+| --- | --- |
+| 正常循环，先保存再请求 | `crates/grid-runtime/tests/polling_restart.rs::saves_all_intents_before_first_post_and_each_receipt_before_next_post` 在真实 JSON 上检查首笔 POST 前全部意图及第二笔 POST 前第一笔回执；`intent_save_failure_sends_no_post_or_delete_and_blocks_reuse`、`cancellation_intent_save_failure_sends_no_delete` 验证保存失败零交易请求 |
+| 唯一盘口与统一缺口 A22/A23 | 同文件 `multiple_terminal_buys_submit_only_one_total_deficit_after_all_queries` 验证全部查询先于提交、多买终结只算一次缺口、卖单先于买单且仅一次盘口；`polling_cycle.rs::collects_before_planning_uses_one_book_and_never_submits_or_installs_intents` 验证查询段只读 |
+| 同一入口正常重启 A14 | `polling_restart.rs::ordinary_restart_retains_valid_old_buys_sells_batches_and_fixed_grid`、`downtime_terminal_orders_prepare_only_missing_successors_once_across_restarts` 验证固定网格、旧单和批次保留，停机成交只补缺失动作，再次重启不重复；保存、发送及回执窗口由同文件相应用例覆盖 |
+| 停止与重启 A15 | `polling_stop.rs::stop_is_durable_before_cancel_and_only_verified_terminal_facts_complete_it`、`restart_immediately_after_stop_marker_continues_cancelling_original_orders`、`cancelled_stop_cycle_has_durable_marker_and_cancel_intents_before_first_delete` 验证停止先落盘、重启续停和取消屏障；`buy_fill_during_stop_is_saved_without_sell_or_replenishment`、`sell_cancel_race_saves_final_fill_without_replacement_or_rebuy` 验证成交记账且不新增订单 |
+| 未知身份 A13 的安全部分 | `polling_restart.rs::repeated_not_found_keeps_original_unknown_until_a_later_found_fact` 验证两轮 NotFound 后第三轮 Found + 完整成交认领，期间无重发；`polling_stop.rs::unknown_submit_not_found_keeps_stop_pending_until_claimed_and_cancelled` 验证停止仍保留身份、查到活动单继续撤。自动同 ID 重试保持关闭，完整协议边界沿用 Task 4 |
+| 多交易对失败隔离 A16 | `polling_cycle.rs::timeout_isolated_and_not_due_pair_does_not_sleep_before_other_pair` 验证 A 超时/未到期不阻塞 B；`polling_stop.rs::query_error_keeps_stopping_and_other_pair_still_places_orders` 验证另一对实际执行。持久化错误按账户屏障停止后续交易，不与单对查询失败混同 |
+| 预算与净来源 A17 | `polling_restart.rs::budget_exhaustion_still_executes_sell_from_actual_batch_and_only_one_reserved_buy`、`corrupted_batch_source_is_not_allowed_to_fund_a_sell` 验证预算不足不阻断来源合法卖单、未知占用只计一次、来源损坏拒绝；`crates/grid-core/tests/polling_grid.rs::budget_counts_full_order_or_whole_batch_once_and_never_net_cost` 和 `sell_ratio_and_exact_retained_dust_split` 验证整批成本与卖量/留币/尾差守恒；缺费用、乱序/重复成交和卖单替换余量由现有 polling 测试覆盖 |
+| 文件完整性与原子保存 | `crates/grid-store/tests/atomic_save.rs::every_interruption_keeps_one_complete_state_and_blocks_further_saves_until_reopen` 逐一注入临时写、刷盘、rename 前后和目录同步失败，重开只得完整旧/新状态；其余用例验证连续替换与真实临时写失败。`state_file.rs` 验证身份/版本/字段/损坏/缺失、锁、权限和临时文件不提升 |
+| 新旧存储隔离 | `state_file.rs::legacy_nonempty_account_directory_and_unconfirmed_tmp_are_not_initialized` 验证旧 snapshot 和 `spot/journal` 保留并拒绝初始化；`rejected_legacy_initialization_preserves_existing_directory_permissions` 验证拒绝前不改旧目录权限；代码核查 `StateFile::open` 的目录检查先于加载，不调用旧账本读取/迁移 |
+| 本地验证与授权边界 | 下表全部命令退出 0；无真实凭证、账户数据、Testnet、生产访问、推送、PR、合并或部署。当前仓库未发现 `.github/workflows`，没有远端 CI 结果 |
+
+## 新运行路径核查与阶段 3 清理清单
+
+**Confirmed：** 重新读取 `grid-runtime::{executor,poller}`、`grid-core::polling::{model,plan,sizing}`、`exchange-api::polling`、`grid-store::state_file` 及其导出和调用方。调用链为 `PollingRuntime::run_once` → `Poller::poll_pair` → 完整 REST 查询 / `plan_cycle` → `StateFile::save` → 顺序撤单/卖单/买单 → 逐笔保存；普通重启只重新打开 `StateFile` 后调用同一入口，停止先 `request_stop` 保存意图再继续 `run_once`。
+
+新运行时实际调用 Adapter 的 `open_orders`、`query_order`、`order_fills`、`instrument_rules`、`best_book`、`capabilities`、`place_maker`、`cancel_order`；没有调用 `subscribe`、`estimate_fees`、旧动态 `validate_order`、`Coordinator`、`TaskRunner` 或 `recover_known_orders`。没有事件回放或恢复线程参与。结论来自调用链和导出核查，非仅依据全仓术语搜索。
+
+`state_file` 仍复用 `layout` 的锁/权限工具，以及 `snapshot::sync_dir` 的目录刷盘函数；该函数只执行目录 `File::open(...).sync_all()`，并未读取/写入旧快照或回放事件。阶段 3 删除旧文件时需保留或迁移这些有效工具，不能直接整文件删除造成悬空调用。
+
+以下旧实现目前仍编译、导出并受旧测试覆盖，**尚未删除**；清理属于[阶段 3 Task 6](superpowers/plans/2026-12-02-phase3-binance-adapter.md)，本次不提前实施：
+
+| 旧入口 / 模块 | 切换后的处理边界 |
+| --- | --- |
+| `grid-runtime/src/{coordinator,tasks,recovery,persist}.rs` 及 `lib.rs` 中 `Coordinator` / `TaskRunner` / `recover_known_orders` / 事件持久化导出 | 切换全部调用方后删除旧协调、事件和独立恢复；保留有效安全断言并迁入新版测试 |
+| `grid-store/src/{journal,record,segments,checksum,ledger,snapshot}.rs` 及旧导出 | 删除旧日志/快照实现前迁移 `sync_dir`、锁与权限等仍被新状态文件依赖的工具；不删除用户磁盘数据，不隐式迁移 |
+| `adapter-binance/src/streams.rs`、流测试与 `exchange-api` 中订阅/共享事件流/估费接口 | 接通新版 REST 并切换消费者后清理；当前 trait 和测试 Mock 仍包含旧方法不等同于新版运行时调用它们 |
+| `grid-core` 的旧事件策略、资金/风险/费用/结算路径及相关导出/测试 | 检查实际调用方，保留新版使用的金额、规则及原始费用转换所需类型；按阶段 3 计划逐项清理，不能机械删除同名模块 |
+
+## 本轮实际执行
+
+全部 Cargo 命令使用 `--locked --offline`，依赖已缓存；MSRV 使用独立临时构建目录，复用已有缓存。
+
+| 命令 | 观察结果 |
+| --- | --- |
+| `cargo fmt --all -- --check` | 退出 0，无格式差异 |
+| `cargo test --workspace --locked --offline` | 退出 0，**465 passed / 0 failed / 0 ignored / 0 filtered**，全部测试目标及 doc-tests 完成 |
+| `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` | 退出 0，无 warning/error |
+| `cargo build --workspace --locked --offline` | 退出 0，构建完成 |
+| `cargo +1.89.0 check --workspace --all-targets --locked --offline --target-dir <临时构建目录>` | 退出 0，MSRV 检查完成 |
+| `git diff --check`、本次文档相对链接核查、最终暂存差异检查 | 无空白诊断，链接目标存在，范围仅阶段验收文档和索引 |
+
+## 验收结论与交接边界
+
+独立只读审查重新核对本轮三个文档、关键源码和测试断言，并汇总本轮 workspace 日志；结论：`No issues found in the inspected scope.` 审查者执行 `git diff --check` 退出 0，没有独立重跑 Cargo；上表 Cargo 结果来自本轮主代理实际执行。
+
+新版阶段 2 完成判据均有当前代码和本轮测试证据，可进入阶段 3。**A13 自动同 ID 重试未启用**：当前 Adapter 不能证明未知请求未提交且无成交，NotFound 或空成交页不充当证明。未知结果保守保留可能需要后续事实或人工处理，不能将安全保留称为自动重试验收通过。
+
+预算为每策略上限，不是账户共享余额预占；账户可用余额和真实交易所行为未由本轮内存 Adapter 证明。原子保存和崩溃窗口为真实临时文件 IO 配合确定性故障/取消模拟，未做真实断电、强杀或跨平台文件系统实验。
+
+本轮本地验收不代表新版 Binance SDK/HTTP 接入、生产 CLI、状态/日志/控制协议、旧代码清理或全部 A01–A23 整体验收已完成；这些仍在阶段 3。workspace 中旧 Binance 本地模拟测试继续通过，不能替代新版 SDK→轮询→JSON 的闭环证据。没有真实账户操作或远端检查结论。
+
+---
+
+# 新版阶段 2 Task 5 验证记录
+
+日期：2026-12-03。依据新版阶段 2 计划 Task 5、需求 §9 / A14–A16、技术设计 §6 / §10。基线 `3ffe242`，分支 `feat/phase1-simplified`，沿用指定 worktree；开始时工作区干净。实施与验证期间未暂存或提交，后续按用户要求创建本地提交；无推送、PR、合并、部署、Testnet 或真实账户操作。下方 Task 1–4 与旧事件账本记录均为历史证据。
+
+## 实现与兼容边界
+
+- `PollingRuntime::request_stop` 先原子保存现有 `stopped` 标记，再由同一 `run_once` 查询、撤单和保存每笔回执。不增加独立停止/恢复循环，不调用旧事件入口。
+- `StrategyStatus` 从停止意图、完整订单事实及执行屏障派生 `Running` / `Stopping` / `Stopped`；不添加 JSON 字段、版本迁移或依赖。已有 `stopped` 字段表示禁止新单的意图，不能仅凭它报告停止完成。
+- 停止策略不生成新买、新卖、替换或返买；完整成交仍进入原订单和批次。全部订单终态、成交/费用完整、无待核实请求且保存成功后才报告 `Stopped`。已保存的完整事实在重开后继续证明停止进度，已停止策略不自动挂单。
+- 撤单 ACK 保持待核实；Unknown / Prepared 的原 ID、参数与预算占位不因停止或 NotFound 消失。未知下单仍不自动重试，沿用 Task 4 的保守边界。
+- 保存失败或执行 future 被取消后禁止继续交易，必须重开实际文件。查询失败只影响当前交易对；其他交易对继续轮询。`request_stop` 成功只说明意图已保存，调用方须继续 `run_once` 并查询进度。
+- Task 5 的最小实现点位于执行器：只读 poller 和纯规划器已有停止时仅撤单/记账行为，无须修改其算法。技术设计 §10 已补充现有字段的派生状态语义。
+
+## 聚焦证据
+
+新增 `polling_stop` 11 项；`polling_restart` 新增 2 项，现共 23 项（其中一项分别验证停机买入成交和卖出成交）。均使用临时目录真实文件 IO、内存 Adapter、注入业务时间和暂停的 Tokio 时间，无真实 sleep。
+
+| 范围 | 实际证据 |
+| --- | --- |
+| 停止先落盘 | 请求停止后读取正式 JSON；首笔 DELETE 等待中读取 JSON，确认停止标记及全部撤单意图已保存；取消 future 后禁止复用，重开继续撤原单 |
+| 停止完成边界 | 撤单 ACK 后仍为 Stopping；下一轮终态及完整成交保存后才为 Stopped；正式 JSON 等于内存状态，重开仍保持停止 |
+| 成交竞态 | 停止中买入成交创建真实来源批次但不下卖单/补买；撤卖单竞态成交更新实际卖量，不替换、不返买 |
+| 未知与缺费用 | Unknown / Prepared 连续 NotFound 保留全部原订单；后续查到活动单继续撤；终态缺费用跨重启保持 Stopping，补齐后只合并一次成交 |
+| 失败与隔离 | 停止标记保存失败无任何请求；最终事实保存失败不能报告 Stopped，重开继续 Stopping；停止交易对请求失败时另一对仍执行买单 |
+| 普通重启 A14 | 有效旧买卖单、固定网格、批次和序号保持；停机成交仅补缺失卖单/向下补买或原格返买，再次重启不重复生成 |
+| 已停止重启 A15 | 已停止策略不自动挂单；空策略停止请求幂等，未知策略返回错误且不阻塞合法停止 |
+
+先运行新停止测试，观察缺失 `StrategyStatus` / `request_stop` / `strategy_status` 的编译失败，再补最小实现。普通重启用例直接验证已有同一入口的行为，没有为其新增生产算法。独立只读审查追读执行器、poller、规划器、事实完整性和原子保存路径，并独立执行 34 项聚焦测试：`No issues found in the inspected scope.`
+
+## 实际验证
+
+以下命令实际执行成功；依赖已缓存，Cargo 除独立审查的聚焦命令外使用 `--locked --offline`。
+
+| 命令 | 观察结果 |
+| --- | --- |
+| `cargo test -p grid-runtime --test polling_stop --test polling_restart --locked` | **11 + 23 = 34 passed / 0 failed**；独立审查实际执行 |
+| `cargo test --workspace --locked --offline` | **465 passed / 0 failed / 0 ignored**；包含全部测试目标和 doc-tests |
+| `cargo fmt --all -- --check` | 无格式差异 |
+| `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` | 无 warning/error |
+| `cargo build --workspace --locked --offline` | 构建完成 |
+| `cargo +1.89.0 check --workspace --all-targets --locked --offline --target-dir <临时构建目录>` | MSRV 检查完成 |
+| `git diff --check`；新增停止测试另做 `git diff --no-index --check /dev/null <文件>` | 无空白诊断（no-index 因新增文件差异返回 1） |
+
+Task 5 完成；Task 6 的整阶段证据汇总和完成判据仍待执行，本记录不等同于阶段 2 整体验收。故障窗口由可控保存失败和 future 取消构造，不等同于真实强杀或断电实验；没有远端 CI 结果。
+
+---
+
+# 新版阶段 2 Task 3–4 验证记录
+
+日期：2026-12-03。依据需求 1.0、技术设计 §6/§8/§10 和新版阶段 2 计划 Task 3–4。以下 Task 2、Task 1 记录为各自实施时的历史结果。
+
+## 对象与实现边界
+
+- Git 基线 `9247f4d`、分支 `feat/phase1-simplified`，沿用指定 worktree；保留阶段 1、Task 1–2 全部未提交改动。未暂存、提交、推送、创建 PR、合并或部署。
+- 新增 `grid-runtime::executor::PollingRuntime`，独占账户状态文件与内存；打开、读取和保存经 `spawn_blocking` 执行，不在异步路径直接刷盘。每对完整查询/规划/保存/执行后再处理下一对；查询失败仍隔离，持久化错误则阻断账户后续交易。
+- 本轮全部新 ID、固定价格/数量、网格与批次关系以及撤单标记先保存，再按撤单、卖单、买单顺序执行。提交只复用本轮盘口，不再调用旧动态校验、估费或私有流；显式正值 `book_max_age_ms` 控制每笔提交时快照有效性，无新增默认值。
+- 每笔确认、明确拒绝或未知回执分别保存。订单兼容增加可选 `last_receipt`，旧 JSON 缺失该字段时可读为 None，无版本迁移；撤单确认数量被后续查询严格核对，不把 ACK 当费用完整证明。
+- 保存失败后不回滚已发生请求或前序回执，禁止继续提交；运行 future 被取消后同样要求重开实际文件核实。Prepared/Unknown 重启先查原 ID，NotFound 不释放、不生成另一 ID、不自动重发。
+- 来源校验核对原买单完整成交、费用、净到账和实际金额，以及比例分配守恒；历史卖量只定一次，不使用当前数量步长重算。实际新动作按当前交易规则检查；预算不足不阻断合法来源卖单。
+- Task 4 已完成协议核验与保守处置：`Prepared`/`Unknown` 先查原 ID；多轮 `NotFound` 持续保留原 ID、占位和预算；后续 `Found` 才认领。由于 Binance 官方事实不足以证明“未提交且无成交”，本阶段不启用自动同 ID 重试，不自定义轮数阈值。Task 5 的完整 Stopping/Stopped 装配仍未完成。本轮不连接真实账户、不运行 Testnet，也不提供生产 CLI 或部署。
+
+## 聚焦验证与证据强度
+
+`polling_cycle` 15 项保留通过；`polling_restart` 现为 21 项，模型兼容测试新增 1 项。测试使用临时目录真实状态文件与内存 Adapter；业务时间注入，Tokio 时间暂停，不以真实 sleep 等待。
+
+| 范围 | 实际证据 |
+| --- | --- |
+| 先保存再请求 | 第一笔 POST 的测试回调读取真实 JSON，确认全部意图及参数已在盘；第二笔回调确认前笔 Open 已保存；意图保存失败分别断言零 POST 和零 DELETE |
+| 固定动作与唯一盘口 | 多买单同轮终结生成两卖两买，只计算一次总缺口；全部查询早于第一笔 POST，卖单先于买单，仅一次盘口 |
+| 已发生结果不回滚 | 前笔接受、后笔未知仍保留前笔 Open 和后笔 Unknown；回执保存失败后无后续 POST，内存保留观察到的接受事实，磁盘原意图待重开核实 |
+| 请求错误 | 下单超时、未知错误和错误身份回执保存为 Unknown，原 ID/参数保留；maker 明确拒绝本轮不重试，后轮买价保持原格、卖价使用新盘口但目标/计划量不变 |
+| 撤旧与剩余量 | 撤单 ACK 不触发同轮替换；下一轮终态和费用完整后只挂剩余计划量；未知撤单后查明仍活动可再撤原单；已确认累计量冲突报异常、不多卖 |
+| 来源与规则 | 预算满仍挂合法卖单、未知买单只占一次；虚增来源或挪用留币的批次被拒绝；交易所步长细化保留合法历史固定卖量 |
+| 重启窗口 | 保存失败前零交易；已保存未发送从原 ID 查询；接受但回执未保存仍从原意图查询；部分动作完成后保留前序回执；运行 future 在 POST 待回执时被取消后禁止复用，重开不重复提交 |
+| 未知结果 A13 | 连续两轮 `NotFound` 仍保留原 `client_order_id`、占位和预算；第三轮 `Found` + 完整成交页认领为真实终态；没有可证明未提交事实前不自动同 ID 重试 |
+| 存储兼容 | `last_receipt` 往返不丢失；删除该新增字段的旧订单 JSON 仍能读取，身份保持 |
+
+崩溃窗口采用保存失败、预先保存中间状态、测试回调和取消 future 确定性构造，不等同于真实进程强杀、断电或硬件故障实验。存储原子性基础证据见 Task 1。A13 本轮覆盖未知身份保留、防重复以及后续 Found 认领；A14 覆盖普通重开续查；A17 覆盖已验证来源和预算；A22/A23 补齐查询至实际模拟提交的顺序与唯一快照。不能据此声称完整阶段 2 或所有场景均已验收。
+
+实施先运行新测试观察缺少 executor/配置字段导致编译失败，再实现。补充回归分别先复现批次来源损坏、未知撤单卡住、撤单确认累计被降级，以及历史卖量随当前步长重算误拒；最小修复后通过。独立只读审查发现的撤单数量和步长兼容问题均已关闭，检查范围无未解决高/中问题。
+
+## 最终验证
+
+下列最终命令实际执行、退出码均为 0。依赖已缓存，Cargo 使用 `--locked --offline`。首次整仓 Clippy 报 `collapsible_if`，等价合并条件后重跑通过，不将首次失败算作通过。
+
+| 命令 | 观察结果 |
+| --- | --- |
+| `cargo test -p grid-runtime --test polling_restart --locked --offline` | **21 passed / 0 failed** |
+| `cargo test -p grid-runtime --test polling_cycle --test polling_restart --locked --offline` | **15 + 21 = 36 passed / 0 failed** |
+| `cargo test --workspace --locked --offline` | **452 passed / 0 failed / 0 ignored / 0 filtered**；全部 workspace 目标及 doc-tests 完成 |
+| `cargo fmt --all -- --check` | 无格式差异 |
+| `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` | 无 warning/error |
+| `cargo build --workspace --locked --offline` | 构建完成 |
+| `cargo +1.89.0 check --workspace --all-targets --locked --offline --target-dir <临时构建目录>` | MSRV 检查完成 |
+| `git diff --check`；全部 19 个未跟踪文件分别 no-index 空白检查 | 无空白诊断 |
+| 更新文档中的相对链接、生产新增文件 panic/unwrap/expect/lint 抑制扫描 | 链接目标存在，无所列生产模式 |
+
+本 Task 没有新增依赖或改动 Cargo.lock；Tokio 时间 feature 来自 Task 2。实现规模约 350 行执行器，配套 21 项涉及真实文件保存和崩溃窗口的测试；因资金与恢复边界跨层，超过普通小修改的行数建议，未混入独立功能。Task 3、Task 4 完成；Task 5 的完整停止装配仍待实施。
+
+---
+
+# 新版阶段 2 Task 2 验证记录
+
+日期：2026-12-03。依据需求 1.0、技术设计 §6 和新版阶段 2 计划 Task 2。本节只登记只读 REST 查询与候选规划，未将后续执行能力算作完成。
+
+## 对象与边界
+
+- Git 基线仍为 `9247f4d`，分支 `feat/phase1-simplified`；保留阶段 1 和 Task 1 的全部未提交成果。沿用指定 worktree，没有暂存、提交、推送、PR 或部署。
+- 新增 `grid-runtime::poller`，显式接收 `AccountState<PollingState>`、Adapter、时钟回调和各交易对配置。按稳定交易对标识顺序处理，调度键包含交易所、账户和交易对；查询失败返回结构化原因并继续其他交易对，未到期不等待。
+- 查询全部挂单，匹配本地订单身份及网格/批次关系；普通人工单忽略，同前缀孤立单及身份冲突报错。本地 Prepared/Unknown 查不到仍保留原 ID、占位和预算。
+- 对缺失活动订单及终态待补事实查询原 ID；有成交的活动订单也补成交页。从初始游标遍历至完整页，拒绝游标循环、缺页、异单成交、数量或金额不覆盖；重叠成交去重，缺费用保留 None。完整历史终态不重复查询。
+- 盘口每对每轮仅取一次，查询全部成功后调用纯规划器，返回观察及候选计划；不安装候选意图、不写盘、不发 POST/DELETE。Task 3 才验证保存先于执行、实际提交顺序和逐笔回执。Task 4 的安全同 ID 重试、Task 5 的完整停止状态装配尚未完成。
+- 每个 REST future 都有超时。时钟须与 Adapter 接收时间同基准且不回退；每对开始时读调度时间，盘口返回后重新读观察时间。周期不承诺短于顺序请求总耗时。
+- Tokio 仅增加生产 `time` 和测试 `test-util` feature，无新依赖和锁文件变更。测试全部为内存 Adapter 与暂停的 Tokio 虚拟时间，无真实账户、凭证或网络。
+
+## 聚焦证据
+
+新增 `polling_cycle` 共 15 项测试，覆盖：查询后规划、唯一盘口及只读不安装、人工单与孤立前缀、同轮多买终结只形成一个总缺口、全部分页和重叠去重、缺费用下轮补齐、请求失败丢弃候选、所有 REST 类型超时、A 失败 B 正常、未到期不阻塞、跨账户调度独立、NotFound 保留原意图、越界暂停买入、错误本地身份/配置、合法拒单历史、REST 后较晚盘口时间。
+
+A16/A18 的查询段直接覆盖；A19 的查询至规划覆盖；A22 的唯一快照及 A23 的统一缺口覆盖。首笔下单前的实际顺序及全部执行验收仍须由 Task 3 补证，本轮不声称这些场景的交易执行已经验收。
+
+先运行新测试观察缺少 poller 模块的编译失败，再实现。补充回归先分别复现历史拒单 `Ownership`、较晚盘口 `StateConflict`、跨账户错误 `NotDue`，最小修复后通过。独立只读审查发现的前两项问题已关闭，并复核最后的账户调度键变更；检查范围内无未解决高/中问题。
+
+## 实际验证
+
+以下命令实际执行并退出 0；依赖已缓存，Cargo 使用 `--locked --offline`。中途 Clippy 首次因 `nonminimal_bool` 失败，等价简化后重跑通过；不将首次失败算作通过。
+
+| 命令 | 观察结果 |
+| --- | --- |
+| `cargo test -p grid-runtime --test polling_cycle --locked --offline` | **15 passed / 0 failed** |
+| `cargo test --workspace --locked --offline` | **430 passed / 0 failed / 0 ignored / 0 filtered**，含全部 doc-tests |
+| `cargo fmt --all -- --check` | 无格式差异 |
+| `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` | 无 warning/error |
+| `cargo build --workspace --locked --offline` | 构建完成 |
+| `cargo +1.89.0 check --workspace --all-targets --locked --offline --target-dir <临时构建目录>` | MSRV 检查完成 |
+| `git diff --check`；全部未跟踪文件另逐一 `git diff --no-index --check /dev/null <文件>` | 无空白错误 |
+
+新版运行路径未调用旧私有流、事件账本、恢复入口或估费接口。新生产文件未引入 `unwrap`/`expect`/`panic!`/lint 抑制。验证记录均为本地测试，不代替后续远端 CI 或实际账户验收。
+
+Task 2 完成；下一项为 Task 3 的意图原子保存与逐笔执行。
+
+---
+
+# 新版阶段 2 Task 1 验证记录
+
+日期：2026-12-02。依据需求 1.0、技术设计 §10 和新版阶段 2 计划 Task 1。本节只证明单账户状态文件存储能力；下方旧事件账本记录为历史证据，不作为新版运行时已完成的依据。
+
+## 对象与范围
+
+- Git 基线：`9247f4d`；当前分支 `feat/phase1-simplified`，沿用用户指定的原 worktree。开始前已有阶段 1 全部未提交改动，本次保留这些改动；阶段 1 本地验收基线 398 项通过。
+- 新增 `grid-store::state_file`：账户 JSON 封装、明确初始化/打开、身份和版本检查、独占锁、最小权限、同目录原子替换。存储依赖方向未改变，没有新增依赖或锁文件变更。
+- `AccountState<T>` 用泛型保存交易对分组的完整策略负载；`grid-store` 不依赖 core。具体 `PollingState` 的内部账户/网格/订单/批次关系由后续 runtime 以领域类型反序列化并校验，本轮测试使用完整字段的模拟负载。
+- 本次没有实现阶段 2 Task 2–5 的主循环、执行器、未知结果和停止装配；未访问真实账户或用户持久化数据。没有暂存、提交、推送、PR、合并或部署。
+
+## 实际验证
+
+以下均为最终命令，退出码 0。依赖已缓存，Cargo 使用 `--locked --offline`。
+
+| 命令 | 观察结果 |
+| --- | --- |
+| `cargo test -p grid-store --test state_file --test atomic_save --locked --offline` | 14 + 3 = 17 passed / 0 failed |
+| `cargo fmt --all -- --check` | 无格式差异 |
+| `cargo test --workspace --locked --offline` | **415 passed / 0 failed / 0 ignored / 0 filtered**；全部 workspace 目标及 doc-tests 完成 |
+| `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` | 无 warning/error |
+| `cargo build --workspace --locked --offline` | 构建完成 |
+| `cargo +1.89.0 check --workspace --all-targets --locked --offline` | MSRV 检查完成 |
+| `git diff --check` | 无空白错误；新文件另逐一 no-index 检查，无诊断 |
+
+## 证据与边界
+
+| 范围 | 实际测试证据 |
+| --- | --- |
+| JSON 与归属 | 停止标记、固定网格、待处理订单和最低参照往返；未知版本、错误账户/交易所、缺封装或负载必要字段、重复交易对键和坏 JSON 被拒绝；解析错误不回显负载 |
+| 初始化与缺失 | 普通打开不创建空仓；初始化只接受空账户目录；初始化标记与非空痕迹阻止丢失状态重建；运行中 state.json 被删除后保存失败 |
+| 旧格式隔离 | 拒绝旧 snapshot、临时状态、锁文件或嵌套日志目录，保留内容；拒绝前不修改旧目录权限，无迁移或清理 |
+| 锁 | 同进程第二句柄及独立子进程不能打开已锁账户；drop 后可重开；保留锁文件；已有句柄检测锁路径删除/替换后拒绝保存 |
+| 权限和文件类型 | Unix 账户/交易所目录 0700，状态/标记/锁文件 0600；拒绝符号链接、硬链接和非普通文件，不修改链接目标 |
+| 临时文件 | 普通打开仅读取正式状态，不提升完整或残缺的未确认临时文件；下次合法保存替换临时文件 |
+| 原子替换 | 多次完整保存无先移走当前文件的窗口；真实临时路径写入失败不损坏正式文件或删除外部目录项 |
+
+确定性 `SaveFault` 分别注入临时写入中断（只写半份）、临时刷盘前、rename 前、rename 后、父目录同步前失败。前 3 类重新读取完整旧状态；后 2 类重新读取完整新状态；每次错误均禁止该句柄继续保存，必须重新打开并读取实际文件。没有返回半份正式状态。注入只会失败，不能绕过持久化步骤。
+
+上述是实际临时目录文件 IO、文件锁、sync_all 和 rename 加确定性中断的证据，不等同于真实断电/硬件故障实验。rename 后目录同步失败也不能声称新状态已持久化确认；调用方必须退出后续交易，重开核实。
+
+实施前先运行新测试，观察缺失 state_file 接口导致编译失败，再实现。边界回归另先复现“拒绝旧目录前改权限”和“状态删除后保存重建”，均最小修复后通过。独立只读审查确认本 Task 1 范围无未解决问题。
+
+## 后续
+
+Task 1 完成；下一项为 Task 2 的只读 REST 查询与单轮协调。存储报错后禁止 POST/DELETE、完整领域校验、同一主循环重启/停止以及 A13 重试协议仍是后续任务，不能因本轮 415 项通过而标记阶段 2 整体完成。
+
+---
+
+# 历史记录：旧版第二阶段「可靠运行」验收
 
 本记录只登记实际执行的本地检查与模拟验证，不代表实盘、部署或账户授权。依据：[需求 §8/§11](superpowers/specs/2026-11-30-spot-grid-requirements.md)、[技术设计 §8/§11](superpowers/specs/2026-11-30-spot-grid-technical-design.md)、[阶段 2 设计补遗](superpowers/specs/2026-12-01-phase2-reliable-runtime-design.md)、[阶段 2 计划](superpowers/plans/2026-12-01-phase2-reliable-runtime.md)。第一阶段基线见 [阶段一验证记录](phase1-validation.md)。
 

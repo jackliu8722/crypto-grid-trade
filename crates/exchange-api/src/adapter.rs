@@ -33,6 +33,13 @@ pub trait ExchangeAdapter: Send + Sync {
         request: &'a PreparedOrder,
     ) -> AdapterFuture<'a, SubmitObservation>;
 
+    /// 当前标的全部挂单。调用方只跟踪本地已知订单，不接管人工单。
+    /// 查询失败必须返回 Err，不能伪装为空列表。
+    fn open_orders<'a>(
+        &'a self,
+        instrument: &'a InstrumentId,
+    ) -> AdapterFuture<'a, Vec<OrderSnapshot>>;
+
     fn query_order<'a>(&'a self, key: &'a OrderKey) -> AdapterFuture<'a, QueryObservation>;
 
     fn cancel_order<'a>(&'a self, key: &'a OrderKey) -> AdapterFuture<'a, CancelObservation>;
