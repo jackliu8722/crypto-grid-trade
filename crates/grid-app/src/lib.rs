@@ -1,4 +1,4 @@
-//! Local configuration preparation and explicit single-account startup.
+//! Local configuration preparation and explicit account startup.
 pub mod bootstrap;
 use std::collections::BTreeSet;
 use std::fmt;

@@ -1,11 +1,11 @@
-//! Explicit single-account startup; callers own the process and polling lifecycle.
+//! Explicit account startup; callers own the process and polling lifecycle.
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use exchange_api::ExchangeAdapter;
 use grid_core::grid::generate_grid;
-use grid_core::model::ids::{StrategyId, TimestampMillis};
+use grid_core::model::ids::{AccountKey, StrategyId, TimestampMillis};
 use grid_core::model::market::MarketKind;
 use grid_core::polling::{
     OrderSequence, PollingCell, PollingState, validate_polling_config, validate_polling_grid,
@@ -15,7 +15,7 @@ use grid_runtime::poller::{PairPollingConfig, validate_account_config};
 use grid_store::layout::validate_id;
 use grid_store::state_file::{AccountIdentity, AccountState, StateFile, StateRoot};
 
-use crate::{PreparedAccount, PreparedStrategy};
+use crate::{PreparedAccount, PreparedConfig, PreparedStrategy};
 
 /// Deliberately retain no raw store/Adapter/parser errors: they may contain private data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,6 +47,89 @@ impl std::fmt::Debug for BootstrappedAccount {
     }
 }
 
+/// Validate the complete configuration and all existing accounts before any Adapter call.
+/// Account traversal is ordered by key, and returned runtimes retain their store/root locks.
+/// Initialization is atomic per account, not across accounts: a later failure can leave
+/// earlier accounts fully initialized. No trading cycle is run, even on partial failure.
+pub async fn bootstrap_accounts(
+    root: Arc<StateRoot>,
+    config: &PreparedConfig,
+    adapters: &BTreeMap<AccountKey, &dyn ExchangeAdapter>,
+    clock: impl Fn() -> TimestampMillis,
+) -> Result<BTreeMap<AccountKey, BootstrappedAccount>, BootstrapError> {
+    if config.data_dir.as_os_str().is_empty()
+        || config.accounts.is_empty()
+        || config.strategies.is_empty()
+        || adapters.len() != config.accounts.len()
+    {
+        return Err(BootstrapError::Config);
+    }
+    let mut accounts = BTreeMap::new();
+    for account in &config.accounts {
+        if account.key.exchange_id != "binance"
+            || account.request_timeout_ms == 0
+            || account.book_max_age_ms == 0
+            || crate::endpoint(&account.rest_endpoint).is_err()
+            || crate::environment_reference(&account.api_key_env, "api_key_env").is_err()
+            || crate::environment_reference(&account.api_secret_env, "api_secret_env").is_err()
+            || !adapters.contains_key(&account.key)
+            || accounts.insert(&account.key, account).is_some()
+        {
+            return Err(BootstrapError::Config);
+        }
+    }
+    let mut strategy_ids = BTreeSet::new();
+    for strategy in &config.strategies {
+        let owner = accounts
+            .get(&strategy.account)
+            .ok_or(BootstrapError::Config)?;
+        if !strategy_ids.insert(&strategy.strategy_id)
+            || strategy.polling.request_timeout_ms != owner.request_timeout_ms
+            || strategy.polling.book_max_age_ms != owner.book_max_age_ms
+            || crate::asset(&strategy.polling.instrument.base_asset, "base_asset").is_err()
+            || crate::asset(&strategy.polling.instrument.quote_asset, "quote_asset").is_err()
+            || strategy.polling.instrument.base_asset == strategy.polling.instrument.quote_asset
+            || strategy.polling.strategy.reprice_wait_ms == 0
+        {
+            return Err(BootstrapError::Config);
+        }
+    }
+    let mut prepared = BTreeMap::new();
+    for (key, account) in &accounts {
+        prepared.insert(
+            *key,
+            prepared_strategies(
+                account,
+                config.strategies.iter().filter(|s| s.account == **key),
+            )?,
+        );
+    }
+    let mut result = BTreeMap::new();
+    let mut missing = Vec::new();
+    for (key, account) in &accounts {
+        let strategies = &prepared[key];
+        if let Some(boot) = preflight_account(root.clone(), account, strategies).await? {
+            result.insert((*key).clone(), boot);
+        } else {
+            missing.push((*key, *account));
+        }
+    }
+    for (key, account) in missing {
+        if let Some(boot) = initialize_account(
+            root.clone(),
+            account,
+            &prepared[key],
+            *adapters.get(key).ok_or(BootstrapError::Config)?,
+            &clock,
+        )
+        .await?
+        {
+            result.insert(key.clone(), boot);
+        }
+    }
+    Ok(result)
+}
+
 /// Open an existing complete account, or explicitly initialize a missing/empty account.
 /// A new account with no enabled strategies is inactive (`None`); it is not persisted.
 /// This function never runs a trading cycle. Call the returned runtime's normal `run_once`.
@@ -61,6 +144,17 @@ pub async fn bootstrap_account<'a>(
     clock: impl Fn() -> TimestampMillis,
 ) -> Result<Option<BootstrappedAccount>, BootstrapError> {
     let strategies = prepared_strategies(account, strategies)?;
+    if let Some(boot) = preflight_account(root.clone(), account, &strategies).await? {
+        return Ok(Some(boot));
+    }
+    initialize_account(root, account, &strategies, adapter, clock).await
+}
+
+async fn preflight_account(
+    root: Arc<StateRoot>,
+    account: &PreparedAccount,
+    strategies: &BTreeMap<&str, &PreparedStrategy>,
+) -> Result<Option<BootstrappedAccount>, BootstrapError> {
     let identity = AccountIdentity {
         exchange_id: account.key.exchange_id.clone(),
         account_id: account.key.account_id.clone(),
@@ -87,63 +181,82 @@ pub async fn bootstrap_account<'a>(
     .map_err(|_| BootstrapError::Worker)?
     .map_err(|_| BootstrapError::State)?;
 
-    let (store, configs) = if let Some((store, state)) = existing {
-        let configs = existing_configs(&state, &strategies)?;
-        (store, configs)
-    } else {
-        let enabled: Vec<_> = strategies.values().filter(|s| s.enabled).collect();
-        if enabled.is_empty() {
-            return Ok(None);
-        }
-        let mut states = BTreeMap::new();
-        let mut configs = BTreeMap::new();
-        for prepared in enabled {
-            let rules = tokio::time::timeout(
-                Duration::from_millis(prepared.polling.request_timeout_ms),
-                adapter.instrument_rules(&prepared.polling.instrument),
-            )
-            .await
-            .map_err(|_| BootstrapError::Rules)?
-            .map_err(|_| BootstrapError::Rules)?;
-            let grid = generate_grid(&prepared.grid, &rules).map_err(|_| BootstrapError::Grid)?;
-            validate_polling_grid(&grid.prices, &prepared.polling.strategy, &rules)
-                .map_err(|_| BootstrapError::Grid)?;
-            let state = PollingState {
-                account: account.key.clone(),
-                strategy_id: StrategyId::new(&prepared.strategy_id),
-                instrument: prepared.polling.instrument.clone(),
-                config_fingerprint: prepared.polling.config_fingerprint.clone(),
-                cells: vec![PollingCell::default(); grid.prices.len() - 1],
-                prices: grid.prices,
-                stopped: false,
-                sequence: OrderSequence {
-                    prefix: prepared.client_order_prefix.clone(),
-                    next: 1,
-                },
-                initialized: false,
-                lowest_buy_index: None,
-                orders: vec![],
-                batches: vec![],
-            };
-            states.insert(prepared.strategy_id.clone(), state);
-            configs.insert(prepared.strategy_id.clone(), prepared.polling.clone());
-        }
-        let state = AccountState::new(identity.clone(), states, clock().0);
-        validate_account_config(&state, &configs).map_err(|_| BootstrapError::Config)?;
-        let store = tokio::task::spawn_blocking(move || {
-            StateFile::initialize_in_root(root, identity, &state)
-        })
-        .await
-        .map_err(|_| BootstrapError::Worker)?
-        .map_err(|_| BootstrapError::State)?;
-        (store, configs)
+    let Some((store, state)) = existing else {
+        return Ok(None);
     };
+    let configs = existing_configs(&state, strategies)?;
+    finish_account(store, configs, strategies).await.map(Some)
+}
+
+async fn initialize_account(
+    root: Arc<StateRoot>,
+    account: &PreparedAccount,
+    strategies: &BTreeMap<&str, &PreparedStrategy>,
+    adapter: &dyn ExchangeAdapter,
+    clock: impl Fn() -> TimestampMillis,
+) -> Result<Option<BootstrappedAccount>, BootstrapError> {
+    let enabled: Vec<_> = strategies.values().filter(|s| s.enabled).collect();
+    if enabled.is_empty() {
+        return Ok(None);
+    }
+    let mut states = BTreeMap::new();
+    let mut configs = BTreeMap::new();
+    for prepared in enabled {
+        let rules = tokio::time::timeout(
+            Duration::from_millis(prepared.polling.request_timeout_ms),
+            adapter.instrument_rules(&prepared.polling.instrument),
+        )
+        .await
+        .map_err(|_| BootstrapError::Rules)?
+        .map_err(|_| BootstrapError::Rules)?;
+        let grid = generate_grid(&prepared.grid, &rules).map_err(|_| BootstrapError::Grid)?;
+        validate_polling_grid(&grid.prices, &prepared.polling.strategy, &rules)
+            .map_err(|_| BootstrapError::Grid)?;
+        let state = PollingState {
+            account: account.key.clone(),
+            strategy_id: StrategyId::new(&prepared.strategy_id),
+            instrument: prepared.polling.instrument.clone(),
+            config_fingerprint: prepared.polling.config_fingerprint.clone(),
+            cells: vec![PollingCell::default(); grid.prices.len() - 1],
+            prices: grid.prices,
+            stopped: false,
+            sequence: OrderSequence {
+                prefix: prepared.client_order_prefix.clone(),
+                next: 1,
+            },
+            initialized: false,
+            lowest_buy_index: None,
+            orders: vec![],
+            batches: vec![],
+        };
+        states.insert(prepared.strategy_id.clone(), state);
+        configs.insert(prepared.strategy_id.clone(), prepared.polling.clone());
+    }
+    let identity = AccountIdentity {
+        exchange_id: account.key.exchange_id.clone(),
+        account_id: account.key.account_id.clone(),
+    };
+    let state = AccountState::new(identity.clone(), states, clock().0);
+    validate_account_config(&state, &configs).map_err(|_| BootstrapError::Config)?;
+    let store =
+        tokio::task::spawn_blocking(move || StateFile::initialize_in_root(root, identity, &state))
+            .await
+            .map_err(|_| BootstrapError::Worker)?
+            .map_err(|_| BootstrapError::State)?;
+    finish_account(store, configs, strategies).await.map(Some)
+}
+
+async fn finish_account(
+    store: StateFile,
+    configs: BTreeMap<String, PairPollingConfig>,
+    strategies: &BTreeMap<&str, &PreparedStrategy>,
+) -> Result<BootstrappedAccount, BootstrapError> {
     let runtime = PollingRuntime::from_store(store)
         .await
         .map_err(|_| BootstrapError::Runtime)?;
     // Validate the actual runtime state too, including historical sell-ratio assertions.
-    existing_configs(runtime.state(), &strategies)?;
-    for (id, prepared) in &strategies {
+    existing_configs(runtime.state(), strategies)?;
+    for (id, prepared) in strategies {
         if !prepared.enabled
             && runtime.state().strategies.contains_key(*id)
             && runtime.strategy_status(id) != Some(StrategyStatus::Stopped)
@@ -151,7 +264,7 @@ pub async fn bootstrap_account<'a>(
             return Err(BootstrapError::DisabledRequiresStop);
         }
     }
-    Ok(Some(BootstrappedAccount { runtime, configs }))
+    Ok(BootstrappedAccount { runtime, configs })
 }
 
 fn prepared_strategies<'a>(
