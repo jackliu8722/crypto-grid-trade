@@ -270,6 +270,26 @@ A13 仅验证未知请求沿原 ID 反复查询、NotFound 不重发、后续 Fo
 
 为避免临时文件正常 rename 时 `exists + metadata` 竞态，文件类型与权限使用同一份 metadata；writer 原有锁句柄校验顺序和保存屏障不变。父任务核读最终差异、RED 及全部验证日志，规格和质量审查均未发现范围内问题。最后仅调整并发测试的失败报告方式后，聚焦、fmt、clippy、MSRV 和空白检查重跑通过。未执行全仓测试或其他平台实验，未实现状态视图、CLI 或查询时间记录。
 
+## 只读状态子集：status 命令与文本视图（2026-12-04）
+
+基于 `b661a5b`，新增 `grid status --data-dir <path>` 和 `view::read_status`。仅发现 Binance 账户，使用已提交状态读取接口，再执行核心不变量及账户/策略身份、Spot、资产、唯一交易对和前缀检查；全部有效后才返回文本。缺失、损坏、旧目录或任一坏账户均静态报告 `status unavailable`，不输出半份成功结果。原 `config check` 行为保留。
+
+输出按账户、交易对和价格稳定排序，覆盖固定网格、订单目标/实际价、方向、数量、剩余量、状态和 pending 标记、未完成批次及预算占用。只显示合法身份字段，不展开原始 JSON、fingerprint、交易所订单 ID、成交或费用文本。停止标记只称 `stop_intent`，不推断运行进程状态；保存时间单独显示，查询时间明确为 `last_query_at=not recorded`。
+
+| 实际命令 | 结果 |
+| --- | --- |
+| `cargo test -p grid-app --test status --test cli --locked --offline` | 12 passed / 0 failed；父任务及两轮独立审查分别重跑 |
+| `cargo test -p grid-app --locked --offline` | 67 passed / 0 failed |
+| `cargo fmt --all -- --check` | 退出码 0 |
+| `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` | 退出码 0 |
+| `cargo build --workspace --locked --offline` | 退出码 0 |
+| `cargo +1.89.0 check --workspace --all-targets --locked --offline` | 退出码 0 |
+| `git diff --check`、新增文件独立空白检查 | 无空白诊断 |
+
+初始缺 API 编译失败单列；缺少视图/命令实现时 6 项行为失败，最小实现及边界补充后新增 8 项状态测试通过。测试使用真实 `PollingRuntime` 持有写锁，子进程清空凭证环境仍能查询，HTTP 请求数为零，目录项和文件字节不变。覆盖多账户/交易对排序、未知订单/未完成批次/预算展示、独立的合法 Perpetual 枚举和前缀冲突拒绝、坏后账户零部分输出、错误及原始私有字段哨兵，以及缺失/重复/未知参数。
+
+父任务核读最终实现、测试、RED 及全部检查日志，规格和后续质量审查均未发现范围内问题。未改变 schema 或依赖，未执行全 workspace 测试、真实账户或部署。查询元数据、停止命令传输和日志未实现；查询时间不可用属于明确的部分交付，Task 5 尚未整体验收。
+
 ## 旧版历史记录（2026-12-02）
 
 > 以下保留 `feat/phase3-binance-adapter` 分支旧版实施时的实际命令与结果。[第三阶段设计补遗](superpowers/specs/2026-12-02-phase3-binance-adapter-design.md)为当时依据；新版以文首需求 1.0 文档为准。旧条款编号、阶段编号、WS、费用结算和公共接口说明只描述当时基线，不代表当前契约。本记录不表示已连接真实账户、已使用 Testnet、已实盘下单或已部署。

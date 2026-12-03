@@ -2,6 +2,7 @@
 pub mod application;
 pub mod bootstrap;
 pub mod startup;
+pub mod view;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::path::PathBuf;
