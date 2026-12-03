@@ -184,31 +184,11 @@ pub async fn open_orders(
     response
         .into_iter()
         .map(|raw| {
-            if raw.symbol != symbol(instrument) {
+            let snapshot = snapshot_from_response(raw, account, instrument)?;
+            if snapshot.status.is_terminal() {
                 return Err(AdapterError::Unsupported);
             }
-            let client = raw.client_order_id.ok_or(AdapterError::Unsupported)?;
-            if client.is_empty() {
-                return Err(AdapterError::Unsupported);
-            }
-            Ok(OrderSnapshot {
-                key: order_key(account, instrument, &client, Some(raw.order_id)),
-                status: raw
-                    .status
-                    .as_deref()
-                    .and_then(order_status)
-                    .ok_or(AdapterError::Unsupported)?,
-                filled_qty: parse_base(
-                    raw.executed_qty
-                        .as_deref()
-                        .ok_or(AdapterError::Unsupported)?,
-                )?,
-                cumulative_quote: parse_quote(
-                    raw.cumulative_quote
-                        .as_deref()
-                        .ok_or(AdapterError::Unsupported)?,
-                )?,
-            })
+            Ok(snapshot)
         })
         .collect()
 }
@@ -225,37 +205,11 @@ pub async fn query_order(rest: &RestApi, key: &OrderKey) -> Result<QueryObservat
         Err(ErrorClass::NotFound) => return Ok(QueryObservation::NotFound),
         Err(class) => return Err(class.into_adapter_error()),
     };
-    let status = response
-        .status
-        .as_deref()
-        .and_then(order_status)
-        .ok_or(AdapterError::Unsupported)?;
-    let filled_qty = parse_base(
-        response
-            .executed_qty
-            .as_deref()
-            .ok_or(AdapterError::OutcomeUnknown)?,
-    )?;
-    let cumulative_quote = parse_quote(
-        response
-            .cumulative_quote
-            .as_deref()
-            .ok_or(AdapterError::OutcomeUnknown)?,
-    )?;
-    let observed = OrderKey::new(
-        key.account.clone(),
-        key.instrument.clone(),
-        response
-            .client_order_id
-            .unwrap_or_else(|| key.client_order_id.clone()),
-        Some(response.order_id.to_string()),
-    );
-    Ok(QueryObservation::Found(OrderSnapshot {
-        key: observed,
-        status,
-        filled_qty,
-        cumulative_quote,
-    }))
+    Ok(QueryObservation::Found(Box::new(snapshot_from_response(
+        response,
+        &key.account,
+        &key.instrument,
+    )?)))
 }
 
 /// 契约 G9：撤单，确认终结后才报 `Canceled`。
@@ -383,6 +337,55 @@ pub async fn order_fills(rest: &RestApi, query: &OrderFillQuery) -> Result<FillP
             Some(last_id.unwrap_or(order_id).saturating_add(1).to_string())
         },
         complete,
+    })
+}
+
+fn snapshot_from_response(
+    raw: OrderResponse,
+    account: &AccountKey,
+    instrument: &InstrumentId,
+) -> Result<OrderSnapshot, AdapterError> {
+    if raw.symbol != symbol(instrument) || raw.order_id < 0 {
+        return Err(AdapterError::Unsupported);
+    }
+    let client = raw
+        .client_order_id
+        .filter(|id| !id.is_empty())
+        .ok_or(AdapterError::Unsupported)?;
+    let original_qty = parse_base(raw.orig_qty.as_deref().ok_or(AdapterError::Unsupported)?)?;
+    let filled_qty = parse_base(
+        raw.executed_qty
+            .as_deref()
+            .ok_or(AdapterError::OutcomeUnknown)?,
+    )?;
+    let cumulative_quote = parse_quote(
+        raw.cumulative_quote
+            .as_deref()
+            .ok_or(AdapterError::OutcomeUnknown)?,
+    )?;
+    let price = Decimal::from_str(raw.price.as_deref().ok_or(AdapterError::Unsupported)?)
+        .map_err(|_| AdapterError::Unsupported)?;
+    let side = match raw.side.as_deref() {
+        Some("BUY") => OrderSide::Buy,
+        Some("SELL") => OrderSide::Sell,
+        _ => return Err(AdapterError::Unsupported),
+    };
+    let status = raw
+        .status
+        .as_deref()
+        .and_then(order_status)
+        .ok_or(AdapterError::Unsupported)?;
+    if original_qty.get() <= Decimal::ZERO || filled_qty > original_qty || price < Decimal::ZERO {
+        return Err(AdapterError::Unsupported);
+    }
+    Ok(OrderSnapshot {
+        key: order_key(account, instrument, &client, Some(raw.order_id)),
+        original_qty,
+        side,
+        price,
+        status,
+        filled_qty,
+        cumulative_quote,
     })
 }
 

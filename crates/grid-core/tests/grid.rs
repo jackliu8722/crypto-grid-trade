@@ -33,6 +33,8 @@ fn ratio(s: &str) -> RetentionRatio {
 
 fn rules(tick: &str) -> InstrumentRules {
     InstrumentRules {
+        min_price: None,
+        max_price: None,
         price_tick: px(tick),
         qty_step: qty("0.001"),
         min_qty: qty("0.001"),
@@ -329,4 +331,25 @@ fn static_check_rejects_zero_planned_sell() {
         err.to_string().contains("grid-0"),
         "error must name the grid: {err}"
     );
+}
+
+#[test]
+fn exchange_price_bounds_apply_to_grid_generation_and_order_legality() {
+    let mut r = rules("0.01");
+    r.min_price = Some(px("901"));
+    r.max_price = Some(px("1099"));
+    assert!(generate_grid(&arithmetic_params(), &r).is_err());
+    assert!(!grid_core::polling::legal_order(px("900"), qty("0.1"), &r).unwrap());
+    assert!(!grid_core::polling::legal_order(px("1100"), qty("0.1"), &r).unwrap());
+    assert!(grid_core::polling::legal_order(px("1000"), qty("0.1"), &r).unwrap());
+}
+
+#[test]
+fn legacy_rule_serialization_keeps_absent_price_bounds_absent() {
+    let rules = rules("0.01");
+    let value = serde_json::to_value(&rules).unwrap();
+    assert!(value.get("min_price").is_none());
+    assert!(value.get("max_price").is_none());
+    let restored: InstrumentRules = serde_json::from_value(value).unwrap();
+    assert_eq!(restored, rules);
 }

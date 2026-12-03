@@ -54,6 +54,9 @@ fn adapter(s: &PollingState) -> MockAdapter {
 }
 fn snapshot(o: &PollingOrder, status: OrderStatus, qty: &str, quote: &str) -> OrderSnapshot {
     OrderSnapshot {
+        original_qty: o.qty,
+        side: o.side,
+        price: o.price.get(),
         key: o.key.clone(),
         status,
         filled_qty: qty.parse().unwrap(),
@@ -155,12 +158,12 @@ fn missing_orders_and_all_fill_pages_resolve_before_one_total_deficit() {
         for o in &s.orders {
             let qty = o.qty.to_string();
             let quote = notional(o.price, o.qty).unwrap().to_string();
-            a.push_query(Ok(QueryObservation::Found(snapshot(
+            a.push_query(Ok(QueryObservation::Found(Box::new(snapshot(
                 o,
                 OrderStatus::Filled,
                 &qty,
                 &quote,
-            ))));
+            )))));
             a.push_fills(Ok(page(vec![], Some("next"))));
             a.push_fills(Ok(page(vec![fill(o, "trade", &qty, &quote, true)], None)));
         }
@@ -207,12 +210,12 @@ fn missing_fee_keeps_original_order_and_no_sell_then_next_cycle_completes() {
         let o = s.orders[0].clone();
         let q = o.qty.to_string();
         let v = notional(o.price, o.qty).unwrap().to_string();
-        a.push_query(Ok(QueryObservation::Found(snapshot(
+        a.push_query(Ok(QueryObservation::Found(Box::new(snapshot(
             &o,
             OrderStatus::Filled,
             &q,
             &v,
-        ))));
+        )))));
         a.push_fills(Ok(page(vec![fill(&o, "t", &q, &v, false)], None)));
         let result = Poller::default()
             .poll_account(&account(s), &a, || TimestampMillis(100000), &configs())
@@ -228,12 +231,12 @@ fn missing_fee_keeps_original_order_and_no_sell_then_next_cycle_completes() {
             "0",
             "0",
         )]));
-        a.push_query(Ok(QueryObservation::Found(snapshot(
+        a.push_query(Ok(QueryObservation::Found(Box::new(snapshot(
             &o,
             OrderStatus::Filled,
             &q,
             &v,
-        ))));
+        )))));
         a.push_fills(Ok(page(vec![fill(&o, "t", &q, &v, true)], None)));
         let result = Poller::default()
             .poll_account(&account(s), &a, || TimestampMillis(100001), &configs())
@@ -358,12 +361,12 @@ fn bad_pagination_identity_or_coverage_blocks_planning() {
             let o = &s.orders[0];
             let q = o.qty.to_string();
             let v = notional(o.price, o.qty).unwrap().to_string();
-            a.push_query(Ok(QueryObservation::Found(snapshot(
+            a.push_query(Ok(QueryObservation::Found(Box::new(snapshot(
                 o,
                 OrderStatus::Filled,
                 &q,
                 &v,
-            ))));
+            )))));
             let mut f = fill(o, "t", &q, &v, true);
             match case {
                 0 => {
@@ -539,12 +542,12 @@ fn every_rest_future_has_a_timeout() {
             let hang = match kind {
                 QueryKind::Order => Call::Query(o.key.clone()),
                 QueryKind::Fills => {
-                    a.push_query(Ok(QueryObservation::Found(snapshot(
+                    a.push_query(Ok(QueryObservation::Found(Box::new(snapshot(
                         o,
                         OrderStatus::Canceled,
                         "0",
                         "0",
-                    ))));
+                    )))));
                     Call::Fills(exchange_api::OrderFillQuery {
                         key: o.key.clone(),
                         cursor: None,
@@ -583,6 +586,45 @@ fn same_pair_in_different_accounts_has_independent_due_time() {
                 matches!(result["BTC-USDT"], PairCycle::Planned(_)),
                 "{result:?}"
             );
+        }
+    });
+}
+
+#[test]
+fn known_order_snapshot_must_match_original_quantity_side_and_actual_price() {
+    run(async {
+        for source in ["list", "query"] {
+            for field in ["qty", "side", "price"] {
+                let s = domain::initial().state;
+                let a = adapter(&s);
+                let mut orders: Vec<_> = s
+                    .orders
+                    .iter()
+                    .map(|o| snapshot(o, OrderStatus::Open, "0", "0"))
+                    .collect();
+                match field {
+                    "qty" => orders[0].original_qty = "1".parse().unwrap(),
+                    "side" => orders[0].side = OrderSide::Sell,
+                    "price" => orders[0].price = "0".parse().unwrap(),
+                    _ => unreachable!(),
+                }
+                if source == "list" {
+                    a.push_open(Ok(orders));
+                } else {
+                    a.push_open(Ok(vec![]));
+                    a.push_query(Ok(QueryObservation::Found(Box::new(orders.remove(0)))));
+                }
+                let result = Poller::default()
+                    .poll_account(&account(s), &a, || TimestampMillis(100000), &configs())
+                    .await;
+                assert!(
+                    matches!(
+                        result["BTC-USDT"],
+                        PairCycle::Failed(PollError::InvalidObservation(_))
+                    ),
+                    "conflicting {source} {field}: {result:?}"
+                );
+            }
         }
     });
 }

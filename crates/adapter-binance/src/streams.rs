@@ -316,7 +316,21 @@ fn map_execution_report(
         .unwrap_or(OrderStatus::Unconfirmed);
     let filled_qty = base(raw.get("z")).unwrap_or_else(|| "0".parse().unwrap());
     let cumulative_quote = quote(raw.get("Z")).unwrap_or_else(|| "0".parse().unwrap());
+    let Some(original_qty) = base(raw.get("q")) else {
+        return vec![AdapterEvent::Health { connected: false }];
+    };
+    let Some(order_price) = quote(raw.get("p")).map(|p| p.get()) else {
+        return vec![AdapterEvent::Health { connected: false }];
+    };
+    let side = match raw.get("S").and_then(Value::as_str) {
+        Some("BUY") => grid_core::model::order::OrderSide::Buy,
+        Some("SELL") => grid_core::model::order::OrderSide::Sell,
+        _ => return vec![AdapterEvent::Health { connected: false }],
+    };
     let mut events = vec![AdapterEvent::Order(OrderSnapshot {
+        original_qty,
+        side,
+        price: order_price,
         key: key.clone(),
         status,
         filled_qty,

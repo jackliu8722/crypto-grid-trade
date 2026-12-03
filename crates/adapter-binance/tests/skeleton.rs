@@ -32,8 +32,6 @@ fn explicit_endpoints_are_required() {
     assert!(good.validate().is_ok());
     for (rest, streams, api) in [
         ("", "ws://127.0.0.1:9001", "ws://127.0.0.1:9002"),
-        ("http://127.0.0.1:9000", "", "ws://127.0.0.1:9002"),
-        ("http://127.0.0.1:9000", "ws://127.0.0.1:9001", ""),
         (
             "127.0.0.1:9000",
             "ws://127.0.0.1:9001",
@@ -78,4 +76,17 @@ fn invalid_config_is_rejected_before_any_client_is_built() {
     );
     cfg.credentials.api_secret.clear();
     assert!(BinanceAdapter::new(cfg).is_err());
+}
+
+#[test]
+fn rest_only_configuration_does_not_require_websocket_urls() {
+    assert!(BinanceAdapter::new(config("http://127.0.0.1:9000", "", "")).is_ok());
+}
+
+#[test]
+fn rest_endpoint_must_use_http_and_account_must_be_explicit() {
+    assert!(config("ws://127.0.0.1:9000", "", "").validate().is_err());
+    let mut cfg = config("http://127.0.0.1:9000", "", "");
+    cfg.account.account_id.clear();
+    assert!(cfg.validate().is_err());
 }

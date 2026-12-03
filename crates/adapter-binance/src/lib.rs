@@ -44,6 +44,7 @@ impl BinanceAdapter {
             .api_key(config.credentials.api_key.clone())
             .api_secret(config.credentials.api_secret.clone())
             .base_path(config.endpoints.rest.clone())
+            .timeout(5_000)
             // 契约 F3：SDK 对 GET/DELETE 的自动重试也关闭，撤单不交给 SDK 重发。
             .retries(0)
             .timestamp_provider(clock.provider())

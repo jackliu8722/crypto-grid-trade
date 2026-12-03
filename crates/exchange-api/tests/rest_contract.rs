@@ -19,6 +19,9 @@ fn key(id: &str) -> OrderKey {
 }
 fn snap(id: &str) -> OrderSnapshot {
     OrderSnapshot {
+        original_qty: "0.1".parse().unwrap(),
+        side: grid_core::model::order::OrderSide::Buy,
+        price: "920".parse().unwrap(),
         key: key(id),
         status: OrderStatus::Open,
         filled_qty: "0".parse().unwrap(),
@@ -166,6 +169,8 @@ fn native_symbol_mapping_does_not_change_polling_decisions() {
         );
         let book = block_on(mock.best_book(&instrument())).unwrap();
         let rules = InstrumentRules {
+            min_price: None,
+            max_price: None,
             price_tick: "0.01".parse().unwrap(),
             qty_step: "0.001".parse().unwrap(),
             min_qty: "0.001".parse().unwrap(),
@@ -225,6 +230,9 @@ fn rest_facts_feed_polling_with_raw_base_and_third_fees_and_complete_pages() {
         state.cells[0].phase = GridPhase::BuyOpen;
         state.cells[0].buy_order_id = Some("grid-1".into());
         let snapshot = OrderSnapshot {
+            original_qty: "0.1".parse().unwrap(),
+            side: grid_core::model::order::OrderSide::Buy,
+            price: "900".parse().unwrap(),
             key: key("grid-1"),
             status: OrderStatus::Filled,
             filled_qty: "0.1".parse().unwrap(),
@@ -250,6 +258,8 @@ fn rest_facts_feed_polling_with_raw_base_and_third_fees_and_complete_pages() {
             reprice_wait_ms: 60000,
         };
         let rules = InstrumentRules {
+            min_price: None,
+            max_price: None,
             price_tick: "0.01".parse().unwrap(),
             qty_step: "0.001".parse().unwrap(),
             min_qty: "0.001".parse().unwrap(),

@@ -283,16 +283,21 @@ fn repeated_not_found_keeps_original_unknown_until_a_later_found_fact() {
         }
 
         a.push_open(Ok(vec![]));
-        a.push_query(Ok(QueryObservation::Found(exchange_api::OrderSnapshot {
-            key: {
-                let mut key = unknown.key.clone();
-                key.exchange_order_id = Some("exchange-grid-1".into());
-                key
+        a.push_query(Ok(QueryObservation::Found(Box::new(
+            exchange_api::OrderSnapshot {
+                original_qty: unknown.qty,
+                side: unknown.side,
+                price: unknown.price.get(),
+                key: {
+                    let mut key = unknown.key.clone();
+                    key.exchange_order_id = Some("exchange-grid-1".into());
+                    key
+                },
+                status: grid_core::model::state::OrderStatus::Filled,
+                filled_qty: unknown.qty,
+                cumulative_quote: quote,
             },
-            status: grid_core::model::state::OrderStatus::Filled,
-            filled_qty: unknown.qty,
-            cumulative_quote: quote,
-        })));
+        ))));
         a.push_fills(Ok(exchange_api::FillPage {
             fills: vec![exchange_api::FillRecord {
                 fill_key: grid_core::model::ids::FillKey::new(
@@ -523,6 +528,9 @@ fn cancel_ack_does_not_replace_until_later_terminal_query_with_complete_fills() 
             .iter()
             .filter(|o| !o.status.is_terminal())
             .map(|o| exchange_api::OrderSnapshot {
+                original_qty: o.qty,
+                side: o.side,
+                price: o.price.get(),
                 key: o.key.clone(),
                 status: grid_core::model::state::OrderStatus::Open,
                 filled_qty: "0".parse().unwrap(),
@@ -557,12 +565,17 @@ fn cancel_ack_does_not_replace_until_later_terminal_query_with_complete_fills() 
             .into_iter()
             .filter(|o| o.key != sell.key)
             .collect()));
-        a.push_query(Ok(QueryObservation::Found(exchange_api::OrderSnapshot {
-            key: sell.key.clone(),
-            status: grid_core::model::state::OrderStatus::Canceled,
-            filled_qty: "0.02".parse().unwrap(),
-            cumulative_quote: "19.4".parse().unwrap(),
-        })));
+        a.push_query(Ok(QueryObservation::Found(Box::new(
+            exchange_api::OrderSnapshot {
+                original_qty: sell.qty,
+                side: sell.side,
+                price: sell.price.get(),
+                key: sell.key.clone(),
+                status: grid_core::model::state::OrderStatus::Canceled,
+                filled_qty: "0.02".parse().unwrap(),
+                cumulative_quote: "19.4".parse().unwrap(),
+            },
+        ))));
         a.push_fills(Ok(exchange_api::FillPage {
             fills: vec![exchange_api::FillRecord {
                 fill_key: grid_core::model::ids::FillKey::new(
@@ -691,6 +704,9 @@ fn unknown_cancel_then_fresh_active_order_can_cancel_again_without_replacement()
                 .orders
                 .iter()
                 .map(|o| exchange_api::OrderSnapshot {
+                    original_qty: o.qty,
+                    side: o.side,
+                    price: o.price.get(),
                     key: o.key.clone(),
                     status: grid_core::model::state::OrderStatus::Open,
                     filled_qty: "0".parse().unwrap(),
@@ -735,12 +751,17 @@ fn restart_claims_accepted_orders_by_saved_id_without_second_post() {
         for o in &s.orders {
             let mut key = o.key.clone();
             key.exchange_order_id = Some(format!("exchange-{}", o.key.client_order_id));
-            a.push_query(Ok(QueryObservation::Found(exchange_api::OrderSnapshot {
-                key,
-                status: grid_core::model::state::OrderStatus::Open,
-                filled_qty: "0".parse().unwrap(),
-                cumulative_quote: "0".parse().unwrap(),
-            })));
+            a.push_query(Ok(QueryObservation::Found(Box::new(
+                exchange_api::OrderSnapshot {
+                    original_qty: o.qty,
+                    side: o.side,
+                    price: o.price.get(),
+                    key,
+                    status: grid_core::model::state::OrderStatus::Open,
+                    filled_qty: "0".parse().unwrap(),
+                    cumulative_quote: "0".parse().unwrap(),
+                },
+            ))));
         }
         let mut runtime = PollingRuntime::open(dir.path().to_path_buf(), disk::identity())
             .await
@@ -854,12 +875,15 @@ fn confirmed_cancel_quantity_cannot_be_overwritten_by_smaller_terminal_fact() {
         let a = adapter(&s);
         for o in s.orders.iter().filter(|o| !o.status.is_terminal()) {
             a.push_query(Ok(if o.key == key {
-                QueryObservation::Found(exchange_api::OrderSnapshot {
+                QueryObservation::Found(Box::new(exchange_api::OrderSnapshot {
+                    original_qty: o.qty,
+                    side: o.side,
+                    price: o.price.get(),
                     key: key.clone(),
                     status: grid_core::model::state::OrderStatus::Canceled,
                     filled_qty: "0".parse().unwrap(),
                     cumulative_quote: "0".parse().unwrap(),
-                })
+                }))
             } else {
                 QueryObservation::NotFound
             }));
@@ -919,12 +943,17 @@ fn multiple_terminal_buys_submit_only_one_total_deficit_after_all_queries() {
         let a = adapter(&s);
         for o in &s.orders {
             let quote = grid_core::polling::notional(o.price, o.qty).unwrap();
-            a.push_query(Ok(QueryObservation::Found(exchange_api::OrderSnapshot {
-                key: o.key.clone(),
-                status: grid_core::model::state::OrderStatus::Filled,
-                filled_qty: o.qty,
-                cumulative_quote: quote,
-            })));
+            a.push_query(Ok(QueryObservation::Found(Box::new(
+                exchange_api::OrderSnapshot {
+                    original_qty: o.qty,
+                    side: o.side,
+                    price: o.price.get(),
+                    key: o.key.clone(),
+                    status: grid_core::model::state::OrderStatus::Filled,
+                    filled_qty: o.qty,
+                    cumulative_quote: quote,
+                },
+            ))));
             a.push_fills(Ok(exchange_api::FillPage {
                 fills: vec![exchange_api::FillRecord {
                     fill_key: grid_core::model::ids::FillKey::new(
@@ -1005,6 +1034,9 @@ fn cancellation_intent_save_failure_sends_no_delete() {
             .orders
             .iter()
             .map(|o| exchange_api::OrderSnapshot {
+                original_qty: o.qty,
+                side: o.side,
+                price: o.price.get(),
                 key: o.key.clone(),
                 status: grid_core::model::state::OrderStatus::Open,
                 filled_qty: "0".parse().unwrap(),
@@ -1049,6 +1081,9 @@ fn ordinary_restart_retains_valid_old_buys_sells_batches_and_fixed_grid() {
             .iter()
             .filter(|o| !o.status.is_terminal())
             .map(|o| exchange_api::OrderSnapshot {
+                original_qty: o.qty,
+                side: o.side,
+                price: o.price.get(),
                 key: o.key.clone(),
                 status: grid_core::model::state::OrderStatus::Open,
                 filled_qty: "0".parse().unwrap(),
@@ -1105,6 +1140,9 @@ fn downtime_terminal_orders_prepare_only_missing_successors_once_across_restarts
                 .iter()
                 .filter(|o| !o.status.is_terminal() && o.key != done.key)
                 .map(|o| exchange_api::OrderSnapshot {
+                    original_qty: o.qty,
+                    side: o.side,
+                    price: o.price.get(),
                     key: o.key.clone(),
                     status: grid_core::model::state::OrderStatus::Open,
                     filled_qty: "0".parse().unwrap(),
@@ -1112,12 +1150,17 @@ fn downtime_terminal_orders_prepare_only_missing_successors_once_across_restarts
                 })
                 .collect()));
             let quote = grid_core::polling::notional(done.price, done.qty).unwrap();
-            a.push_query(Ok(QueryObservation::Found(exchange_api::OrderSnapshot {
-                key: done.key.clone(),
-                status: grid_core::model::state::OrderStatus::Filled,
-                filled_qty: done.qty,
-                cumulative_quote: quote,
-            })));
+            a.push_query(Ok(QueryObservation::Found(Box::new(
+                exchange_api::OrderSnapshot {
+                    original_qty: done.qty,
+                    side: done.side,
+                    price: done.price.get(),
+                    key: done.key.clone(),
+                    status: grid_core::model::state::OrderStatus::Filled,
+                    filled_qty: done.qty,
+                    cumulative_quote: quote,
+                },
+            ))));
             a.push_fills(Ok(exchange_api::FillPage {
                 fills: vec![exchange_api::FillRecord {
                     fill_key: grid_core::model::ids::FillKey::new(
@@ -1189,6 +1232,9 @@ fn downtime_terminal_orders_prepare_only_missing_successors_once_across_restarts
                 .iter()
                 .filter(|o| !o.status.is_terminal())
                 .map(|o| exchange_api::OrderSnapshot {
+                    original_qty: o.qty,
+                    side: o.side,
+                    price: o.price.get(),
                     key: o.key.clone(),
                     status: grid_core::model::state::OrderStatus::Open,
                     filled_qty: "0".parse().unwrap(),

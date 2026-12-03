@@ -119,6 +119,10 @@ pub enum RejectReason {
 /// 查单标准状态快照。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OrderSnapshot {
+    pub original_qty: BaseQty,
+    pub side: OrderSide,
+    /// 交易所报告的订单价格；MARKET 等订单可为零，不是成交均价。
+    pub price: rust_decimal::Decimal,
     pub key: OrderKey,
     pub status: OrderStatus,
     pub filled_qty: BaseQty,
@@ -128,7 +132,7 @@ pub struct OrderSnapshot {
 /// Found / NotFound 是查询结果；查询异常另用 `AdapterError`，两者不混淆。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum QueryObservation {
-    Found(OrderSnapshot),
+    Found(Box<OrderSnapshot>),
     NotFound,
 }
 

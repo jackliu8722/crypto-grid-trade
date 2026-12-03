@@ -36,6 +36,7 @@ struct State {
     responses: VecDeque<MockResponse>,
     requests: Vec<RecordedRequest>,
     stop: bool,
+    enforce_spot_filters: bool,
 }
 
 /// 阻塞 TCP 的单线程 HTTP/1.1 模拟服务；每个连接只处理一个请求后关闭。
@@ -46,13 +47,23 @@ pub struct MockExchange {
 }
 
 impl MockExchange {
+    /// 独立模拟交易所规则：step=0.001、数量 0.001..1000、名义额 10..1000000。
+    pub fn start_with_spot_filters(responses: Vec<MockResponse>) -> Self {
+        Self::start_internal(responses, true)
+    }
+
     pub fn start(responses: Vec<MockResponse>) -> Self {
+        Self::start_internal(responses, false)
+    }
+
+    fn start_internal(responses: Vec<MockResponse>, enforce_spot_filters: bool) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let state = Arc::new(Mutex::new(State {
             responses: responses.into(),
             requests: Vec::new(),
             stop: false,
+            enforce_spot_filters,
         }));
         let shared = state.clone();
         let handle = std::thread::spawn(move || {
@@ -129,11 +140,17 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<Mutex<State>>) {
     };
     let response = {
         let mut state = state.lock().unwrap();
+        let rejection = state
+            .enforce_spot_filters
+            .then(|| filter_rejection(&request))
+            .flatten();
         state.requests.push(request);
-        state
-            .responses
-            .pop_front()
-            .unwrap_or_else(|| MockResponse::json(200, "{}"))
+        rejection.unwrap_or_else(|| {
+            state
+                .responses
+                .pop_front()
+                .unwrap_or_else(|| MockResponse::json(200, "{}"))
+        })
     };
     let mut header = format!(
         "HTTP/1.1 {} Mock\r\nConnection: close\r\nContent-Length: {}\r\n",
@@ -147,4 +164,41 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<Mutex<State>>) {
     let _ = stream.write_all(header.as_bytes());
     let _ = stream.write_all(response.body.as_bytes());
     let _ = stream.flush();
+}
+
+fn filter_rejection(request: &RecordedRequest) -> Option<MockResponse> {
+    use rust_decimal::Decimal;
+    if request.method != "POST" || !request.target.starts_with("/api/v3/order?") {
+        return None;
+    }
+    let values: std::collections::BTreeMap<_, _> = request
+        .target
+        .split_once('?')?
+        .1
+        .split('&')
+        .filter_map(|v| v.split_once('='))
+        .collect();
+    let qty: Decimal = values.get("quantity")?.parse().ok()?;
+    let price: Decimal = values.get("price")?.parse().ok()?;
+    let lot_invalid = qty < Decimal::new(1, 3)
+        || qty > Decimal::new(1000, 0)
+        || qty % Decimal::new(1, 3) != Decimal::ZERO;
+    let notional_invalid = price
+        .checked_mul(qty)
+        .is_none_or(|v| v < Decimal::new(10, 0) || v > Decimal::new(1000000, 0));
+    if lot_invalid {
+        Some(MockResponse::binance_error(
+            400,
+            -1013,
+            "Filter failure: LOT_SIZE",
+        ))
+    } else if notional_invalid {
+        Some(MockResponse::binance_error(
+            400,
+            -1013,
+            "Filter failure: NOTIONAL",
+        ))
+    } else {
+        None
+    }
 }

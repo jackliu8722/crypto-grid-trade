@@ -60,6 +60,9 @@ fn active(mut s: PollingState) -> PollingState {
 }
 fn snapshot(o: &PollingOrder, status: OrderStatus, qty: &str, quote: &str) -> OrderSnapshot {
     OrderSnapshot {
+        original_qty: o.qty,
+        side: o.side,
+        price: o.price.get(),
         key: o.key.clone(),
         status,
         filled_qty: qty.parse().unwrap(),
@@ -75,12 +78,12 @@ fn opens(a: &MockAdapter, s: &PollingState) {
         .collect()));
 }
 fn terminal(a: &MockAdapter, o: &PollingOrder, qty: &str, quote: &str, fee: bool) {
-    a.push_query(Ok(QueryObservation::Found(snapshot(
+    a.push_query(Ok(QueryObservation::Found(Box::new(snapshot(
         o,
         OrderStatus::Canceled,
         qty,
         quote,
-    ))));
+    )))));
     a.push_fills(Ok(FillPage {
         fills: if qty == "0" {
             vec![]

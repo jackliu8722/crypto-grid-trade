@@ -148,6 +148,8 @@ fn order_status(
 
 fn started() -> (AccountState, ExternalAction) {
     let rules = InstrumentRules {
+        min_price: None,
+        max_price: None,
         price_tick: price("0.01"),
         qty_step: qty("0.001"),
         min_qty: qty("0.001"),

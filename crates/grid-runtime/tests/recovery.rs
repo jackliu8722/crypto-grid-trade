@@ -118,6 +118,8 @@ fn start_input() -> InputEvent {
     .collect();
     InputEvent::Start {
         rules: InstrumentRules {
+            min_price: None,
+            max_price: None,
             price_tick: px("0.01"),
             qty_step: qty("0.1"),
             min_qty: qty("0.001"),
@@ -229,12 +231,15 @@ fn submit_result_becomes_action_result_with_real_order_key() {
 #[test]
 fn query_found_becomes_order_observation() {
     let adapter = MockAdapter::new();
-    adapter.push_query(Ok(QueryObservation::Found(OrderSnapshot {
+    adapter.push_query(Ok(QueryObservation::Found(Box::new(OrderSnapshot {
+        original_qty: "0.1".parse().unwrap(),
+        side: grid_core::model::order::OrderSide::Buy,
+        price: "920".parse().unwrap(),
         key: order_key("buy-920"),
         status: OrderStatus::Open,
         filled_qty: qty("0.1"),
         cumulative_quote: quote("92"),
-    })));
+    }))));
     let runner = TaskRunner::new(8).unwrap();
     let action = ExternalAction::QueryOrder {
         action_key: action_key(ActionKind::Query),
@@ -405,12 +410,15 @@ fn task_queue_is_bounded() {
 
 /// 指定订单的已核实撤销回执；恢复按客户端 ID 归并结果，回执必须带真实订单键。
 fn canceled_for(client: &str) -> QueryObservation {
-    QueryObservation::Found(OrderSnapshot {
+    QueryObservation::Found(Box::new(OrderSnapshot {
+        original_qty: "0.1".parse().unwrap(),
+        side: grid_core::model::order::OrderSide::Buy,
+        price: client.strip_prefix("buy-").unwrap().parse().unwrap(),
         key: order_key(client),
         status: OrderStatus::Canceled,
         filled_qty: qty("0"),
         cumulative_quote: quote("0"),
-    })
+    }))
 }
 
 /// 三笔已知买单均已核实撤销。
@@ -570,12 +578,15 @@ fn incomplete_fill_page_blocks_release() {
     let adapter = MockAdapter::new();
     adapter.push_subscription(Ok(health_stream(1)));
     // 首笔买单已全部成交：必须查询成交明细与费用。
-    adapter.push_query(Ok(QueryObservation::Found(OrderSnapshot {
+    adapter.push_query(Ok(QueryObservation::Found(Box::new(OrderSnapshot {
+        original_qty: "0.1".parse().unwrap(),
+        side: grid_core::model::order::OrderSide::Buy,
+        price: "920".parse().unwrap(),
         key: order_key("buy-920"),
         status: OrderStatus::Filled,
         filled_qty: qty("0.1"),
         cumulative_quote: quote("92"),
-    })));
+    }))));
     for client in ["buy-930", "buy-940"] {
         adapter.push_query(Ok(canceled_for(client)));
     }

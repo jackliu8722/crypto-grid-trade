@@ -107,6 +107,8 @@ fn start_input() -> InputEvent {
     .collect();
     InputEvent::Start {
         rules: InstrumentRules {
+            min_price: None,
+            max_price: None,
             price_tick: px("0.01"),
             qty_step: qty("0.1"),
             min_qty: qty("0.001"),
@@ -159,12 +161,15 @@ fn health_stream(n: usize) -> AdapterEventStream {
 
 /// 指定订单的已核实撤销回执；恢复按请求的订单身份核对回执，键必须真实。
 fn canceled_for(client: &str) -> QueryObservation {
-    QueryObservation::Found(OrderSnapshot {
+    QueryObservation::Found(Box::new(OrderSnapshot {
+        original_qty: "0.1".parse().unwrap(),
+        side: grid_core::model::order::OrderSide::Buy,
+        price: client.strip_prefix("buy-").unwrap().parse().unwrap(),
         key: order_key(client),
         status: OrderStatus::Canceled,
         filled_qty: qty("0"),
         cumulative_quote: quote("0"),
-    })
+    }))
 }
 
 fn prime_recovery(adapter: &MockAdapter) {

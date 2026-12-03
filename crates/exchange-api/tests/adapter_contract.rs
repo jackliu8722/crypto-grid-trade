@@ -43,6 +43,8 @@ fn amt(s: &str) -> QuoteAmount {
 
 fn rules() -> InstrumentRules {
     InstrumentRules {
+        min_price: None,
+        max_price: None,
         price_tick: px("0.01"),
         qty_step: qty("0.001"),
         min_qty: qty("0.001"),
@@ -106,6 +108,9 @@ fn prepared() -> PreparedOrder {
 
 fn snapshot() -> OrderSnapshot {
     OrderSnapshot {
+        original_qty: "0.1".parse().unwrap(),
+        side: grid_core::model::order::OrderSide::Sell,
+        price: "101".parse().unwrap(),
         key: key(),
         status: OrderStatus::Filled,
         filled_qty: qty("0.1"),
@@ -259,7 +264,7 @@ fn single_not_found_is_not_a_submit_failure() {
         QueryObservation::NotFound,
         "一次未查到不是明确拒单"
     );
-    mock.arrange_query(Ok(QueryObservation::Found(snapshot())));
+    mock.arrange_query(Ok(QueryObservation::Found(Box::new(snapshot()))));
     assert!(matches!(
         block_on(mock.query_order(&key())).unwrap(),
         QueryObservation::Found(_)
@@ -367,7 +372,7 @@ fn every_interface_method_returns_standard_contract_types() {
     mock.arrange_fees(Ok(fee_estimate()));
     mock.arrange_validation(Ok(ValidationResult::Allowed));
     mock.arrange_submit(Ok(SubmitObservation::Accepted { key: key() }));
-    mock.arrange_query(Ok(QueryObservation::Found(snapshot())));
+    mock.arrange_query(Ok(QueryObservation::Found(Box::new(snapshot()))));
     mock.arrange_cancel(Ok(CancelObservation::Canceled {
         key: key(),
         final_filled_qty: qty("0.1"),
@@ -400,7 +405,7 @@ fn every_interface_method_returns_standard_contract_types() {
     );
     assert_eq!(
         block_on(mock.query_order(&key())).unwrap(),
-        QueryObservation::Found(snapshot())
+        QueryObservation::Found(Box::new(snapshot()))
     );
     assert_eq!(
         block_on(mock.cancel_order(&key())).unwrap(),

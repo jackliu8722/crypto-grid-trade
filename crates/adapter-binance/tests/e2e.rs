@@ -69,6 +69,8 @@ fn adapter_config(http: &MockExchange, streams: &MockWs, api: &MockWs) -> Binanc
 fn start() -> InputEvent {
     InputEvent::Start {
         rules: InstrumentRules {
+            min_price: None,
+            max_price: None,
             price_tick: "0.01".parse::<Price>().unwrap(),
             qty_step: "0.001".parse::<BaseQty>().unwrap(),
             min_qty: "0.001".parse().unwrap(),
@@ -105,10 +107,15 @@ fn book() -> InputEvent {
 }
 
 fn order_response(client: &str, id: i64, status: &str, executed: &str) -> MockResponse {
+    let (side, price, quantity) = if id == 43 {
+        ("SELL", "930", "0.0999")
+    } else {
+        ("BUY", "920", "0.100")
+    };
     MockResponse::json(
         200,
         &format!(
-            r#"{{"symbol":"BTCUSDT","orderId":{id},"clientOrderId":"{client}","price":"920.00000000","origQty":"0.10000000","executedQty":"{executed}","cummulativeQuoteQty":"92.00000000","status":"{status}"}}"#
+            r#"{{"symbol":"BTCUSDT","orderId":{id},"clientOrderId":"{client}","side":"{side}","price":"{price}","origQty":"{quantity}","executedQty":"{executed}","cummulativeQuoteQty":"92.00000000","status":"{status}"}}"#
         ),
     )
 }

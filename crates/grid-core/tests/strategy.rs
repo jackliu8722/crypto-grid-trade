@@ -988,6 +988,8 @@ fn second_round_closes_the_loop_after_rebuy() {
 fn replenishment_recomputes_quantity_from_fixed_notional() {
     let s = three_buys();
     let rules = InstrumentRules {
+        min_price: None,
+        max_price: None,
         price_tick: px("0.01"),
         qty_step: qty("0.001"),
         min_qty: qty("0.001"),
@@ -1228,6 +1230,8 @@ fn recheck_fixed_budget_is_not_rounded_notional() {
     };
     let s = apply(&base(), &input).next;
     let r = InstrumentRules {
+        min_price: None,
+        max_price: None,
         price_tick: px("1"),
         qty_step: qty("1"),
         min_qty: qty("1"),

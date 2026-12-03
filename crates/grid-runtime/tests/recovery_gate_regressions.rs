@@ -103,6 +103,8 @@ fn start_on(
 ) -> InputEvent {
     InputEvent::Start {
         rules: InstrumentRules {
+            min_price: None,
+            max_price: None,
             price_tick: px("0.01"),
             qty_step: qty("0.1"),
             min_qty: qty("0.001"),
@@ -330,6 +332,9 @@ impl ExchangeAdapter for KeyAdapter {
             .statuses
             .get(&key.client_order_id)
             .map(|s| OrderSnapshot {
+                original_qty: "0.1".parse().unwrap(),
+                side: grid_core::model::order::OrderSide::Buy,
+                price: "920".parse().unwrap(),
                 key: match &fixed {
                     Some(cid) => OrderKey::new(account(), key.instrument.clone(), cid, None),
                     None => key.clone(),
@@ -343,7 +348,7 @@ impl ExchangeAdapter for KeyAdapter {
                 cumulative_quote: quote("0"),
             });
         Box::pin(ready(Ok(match found {
-            Some(snap) => QueryObservation::Found(snap),
+            Some(snap) => QueryObservation::Found(Box::new(snap)),
             None => QueryObservation::NotFound,
         })))
     }
@@ -721,6 +726,9 @@ fn q6_buffered_fill_is_merged_inside_recovering() {
         .stream(vec![
             AdapterEvent::Health { connected: true },
             AdapterEvent::Order(OrderSnapshot {
+                original_qty: "0.1".parse().unwrap(),
+                side: grid_core::model::order::OrderSide::Buy,
+                price: "920".parse().unwrap(),
                 key: observed_key(btc(), "buy-920"),
                 status: OrderStatus::Filled,
                 filled_qty: qty("0.1"),
@@ -1387,6 +1395,9 @@ fn p4_stream_events_with_foreign_identity_are_not_merged() {
     a.stream(vec![
         AdapterEvent::Health { connected: true },
         AdapterEvent::Order(OrderSnapshot {
+            original_qty: "0.1".parse().unwrap(),
+            side: grid_core::model::order::OrderSide::Sell,
+            price: "920".parse().unwrap(),
             key: foreign.clone(),
             status: OrderStatus::PartiallyFilled,
             filled_qty: qty("0.1"),

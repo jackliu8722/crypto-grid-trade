@@ -23,6 +23,7 @@ pub struct OrderResponse {
     #[serde(rename = "cummulativeQuoteQty")]
     pub cumulative_quote: Option<String>,
     pub status: Option<String>,
+    pub side: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -117,6 +118,10 @@ pub struct SymbolInfo {
     pub order_types: Vec<String>,
     #[serde(default)]
     pub permissions: Vec<String>,
+    #[serde(rename = "permissionSets", default)]
+    pub permission_sets: Vec<Vec<String>>,
+    #[serde(rename = "isSpotTradingAllowed")]
+    pub is_spot_trading_allowed: Option<bool>,
     #[serde(default)]
     pub filters: Vec<Filter>,
 }

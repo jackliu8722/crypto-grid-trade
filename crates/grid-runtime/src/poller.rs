@@ -343,7 +343,7 @@ async fn collect_cycle(
         } else if !local.status.is_terminal() || !local.facts_complete().map_err(PollError::Core)? {
             match request(QueryKind::Order, timeout, adapter.query_order(&local.key)).await? {
                 QueryObservation::Found(snapshot) => {
-                    known_orders.push(collect_order(local, snapshot, adapter, timeout).await?);
+                    known_orders.push(collect_order(local, *snapshot, adapter, timeout).await?);
                 }
                 // 不证明拒绝、不释放占位、不重发；Task 4 另定可证明重试边界。
                 QueryObservation::NotFound => {}
@@ -412,6 +412,14 @@ async fn collect_order(
 ) -> Result<ObservedOrder, PollError> {
     if !local.key.matches(&snapshot.key) {
         return Err(PollError::Ownership);
+    }
+    if snapshot.original_qty != local.qty
+        || snapshot.side != local.side
+        || snapshot.price != local.price.get()
+    {
+        return Err(PollError::InvalidObservation(
+            "order request facts conflict with local order",
+        ));
     }
     if let Some(grid_core::polling::PollingReceipt::CancelConfirmed { filled_qty }) =
         &local.last_receipt

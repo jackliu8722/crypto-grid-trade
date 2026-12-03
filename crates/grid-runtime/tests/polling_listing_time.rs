@@ -65,6 +65,9 @@ fn opens(adapter: &MockAdapter, state: &PollingState, now: u64, ask: &str) {
         .iter()
         .filter(|o| !o.status.is_terminal())
         .map(|o| OrderSnapshot {
+            original_qty: o.qty,
+            side: o.side,
+            price: o.price.get(),
             key: o.key.clone(),
             status: OrderStatus::Open,
             filled_qty: "0".parse().unwrap(),
@@ -168,12 +171,15 @@ fn first_active_claim_starts_timer_once_without_changing_order_parameters() {
             let mut buys = state.clone();
             buys.orders.retain(|o| o.side == OrderSide::Buy);
             opens(&adapter, &buys, 200000, "960");
-            adapter.push_query(Ok(QueryObservation::Found(OrderSnapshot {
+            adapter.push_query(Ok(QueryObservation::Found(Box::new(OrderSnapshot {
+                original_qty: original.qty,
+                side: original.side,
+                price: original.price.get(),
                 key: original.key.clone(),
                 status: OrderStatus::Open,
                 filled_qty: "0".parse().unwrap(),
                 cumulative_quote: "0".parse().unwrap(),
-            })));
+            }))));
             runtime
                 .run_once(&adapter, || TimestampMillis(200000), &configs())
                 .await

@@ -58,7 +58,7 @@ pub fn generate_grid(
     let mut prices: Vec<Price> = Vec::with_capacity(raw.len());
     for value in raw {
         let aligned = align_price_up(Price::new(value)?, rules.price_tick)?;
-        if aligned.get() < l || aligned.get() > u {
+        if aligned.get() < l || aligned.get() > u || !rules.allows_price(aligned) {
             return Err(CoreError::RuleViolation(
                 "normalized price falls outside [L, U]".to_owned(),
             ));
@@ -259,6 +259,11 @@ pub fn check_static_profit(input: &StaticCheckInput) -> Result<StaticVerdict, Co
         let buy_price = input.grid.prices[i];
         let sell_price = input.grid.prices[i + 1];
         let grid_id = GridId::new(format!("grid-{i}"));
+        if !input.rules.allows_price(buy_price) || !input.rules.allows_price(sell_price) {
+            return Err(CoreError::RuleViolation(format!(
+                "{grid_id}: price violates static rules"
+            )));
+        }
 
         let raw_qty = ov(input.grid_quote_amount.get().checked_div(buy_price.get()))?;
         let buy_qty = align_qty_down(BaseQty::new(raw_qty)?, input.rules.qty_step)?;

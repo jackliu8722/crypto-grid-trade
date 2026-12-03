@@ -6,7 +6,7 @@ use binance_sdk::spot::rest_api::RestApi;
 use exchange_api::{AdapterError, ValidationReason, ValidationResult};
 use grid_core::model::amount::{BaseQty, Price, QuoteAmount};
 use grid_core::model::ids::InstrumentId;
-use grid_core::model::market::{BookSnapshot, InstrumentRules};
+use grid_core::model::market::{BookSnapshot, InstrumentRules, MarketKind};
 use grid_core::model::order::OrderSide;
 use http::Method;
 use rust_decimal::Decimal;
@@ -57,15 +57,122 @@ pub fn rules_from_symbol(
     entry: &SymbolInfo,
     instrument: &InstrumentId,
 ) -> Result<InstrumentRules, AdapterError> {
+    let spot_permission = if entry.permission_sets.is_empty() {
+        entry.permissions.iter().any(|p| p == "SPOT")
+    } else {
+        entry
+            .permission_sets
+            .iter()
+            .all(|set| set.iter().any(|p| p == "SPOT"))
+    };
     if entry.status != "TRADING"
         || !entry.order_types.iter().any(|t| t == "LIMIT_MAKER")
-        || !entry.permissions.iter().any(|p| p == "SPOT")
+        || entry.is_spot_trading_allowed != Some(true)
+        || !spot_permission
+        || instrument.market != MarketKind::Spot
+        || !entry.symbol.eq_ignore_ascii_case(&symbol(instrument))
+        || !entry
+            .base_asset
+            .eq_ignore_ascii_case(&instrument.base_asset)
+        || !entry
+            .quote_asset
+            .eq_ignore_ascii_case(&instrument.quote_asset)
     {
         return Err(AdapterError::Unsupported);
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for filter in &entry.filters {
+        if !seen.insert(&filter.filter_type)
+            || !matches!(
+                filter.filter_type.as_str(),
+                "PRICE_FILTER"
+                    | "LOT_SIZE"
+                    | "NOTIONAL"
+                    | "MIN_NOTIONAL"
+                    | "MARKET_LOT_SIZE"
+                    | "ICEBERG_PARTS"
+                    | "MAX_NUM_ALGO_ORDERS"
+                    | "MAX_NUM_ICEBERG_ORDERS"
+                    | "TRAILING_DELTA"
+                    | "MAX_NUM_ORDER_LISTS"
+                    | "PERCENT_PRICE"
+                    | "PERCENT_PRICE_BY_SIDE"
+                    | "MAX_NUM_ORDERS"
+                    | "MAX_POSITION"
+                    | "MAX_NUM_ORDER_AMENDS"
+            )
+        {
+            return Err(AdapterError::Unsupported);
+        }
+        // 已知动态限制由交易所最终执行；这里只验证协议结构，不承诺本地动态合法性。
+        let positive = |key: &str| {
+            filter
+                .str_field(key)
+                .and_then(|v| Decimal::from_str(&v).ok())
+                .is_some_and(|v| v > Decimal::ZERO)
+        };
+        let valid = match filter.filter_type.as_str() {
+            "PERCENT_PRICE" => {
+                positive("multiplierUp")
+                    && positive("multiplierDown")
+                    && filter
+                        .values
+                        .get("avgPriceMins")
+                        .and_then(|v| v.as_u64())
+                        .is_some()
+            }
+            "PERCENT_PRICE_BY_SIDE" => {
+                [
+                    "bidMultiplierUp",
+                    "bidMultiplierDown",
+                    "askMultiplierUp",
+                    "askMultiplierDown",
+                ]
+                .iter()
+                .all(|key| positive(key))
+                    && filter
+                        .values
+                        .get("avgPriceMins")
+                        .and_then(|v| v.as_u64())
+                        .is_some()
+            }
+            "MAX_POSITION" => positive("maxPosition"),
+            "MAX_NUM_ORDERS" => filter
+                .values
+                .get("maxNumOrders")
+                .and_then(|v| v.as_u64())
+                .is_some_and(|v| v > 0),
+            "MAX_NUM_ORDER_AMENDS" => filter
+                .values
+                .get("maxNumOrderAmends")
+                .and_then(|v| v.as_u64())
+                .is_some_and(|v| v > 0),
+            _ => true,
+        };
+        if !valid {
+            return Err(AdapterError::Unsupported);
+        }
     }
     let filter = |name: &str| entry.filters.iter().find(|f| f.filter_type == name);
     let price = filter("PRICE_FILTER").ok_or(AdapterError::Unsupported)?;
     let lot = filter("LOT_SIZE").ok_or(AdapterError::Unsupported)?;
+    let price_bound = |key| -> Result<Option<Price>, AdapterError> {
+        let raw = price.str_field(key).ok_or(AdapterError::Unsupported)?;
+        let value = Decimal::from_str(&raw).map_err(|_| AdapterError::Unsupported)?;
+        if value == Decimal::ZERO {
+            Ok(None)
+        } else {
+            Price::new(value)
+                .map(Some)
+                .map_err(|_| AdapterError::Unsupported)
+        }
+    };
+    let min_price = price_bound("minPrice")?;
+    let max_price = price_bound("maxPrice")?;
+    if matches!((min_price, max_price), (Some(min), Some(max)) if min > max) {
+        return Err(AdapterError::Unsupported);
+    }
+
     let price_tick = parse_price(price.str_field("tickSize")).ok_or(AdapterError::Unsupported)?;
     if price_tick.get() == Decimal::ZERO {
         return Err(AdapterError::Unsupported);
@@ -73,16 +180,28 @@ pub fn rules_from_symbol(
     let qty_step = parse_qty(lot.str_field("stepSize")).ok_or(AdapterError::Unsupported)?;
     let min_qty = parse_qty(lot.str_field("minQty")).ok_or(AdapterError::Unsupported)?;
     let max_qty = parse_qty(lot.str_field("maxQty")).ok_or(AdapterError::Unsupported)?;
-    if qty_step.get() == Decimal::ZERO {
+    if qty_step.get() == Decimal::ZERO || min_qty.get() == Decimal::ZERO || max_qty < min_qty {
         return Err(AdapterError::Unsupported);
     }
-    let notional = filter("NOTIONAL").or_else(|| filter("MIN_NOTIONAL"));
-    let min_quote_amount = notional
-        .and_then(|f| f.str_field("minNotional"))
-        .and_then(|raw| parse_quote(Some(raw)))
+    let mut minimums = Vec::new();
+    for name in ["NOTIONAL", "MIN_NOTIONAL"] {
+        if let Some(filter) = filter(name) {
+            let amount =
+                parse_quote(filter.str_field("minNotional")).ok_or(AdapterError::Unsupported)?;
+            if amount.get() == Decimal::ZERO {
+                return Err(AdapterError::Unsupported);
+            }
+            minimums.push(amount);
+        }
+    }
+    let min_quote_amount = minimums
+        .into_iter()
+        .max()
         .ok_or(AdapterError::Unsupported)?;
-    let max_quote_amount = match filter("NOTIONAL").and_then(|f| f.str_field("maxNotional")) {
-        Some(raw) => parse_quote(Some(raw)).ok_or(AdapterError::Unsupported)?,
+    let max_quote_amount = match filter("NOTIONAL") {
+        Some(filter) => {
+            parse_quote(filter.str_field("maxNotional")).ok_or(AdapterError::Unsupported)?
+        }
         None => {
             let max_price = parse_price(price.str_field("maxPrice"));
             let (Some(max_price), Some(max_qty)) = (max_price, Some(max_qty)) else {
@@ -95,9 +214,12 @@ pub fn rules_from_symbol(
             QuoteAmount::new(product).map_err(|_| AdapterError::Unsupported)?
         }
     };
-    // 领域模型只保留精度与范围；交易对身份与权限已在本函数入口校验。
-    let _ = instrument;
+    if max_quote_amount < min_quote_amount {
+        return Err(AdapterError::Unsupported);
+    }
     Ok(InstrumentRules {
+        min_price,
+        max_price,
         price_tick,
         qty_step,
         min_qty,
@@ -121,7 +243,7 @@ pub fn validate_with_rules(
     if tick <= Decimal::ZERO || step <= Decimal::ZERO {
         return ValidationResult::Rejected(ValidationReason::Unsupported);
     }
-    if price % tick != Decimal::ZERO {
+    if !rules.allows_price(draft.price) || price % tick != Decimal::ZERO {
         return ValidationResult::Rejected(ValidationReason::PriceStep);
     }
     if qty % step != Decimal::ZERO || qty < rules.min_qty.get() || qty > rules.max_qty.get() {

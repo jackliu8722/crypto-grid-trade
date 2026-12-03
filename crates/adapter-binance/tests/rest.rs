@@ -69,7 +69,7 @@ fn new_order_response(status: &str, executed: &str) -> MockResponse {
     MockResponse::json(
         200,
         &format!(
-            r#"{{"symbol":"BTCUSDT","orderId":42,"clientOrderId":"buy-920","transactTime":1700000000000,"price":"920.00000000","origQty":"0.10000000","executedQty":"{executed}","cummulativeQuoteQty":"92.00000000","status":"{status}"}}"#
+            r#"{{"symbol":"BTCUSDT","orderId":42,"clientOrderId":"buy-920","side":"BUY","transactTime":1700000000000,"price":"920.00000000","origQty":"0.10000000","executedQty":"{executed}","cummulativeQuoteQty":"92.00000000","status":"{status}"}}"#
         ),
     )
 }
@@ -394,5 +394,116 @@ fn terminal_query_or_cancel_missing_execution_fields_cannot_claim_zero() {
         } else {
             assert!(runtime().block_on(adapter.cancel_order(&key)).is_err());
         }
+    }
+}
+
+#[test]
+fn open_orders_requires_original_quantity_side_and_price() {
+    let full: serde_json::Value =
+        serde_json::from_str(&new_order_response("NEW", "0").body).unwrap();
+    for field in ["origQty", "side", "price"] {
+        let mut raw = full.clone();
+        raw["side"] = serde_json::json!("BUY");
+        raw.as_object_mut().unwrap().remove(field);
+        let server = MockExchange::start(vec![MockResponse::json(
+            200,
+            &serde_json::json!([raw]).to_string(),
+        )]);
+        let adapter = BinanceAdapter::new(config(&server)).unwrap();
+        assert!(
+            runtime()
+                .block_on(adapter.open_orders(&instrument()))
+                .is_err(),
+            "missing {field} must not be fabricated"
+        );
+    }
+}
+
+#[test]
+fn validation_enforces_price_filter_bounds_before_notional() {
+    let info = serde_json::json!({"symbols":[{
+        "symbol":"BTCUSDT","status":"TRADING","baseAsset":"BTC","quoteAsset":"USDT",
+        "orderTypes":["LIMIT_MAKER"],"permissions":[],"permissionSets":[["SPOT"]],"isSpotTradingAllowed":true,
+        "filters":[
+            {"filterType":"PRICE_FILTER","minPrice":"100","maxPrice":"1000","tickSize":"0.01"},
+            {"filterType":"LOT_SIZE","minQty":"0.001","maxQty":"1000","stepSize":"0.001"},
+            {"filterType":"NOTIONAL","minNotional":"1","maxNotional":"1000000"}
+        ]
+    }]});
+    for price in ["99", "1001"] {
+        let server = MockExchange::start(vec![
+            MockResponse::json(200, &info.to_string()),
+            MockResponse::json(
+                200,
+                r#"{"symbol":"BTCUSDT","bidPrice":"1","askPrice":"2000"}"#,
+            ),
+        ]);
+        let adapter = BinanceAdapter::new(config(&server)).unwrap();
+        let mut order = prepared("price-bounds").draft;
+        order.price = price.parse().unwrap();
+        assert!(matches!(
+            runtime().block_on(adapter.validate_order(&order)),
+            Ok(exchange_api::ValidationResult::Rejected(_))
+        ));
+    }
+}
+
+#[test]
+fn simulated_venue_rejects_lot_step_and_notional_instead_of_accepting_every_post() {
+    for (price, qty) in [("920", "0.0999"), ("1", "0.100"), ("1000000", "2")] {
+        let server = MockExchange::start_with_spot_filters(vec![new_order_response("NEW", "0")]);
+        let adapter = BinanceAdapter::new(config(&server)).unwrap();
+        let mut request = prepared("filter-rejection");
+        request.draft.price = price.parse().unwrap();
+        request.draft.qty = qty.parse().unwrap();
+        assert!(matches!(
+            runtime().block_on(adapter.place_maker(&request)),
+            Ok(SubmitObservation::DefinitivelyRejected {
+                reason: RejectReason::InvalidOrder
+            })
+        ));
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].target.contains(&format!("quantity={qty}")));
+    }
+}
+
+#[test]
+fn open_orders_retains_manual_orders_and_precise_symbol_specific_facts() {
+    for (base, quote, price, side, status) in [
+        ("BTC", "USDT", "920.00000001", "BUY", "PARTIALLY_FILLED"),
+        ("ETH", "BTC", "0.00000000", "SELL", "PENDING_CANCEL"),
+    ] {
+        let instrument = InstrumentId::new(base, quote, MarketKind::Spot);
+        let response = serde_json::json!([
+            {"symbol":format!("{base}{quote}"),"orderId":42,"clientOrderId":"grid-1","origQty":"0.1","executedQty":"0.01","cummulativeQuoteQty":"0.000000001","price":price,"side":side,"status":status},
+            {"symbol":format!("{base}{quote}"),"orderId":43,"clientOrderId":"manual-mobile","origQty":"2","executedQty":"0","cummulativeQuoteQty":"0","price":price,"side":side,"status":"NEW"}
+        ]);
+        let server = MockExchange::start(vec![MockResponse::json(200, &response.to_string())]);
+        let adapter = BinanceAdapter::new(config(&server)).unwrap();
+        let orders = runtime()
+            .block_on(adapter.open_orders(&instrument))
+            .unwrap();
+        assert_eq!(orders.len(), 2);
+        assert_eq!(orders[0].original_qty, "0.1".parse().unwrap());
+        assert_eq!(orders[0].filled_qty, "0.01".parse().unwrap());
+        assert_eq!(orders[0].price.to_string(), price);
+        assert_eq!(
+            orders[0].side,
+            if side == "BUY" {
+                OrderSide::Buy
+            } else {
+                OrderSide::Sell
+            }
+        );
+        assert_eq!(orders[0].key.instrument, instrument);
+        assert_eq!(orders[1].key.client_order_id, "manual-mobile");
+        assert_eq!(orders[1].key.exchange_order_id.as_deref(), Some("43"));
+        assert!(!orders[0].status.is_terminal());
+        assert!(
+            server.requests()[0]
+                .target
+                .contains(&format!("symbol={base}{quote}"))
+        );
     }
 }

@@ -76,6 +76,8 @@ fn base_state() -> AccountState {
 
 fn rules() -> InstrumentRules {
     InstrumentRules {
+        min_price: None,
+        max_price: None,
         price_tick: px("0.01"),
         qty_step: qty("0.001"),
         min_qty: qty("0.001"),
@@ -1044,8 +1046,11 @@ fn independent_sell_query_error_retains_one_delayed_chain() {
     d.advance_time(d.now.0 + 1);
 
     d.adapter
-        .arrange_query(Ok(exchange_api::QueryObservation::Found(
+        .arrange_query(Ok(exchange_api::QueryObservation::Found(Box::new(
             exchange_api::OrderSnapshot {
+                original_qty: "0.1".parse().unwrap(),
+                side: grid_core::model::order::OrderSide::Sell,
+                price: "100".parse().unwrap(),
                 key: OrderKey::new(
                     account(),
                     instrument(),
@@ -1056,7 +1061,7 @@ fn independent_sell_query_error_retains_one_delayed_chain() {
                 filled_qty: qty("0"),
                 cumulative_quote: amt("0"),
             },
-        )));
+        ))));
     assert!(matches!(
         d.dispatch_next(&strat()),
         SendOutcome::Sent { .. }
@@ -1169,7 +1174,10 @@ fn unknown_query_recovers_after_temporary_failures_without_resubmitting() {
     assert_eq!(d.dispatch_next(&strat()), SendOutcome::Empty);
     d.advance_time(d.now.0 + 1);
     d.adapter
-        .arrange_query(Ok(QueryObservation::Found(OrderSnapshot {
+        .arrange_query(Ok(QueryObservation::Found(Box::new(OrderSnapshot {
+            original_qty: "0.1".parse().unwrap(),
+            side: grid_core::model::order::OrderSide::Buy,
+            price: "95".parse().unwrap(),
             key: OrderKey::new(
                 account(),
                 instrument(),
@@ -1179,7 +1187,7 @@ fn unknown_query_recovers_after_temporary_failures_without_resubmitting() {
             status: OrderStatus::Open,
             filled_qty: qty("0"),
             cumulative_quote: amt("0"),
-        })));
+        }))));
     assert!(matches!(
         d.dispatch_next(&strat()),
         SendOutcome::Sent { .. }
@@ -1442,8 +1450,11 @@ fn review_not_found_buy_is_still_queried() {
         .retain(|queued| matches!(queued.action, ExternalAction::QueryOrder { .. }));
     d.advance_time(20_001);
     d.adapter
-        .arrange_query(Ok(exchange_api::QueryObservation::Found(
+        .arrange_query(Ok(exchange_api::QueryObservation::Found(Box::new(
             exchange_api::OrderSnapshot {
+                original_qty: "0.1".parse().unwrap(),
+                side: grid_core::model::order::OrderSide::Buy,
+                price: "95".parse().unwrap(),
                 key: OrderKey::new(
                     account(),
                     instrument(),
@@ -1454,7 +1465,7 @@ fn review_not_found_buy_is_still_queried() {
                 filled_qty: qty("0"),
                 cumulative_quote: amt("0"),
             },
-        )));
+        ))));
     assert!(matches!(
         d.dispatch_next(&strat()),
         SendOutcome::Sent { .. }

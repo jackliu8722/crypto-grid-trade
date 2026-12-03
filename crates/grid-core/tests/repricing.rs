@@ -67,6 +67,8 @@ fn prices() -> Vec<Price> {
 
 fn rules(max_notional: &str) -> InstrumentRules {
     InstrumentRules {
+        min_price: None,
+        max_price: None,
         price_tick: px("0.01"),
         qty_step: qty("0.001"),
         min_qty: qty("0.001"),

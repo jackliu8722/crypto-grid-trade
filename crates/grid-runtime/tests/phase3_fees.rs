@@ -46,6 +46,8 @@ fn cfg(dir: &std::path::Path, budget: &str) -> RuntimeConfig {
 fn start_input() -> InputEvent {
     InputEvent::Start {
         rules: InstrumentRules {
+            min_price: None,
+            max_price: None,
             price_tick: "0.01".parse::<Price>().unwrap(),
             qty_step: "0.001".parse::<BaseQty>().unwrap(),
             min_qty: "0.001".parse().unwrap(),
@@ -339,12 +341,15 @@ fn recovery_settles_third_asset_fee_without_valuation() {
             key: &'a OrderKey,
         ) -> exchange_api::AdapterFuture<'a, QueryObservation> {
             Box::pin(async move {
-                Ok(QueryObservation::Found(OrderSnapshot {
+                Ok(QueryObservation::Found(Box::new(OrderSnapshot {
+                    original_qty: "0.1".parse().unwrap(),
+                    side: grid_core::model::order::OrderSide::Sell,
+                    price: "930".parse().unwrap(),
                     key: key.clone(),
                     status: OrderStatus::Filled,
                     filled_qty: "0.100".parse().unwrap(),
                     cumulative_quote: "93".parse().unwrap(),
-                }))
+                })))
             })
         }
         fn cancel_order<'a>(
