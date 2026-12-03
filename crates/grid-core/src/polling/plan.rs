@@ -363,9 +363,10 @@ fn try_buy(
     let price = state.prices[i];
     let qty = buy_qty(price, config.grid_quote_amount, rules.qty_step)?;
     let sell = size_sell(qty, config.sell_ratio, rules.qty_step)?;
+    let sell_price = align_price_up(state.prices[i + 1].max(obs.book.best_ask), rules.price_tick)?;
     if price >= obs.book.best_ask
         || !legal_order(price, qty, rules)?
-        || !legal_order(state.prices[i + 1], sell.planned_sell, rules)?
+        || !legal_order(sell_price, sell.planned_sell, rules)?
         || !can_reserve_buy(state, notional(price, qty)?, config.strategy_budget)?
     {
         return Ok(false);
@@ -405,6 +406,7 @@ pub fn validate_polling_state(state: &PollingState) -> Result<(), CoreError> {
     use std::collections::BTreeSet;
     let mut ids = BTreeSet::new();
     for order in &state.orders {
+        order.validate_persisted_facts()?;
         if order.key.account != state.account
             || order.key.instrument != state.instrument
             || !order

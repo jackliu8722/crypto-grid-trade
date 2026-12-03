@@ -169,6 +169,35 @@ impl PollingOrder {
             && self.final_quote == Some(self.actual_quote()?)
             && self.actual_received()?.is_some())
     }
+    /// 反序列化不经过 merge_fill，恢复时必须重新验证原始事实而不是只比较汇总。
+    pub(super) fn validate_persisted_facts(&self) -> Result<(), CoreError> {
+        if self.qty.get() <= Decimal::ZERO
+            || self.final_qty.is_some_and(|q| q > self.qty)
+            || (self.status == PollingStatus::Filled && self.final_qty != Some(self.qty))
+        {
+            return Err(CoreError::AssetAnomaly(
+                "invalid persisted order quantity".into(),
+            ));
+        }
+        let mut checked = self.clone();
+        checked.fills.clear();
+        for fill in &self.fills {
+            let count = checked.fills.len();
+            checked.merge_fill(fill)?;
+            if checked.fills.len() == count {
+                return Err(CoreError::AssetAnomaly(
+                    "duplicate persisted fill identity".into(),
+                ));
+            }
+        }
+        let quote = self.actual_quote()?;
+        if self.final_quote.is_some_and(|q| quote > q) {
+            return Err(CoreError::AssetAnomaly(
+                "persisted fills exceed final quote".into(),
+            ));
+        }
+        Ok(())
+    }
     /// 失败时不安装任何局部事实。允许 None → Some，禁止冲突事实覆盖。
     pub fn merge_fill(&mut self, fill: &RawFill) -> Result<(), CoreError> {
         if fill.key.account != self.key.account

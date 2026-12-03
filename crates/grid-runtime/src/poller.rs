@@ -13,7 +13,7 @@ use grid_core::model::order::OrderSide;
 use grid_core::model::state::OrderStatus;
 use grid_core::polling::{
     CycleObservation, CyclePlan, ObservedOrder, PollingConfig, PollingOrder, PollingState,
-    plan_cycle, validate_polling_state,
+    plan_cycle, validate_polling_config, validate_polling_state,
 };
 use grid_store::state_file::{AccountState, STATE_SCHEMA_VERSION};
 
@@ -177,6 +177,7 @@ fn validate_pair(
     state: &PollingState,
     config: &PairPollingConfig,
 ) -> Result<(), PollError> {
+    validate_polling_config(&config.strategy).map_err(PollError::Core)?;
     if account.schema_version != STATE_SCHEMA_VERSION
         || account.identity.exchange_id != state.account.exchange_id
         || account.identity.account_id != state.account.account_id

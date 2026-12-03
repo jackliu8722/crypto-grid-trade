@@ -91,7 +91,8 @@ pub fn validate_polling_grid(
     }
     Ok(())
 }
-pub(super) fn validate_polling_config(config: &PollingConfig) -> Result<(), CoreError> {
+/// 不依赖行情或交易规则的配置校验；账户预检应在任何请求前复用。
+pub fn validate_polling_config(config: &PollingConfig) -> Result<(), CoreError> {
     if config.grid_quote_amount.get() <= Decimal::ZERO
         || config.strategy_budget.get() <= Decimal::ZERO
         || config.initial_buy_levels == 0

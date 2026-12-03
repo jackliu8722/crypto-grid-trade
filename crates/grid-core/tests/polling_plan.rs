@@ -701,3 +701,103 @@ fn persisted_sold_quantity_must_cover_terminal_sell_facts_before_replacement() {
     corrupt.batches[0].sold_qty = "0".parse().unwrap();
     assert!(plan_cycle(&corrupt, &cfg, &rules(), &observe(&corrupt)).is_err());
 }
+
+#[test]
+fn persisted_order_facts_must_be_valid_before_they_can_fund_new_actions() {
+    let first = initial();
+    let buy = &first.state.orders[0];
+    let mut obs = observe(&first.state);
+    replace_observation(
+        &mut obs,
+        terminal(
+            buy,
+            PollingStatus::Filled,
+            &buy.qty.to_string(),
+            &notional(buy.price, buy.qty).unwrap().to_string(),
+            "BTC",
+            "0",
+        ),
+    );
+    let mut constrained = rules();
+    constrained.min_qty = "0.2".parse().unwrap();
+    let waiting = plan_cycle(&first.state, &config(), &constrained, &obs)
+        .unwrap()
+        .state;
+    assert_eq!(waiting.cells[4].phase, GridPhase::AwaitingSell);
+    validate_polling_state(&waiting).unwrap();
+    for case in 0..4 {
+        let mut corrupt = waiting.clone();
+        match case {
+            0 => corrupt.orders[0].qty = "0.001".parse().unwrap(),
+            1 => corrupt.orders[0].fills[0].key.account.account_id = "foreign".into(),
+            2 => {
+                // Duplicate identities with unchanged aggregate quantities still are not two trades.
+                let fill = &mut corrupt.orders[0].fills[0];
+                fill.qty = "0.053".parse().unwrap();
+                fill.quote = "49.82".parse().unwrap();
+                let duplicate = fill.clone();
+                corrupt.orders[0].fills.push(duplicate);
+            }
+            _ => corrupt.orders[1].final_qty = Some("1".parse().unwrap()),
+        }
+        assert!(validate_polling_state(&corrupt).is_err(), "case {case}");
+        assert!(
+            plan_cycle(&corrupt, &config(), &rules(), &observe(&corrupt)).is_err(),
+            "case {case}"
+        );
+    }
+}
+
+#[test]
+fn changed_tick_rebuy_checks_the_aligned_actual_sell_price() {
+    let first = initial();
+    let buy = &first.state.orders[1];
+    assert_eq!(buy.price, "930".parse().unwrap());
+    let mut changed = rules();
+    changed.price_tick = "0.03".parse().unwrap();
+    let mut obs = observe_with_book(&first.state, "935", "936");
+    replace_observation(
+        &mut obs,
+        terminal(buy, PollingStatus::Rejected, "0", "0", "BTC", "0"),
+    );
+    let retried = plan_cycle(&first.state, &config(), &changed, &obs).unwrap();
+    let rebuy = places(&retried, OrderSide::Buy);
+    assert_eq!(rebuy.len(), 1);
+    assert_eq!(rebuy[0].price, buy.price);
+    let mut obs = observe_with_book(&retried.state, "935", "936");
+    replace_observation(
+        &mut obs,
+        terminal(
+            rebuy[0],
+            PollingStatus::Filled,
+            &rebuy[0].qty.to_string(),
+            &notional(rebuy[0].price, rebuy[0].qty).unwrap().to_string(),
+            "BTC",
+            "0",
+        ),
+    );
+    let sold = plan_cycle(&retried.state, &config(), &changed, &obs).unwrap();
+    let sells = places(&sold, OrderSide::Sell);
+    assert_eq!(sells.len(), 1);
+    assert_eq!(sells[0].price, "940.02".parse().unwrap());
+    assert_eq!(sells[0].target_price, "940".parse().unwrap());
+    assert_eq!(sold.state.prices, first.state.prices);
+}
+
+#[test]
+fn rebuy_sell_notional_uses_the_current_ask_instead_of_raw_target() {
+    let first = initial();
+    let buy = &first.state.orders[1];
+    let mut changed = rules();
+    // Buy notional is 99.51; selling at the fixed 940 target is only 98.7.
+    changed.min_quote_amount = "99".parse().unwrap();
+    let mut obs = observe_with_book(&first.state, "945", "960");
+    replace_observation(
+        &mut obs,
+        terminal(buy, PollingStatus::Rejected, "0", "0", "BTC", "0"),
+    );
+    let retried = plan_cycle(&first.state, &config(), &changed, &obs).unwrap();
+    let rebuy = places(&retried, OrderSide::Buy);
+    assert_eq!(rebuy.len(), 1);
+    assert_eq!(rebuy[0].price, buy.price);
+}

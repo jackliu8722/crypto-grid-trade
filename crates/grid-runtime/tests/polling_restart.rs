@@ -1259,3 +1259,80 @@ fn account_preflight_checks_later_strategy_before_any_earlier_pair_request() {
         ));
     });
 }
+
+#[test]
+fn account_preflight_rejects_each_invalid_static_config_before_any_request() {
+    run(async {
+        for case in 0..3 {
+            let dir = disk::TestDir::new("account-static-config");
+            let s = domain::state();
+            let mut other = s.clone();
+            other.instrument.base_asset = "ETH".into();
+            other.sequence.prefix = "eth-".into();
+            let mut state = account(s.clone());
+            state.strategies.insert("ZZ-ETH".into(), other.clone());
+            let file = StateFile::initialize(dir.path(), disk::identity(), &state).unwrap();
+            let mut runtime = PollingRuntime::from_store(file).await.unwrap();
+            let mut cfg = configs();
+            let mut eth = cfg["BTC-USDT"].clone();
+            eth.instrument = other.instrument;
+            match case {
+                0 => eth.strategy.initial_buy_levels = 0,
+                1 => eth.strategy.grid_quote_amount = "0".parse().unwrap(),
+                _ => eth.strategy.strategy_budget = "0".parse().unwrap(),
+            }
+            cfg.insert("ZZ-ETH".into(), eth);
+            let a = adapter(&s);
+            let result = runtime.run_once(&a, || TimestampMillis(100000), &cfg).await;
+            assert!(
+                matches!(result, Err(ExecutionError::InvalidState(_))),
+                "case {case}: {result:?}"
+            );
+            assert!(a.calls().is_empty(), "case {case}");
+            assert!(matches!(
+                runtime.run_once(&a, || TimestampMillis(103000), &cfg).await,
+                Err(ExecutionError::ReopenRequired)
+            ));
+        }
+    });
+}
+
+#[test]
+fn restart_rejects_buy_fills_exceeding_original_order_before_trading() {
+    run(async {
+        let first = domain::initial();
+        let buy = &first.state.orders[0];
+        let mut obs = domain::observe(&first.state);
+        domain::replace_observation(
+            &mut obs,
+            domain::terminal(
+                buy,
+                PollingStatus::Filled,
+                &buy.qty.to_string(),
+                &grid_core::polling::notional(buy.price, buy.qty)
+                    .unwrap()
+                    .to_string(),
+                "BTC",
+                "0",
+            ),
+        );
+        let mut constrained = domain::rules();
+        constrained.min_qty = "0.2".parse().unwrap();
+        let mut waiting =
+            grid_core::polling::plan_cycle(&first.state, &domain::config(), &constrained, &obs)
+                .unwrap()
+                .state;
+        waiting.orders[0].qty = "0.001".parse().unwrap();
+        let dir = disk::TestDir::new("restart-invalid-source");
+        let file = StateFile::initialize(dir.path(), disk::identity(), &account(waiting)).unwrap();
+        assert!(matches!(
+            PollingRuntime::from_store(file).await,
+            Err(ExecutionError::InvalidState(_))
+        ));
+        assert!(matches!(
+            PollingRuntime::open(dir.path().into(), disk::identity()).await,
+            Err(ExecutionError::InvalidState(_))
+        ));
+        assert!(StateFile::open::<PollingState>(dir.path(), disk::identity()).is_ok());
+    });
+}
