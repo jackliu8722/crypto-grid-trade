@@ -107,6 +107,24 @@ A13 仅验证未知请求沿原 ID 反复查询、NotFound 不重发、后续 Fo
 
 ---
 
+### Task 4 存储子集：多账户共享唯一根锁（2026-12-03）
+
+`StateRoot` 持有数据根独占锁，多个账户通过同一 `Arc` 共享；每账户仍独占自己的锁。账户路径只能从根 guard 派生，最后一个 guard 或 store 释放后才解除根锁。旧 `StateFile::initialize/open`、JSON 格式、保存失败后必须重开以及启动者提供数据目录的语义保持不变。
+
+| 命令 | 实际结果 |
+| --- | --- |
+| `cargo test -p grid-store --locked --offline` | 退出码 0；75 passed / 0 failed |
+| `cargo test -p grid-runtime -p adapter-binance --locked --offline` | 退出码 0；225 passed / 0 failed |
+| `cargo fmt --all -- --check` | 退出码 0 |
+| `cargo clippy -p grid-store -p grid-runtime -p adapter-binance --all-targets --locked --offline -- -D warnings` | 退出码 0 |
+| `cargo build -p grid-store -p grid-runtime -p adapter-binance --locked --offline` | 退出码 0 |
+| `cargo +1.89.0 check -p grid-store -p grid-runtime -p adapter-binance --all-targets --locked --offline` | 退出码 0 |
+| `git diff --check`、新增测试空白检查 | 无空白诊断 |
+
+新增测试覆盖同根多账户、同账户互斥、引用生命周期、子进程争锁、根锁删除/替换、缺状态拒绝初始化及保存失败屏障。独立质量审查发现两个初始化交错可能使用过期的空目录判断覆盖已有状态；通过测试门闩确定性复现（修前退出 101），修复为取得账户锁后再次检查目录内容（修后退出 0），原有状态保持不变。
+
+已核读修后完整验证日志与退出码；父任务独立重跑全部 75 项存储测试。规格复核与新的独立质量审查均未发现范围内问题，两位审查者也分别执行全部存储测试。该子集不提供应用启动、限频、控制或信号行为，不表示 Task 4 已完成。
+
 ## 旧版历史记录（2026-12-02）
 
 > 以下保留 `feat/phase3-binance-adapter` 分支旧版实施时的实际命令与结果。[第三阶段设计补遗](superpowers/specs/2026-12-02-phase3-binance-adapter-design.md)为当时依据；新版以文首需求 1.0 文档为准。旧条款编号、阶段编号、WS、费用结算和公共接口说明只描述当时基线，不代表当前契约。本记录不表示已连接真实账户、已使用 Testnet、已实盘下单或已部署。

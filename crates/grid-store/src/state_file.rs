@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::de::{DeserializeOwned, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -165,10 +166,51 @@ pub enum SaveFault {
     DirectorySync,
 }
 
+/// 一份数据根的一把进程独占锁；同进程账户通过 `Arc` 共享，路径不由调用方另行指定。
+pub struct StateRoot {
+    root: PathBuf,
+    runtime_lock: FileLock,
+}
+impl StateRoot {
+    /// 允许创建缺失的数据根，但不初始化任何账户。
+    pub fn create(root: impl Into<PathBuf>) -> Result<Self, StoreError> {
+        Self::create_with_sync(root.into(), sync_dir)
+    }
+    fn create_with_sync(
+        root: PathBuf,
+        mut sync: impl FnMut(&Path) -> Result<(), StoreError>,
+    ) -> Result<Self, StoreError> {
+        check_root_directory(&root)?;
+        create_state_root(&root, &mut sync)?;
+        Self::open(root)
+    }
+    /// 只打开已存在的数据根，不创建根目录或账户状态。
+    pub fn open(root: impl Into<PathBuf>) -> Result<Self, StoreError> {
+        let root = root.into();
+        check_root_directory(&root)?;
+        if !root.exists() {
+            return Err(StoreError::MissingState);
+        }
+        let path = root.join("runtime.lock");
+        plain_file(&path)?;
+        let runtime_lock = FileLock::acquire(&path)?;
+        let guard = Self { root, runtime_lock };
+        guard.check_locked_file()?;
+        Ok(guard)
+    }
+    fn check_locked_file(&self) -> Result<(), StoreError> {
+        check_root_directory(&self.root)?;
+        let path = self.root.join("runtime.lock");
+        plain_file(&path)?;
+        self.runtime_lock.verify_path(&path)?;
+        verify_mode(&path, 0o600)
+    }
+}
+
 pub struct StateFile {
     layout: AccountStateLayout,
     identity: AccountIdentity,
-    runtime_lock: FileLock,
+    root: Arc<StateRoot>,
     account_lock: FileLock,
     failed: bool,
     has_state: bool,
@@ -193,9 +235,29 @@ impl StateFile {
         // 序列化先于写入，避免不可序列化负载留下初始化痕迹。
         serialize(state)?;
         layout.check_directories()?;
-        create_state_root(&layout.root, &mut sync)?;
-        plain_file(&layout.runtime_lock_path)?;
-        let runtime_lock = FileLock::acquire(&layout.runtime_lock_path)?;
+        let root = Arc::new(StateRoot::create_with_sync(layout.root.clone(), &mut sync)?);
+        Self::initialize_locked(root, layout, identity, state, sync)
+    }
+    /// 共享进程根锁，仍为每个账户取得独占锁；只允许显式初始化空账户目录。
+    pub fn initialize_in_root<T: Serialize>(
+        root: Arc<StateRoot>,
+        identity: AccountIdentity,
+        state: &AccountState<T>,
+    ) -> Result<Self, StoreError> {
+        let layout = AccountStateLayout::new(root.root.clone(), &identity)?;
+        state.validate(&identity)?;
+        serialize(state)?;
+        layout.check_directories()?;
+        Self::initialize_locked(root, layout, identity, state, sync_dir)
+    }
+    fn initialize_locked<T: Serialize>(
+        root: Arc<StateRoot>,
+        layout: AccountStateLayout,
+        identity: AccountIdentity,
+        state: &AccountState<T>,
+        mut sync: impl FnMut(&Path) -> Result<(), StoreError>,
+    ) -> Result<Self, StoreError> {
+        root.check_locked_file()?;
         if layout.account_dir.exists()
             && fs::read_dir(&layout.account_dir)
                 .map_err(|_| io("read initialization directory"))?
@@ -207,10 +269,22 @@ impl StateFile {
         create_dir_mode_with_sync(&layout.exchange_dir, &mut sync)?;
         create_dir_mode_with_sync(&layout.account_dir, &mut sync)?;
         let account_lock = FileLock::acquire(&layout.account_lock_path)?;
+        // 等待账户锁期间可能已有另一初始化完成；持锁后必须重新确认空账户。
+        root.check_locked_file()?;
+        layout.check_directories()?;
+        account_lock.verify_path(&layout.account_lock_path)?;
+        for entry in fs::read_dir(&layout.account_dir)
+            .map_err(|_| io("read locked initialization directory"))?
+        {
+            let entry = entry.map_err(|_| io("read locked initialization entry"))?;
+            if entry.file_name() != ACCOUNT_LOCK {
+                return Err(StoreError::IncompatibleStateDirectory);
+            }
+        }
         let mut store = Self {
             layout,
             identity,
-            runtime_lock,
+            root,
             account_lock,
             failed: false,
             has_state: false,
@@ -243,12 +317,36 @@ impl StateFile {
         if !layout.state_path.exists() {
             return Err(StoreError::MissingState);
         }
-        let runtime_lock = FileLock::acquire(&layout.runtime_lock_path)?;
+        let root = Arc::new(StateRoot::open(layout.root.clone())?);
+        Self::open_locked(root, layout, identity)
+    }
+    /// 使用同一进程根锁打开已有账户；不创建空状态，不提升临时文件。
+    pub fn open_in_root<T: DeserializeOwned>(
+        root: Arc<StateRoot>,
+        identity: AccountIdentity,
+    ) -> Result<(Self, AccountState<T>), StoreError> {
+        root.check_locked_file()?;
+        let layout = AccountStateLayout::new(root.root.clone(), &identity)?;
+        layout.check_directories()?;
+        if !layout.account_dir.exists() {
+            return Err(StoreError::MissingState);
+        }
+        layout.check_entries()?;
+        if !layout.state_path.exists() {
+            return Err(StoreError::MissingState);
+        }
+        Self::open_locked(root, layout, identity)
+    }
+    fn open_locked<T: DeserializeOwned>(
+        root: Arc<StateRoot>,
+        layout: AccountStateLayout,
+        identity: AccountIdentity,
+    ) -> Result<(Self, AccountState<T>), StoreError> {
         let account_lock = FileLock::acquire(&layout.account_lock_path)?;
         let store = Self {
             layout,
             identity,
-            runtime_lock,
+            root,
             account_lock,
             failed: false,
             has_state: true,
@@ -304,8 +402,7 @@ impl StateFile {
     }
     fn check_locked_files(&self) -> Result<(), StoreError> {
         self.layout.check_entries()?;
-        self.runtime_lock
-            .verify_path(&self.layout.runtime_lock_path)?;
+        self.root.check_locked_file()?;
         self.account_lock
             .verify_path(&self.layout.account_lock_path)?;
         verify_mode(&self.layout.exchange_dir, 0o700)?;
@@ -362,6 +459,16 @@ impl StateFile {
         }
         sync_dir(&self.layout.account_dir)
     }
+}
+fn check_root_directory(root: &Path) -> Result<(), StoreError> {
+    if let Ok(meta) = fs::symlink_metadata(root)
+        && (meta.file_type().is_symlink() || !meta.is_dir())
+    {
+        return Err(StoreError::StateCorrupt(
+            "state directory is not a plain directory".into(),
+        ));
+    }
+    Ok(())
 }
 fn create_state_root(
     root: &Path,
@@ -578,5 +685,52 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn concurrent_initialization_never_overwrites_an_account_completed_while_waiting() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = TestDir::new();
+        let root = Arc::new(StateRoot::create(&dir.0).unwrap());
+        let identity = AccountIdentity {
+            exchange_id: "mock".into(),
+            account_id: "account".into(),
+        };
+        let layout = AccountStateLayout::new(&dir.0, &identity).unwrap();
+        let (paused_tx, paused_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        let first_root = root.clone();
+        let first_identity = identity.clone();
+        let account = layout.account_dir.clone();
+        let worker = std::thread::spawn(move || {
+            let state: AccountState<()> =
+                AccountState::new(first_identity.clone(), BTreeMap::new(), 1);
+            let mut paused = false;
+            StateFile::initialize_locked(first_root, layout, first_identity, &state, |path| {
+                if path == account && !paused {
+                    paused = true;
+                    paused_tx.send(()).unwrap();
+                    resume_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+                sync_dir(path)
+            })
+        });
+        paused_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let completed = AccountState::<()>::new(identity.clone(), BTreeMap::new(), 2);
+        let store =
+            StateFile::initialize_in_root(root.clone(), identity.clone(), &completed).unwrap();
+        drop(store);
+        resume_tx.send(()).unwrap();
+        let late_result = worker.join().unwrap();
+        let accepted = late_result.is_ok();
+        drop(late_result);
+        let (_, restored) = StateFile::open_in_root::<()>(root, identity).unwrap();
+        assert!(
+            !accepted,
+            "late initializer overwrote completed state: {restored:?}"
+        );
+        assert_eq!(restored, completed);
     }
 }
