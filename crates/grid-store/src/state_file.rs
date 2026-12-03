@@ -9,7 +9,7 @@ use serde::de::{DeserializeOwned, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::StoreError;
-use crate::layout::{FileLock, create_dir_mode, create_private_file, validate_id};
+use crate::layout::{FileLock, create_dir_mode_with_sync, create_private_file, validate_id};
 use crate::snapshot::sync_dir;
 
 pub const STATE_SCHEMA_VERSION: u32 = 1;
@@ -180,12 +180,20 @@ impl StateFile {
         identity: AccountIdentity,
         state: &AccountState<T>,
     ) -> Result<Self, StoreError> {
+        Self::initialize_with_sync(root, identity, state, sync_dir)
+    }
+    fn initialize_with_sync<T: Serialize>(
+        root: impl Into<PathBuf>,
+        identity: AccountIdentity,
+        state: &AccountState<T>,
+        mut sync: impl FnMut(&Path) -> Result<(), StoreError>,
+    ) -> Result<Self, StoreError> {
         let layout = AccountStateLayout::new(root, &identity)?;
         state.validate(&identity)?;
         // 序列化先于写入，避免不可序列化负载留下初始化痕迹。
         serialize(state)?;
         layout.check_directories()?;
-        create_state_root(&layout.root, sync_dir)?;
+        create_state_root(&layout.root, &mut sync)?;
         plain_file(&layout.runtime_lock_path)?;
         let runtime_lock = FileLock::acquire(&layout.runtime_lock_path)?;
         if layout.account_dir.exists()
@@ -196,8 +204,8 @@ impl StateFile {
         {
             return Err(StoreError::IncompatibleStateDirectory);
         }
-        create_dir_mode(&layout.exchange_dir)?;
-        create_dir_mode(&layout.account_dir)?;
+        create_dir_mode_with_sync(&layout.exchange_dir, &mut sync)?;
+        create_dir_mode_with_sync(&layout.account_dir, &mut sync)?;
         let account_lock = FileLock::acquire(&layout.account_lock_path)?;
         let mut store = Self {
             layout,
@@ -214,8 +222,10 @@ impl StateFile {
             .map_err(|_| io("write initialization marker"))?;
         file.sync_all()
             .map_err(|_| io("sync initialization marker"))?;
-        sync_dir(&store.layout.account_dir)?;
-        sync_dir(&store.layout.root)?;
+        sync(&store.layout.account_dir)?;
+        // 既有空账户目录也可能是创建后同步失败的残留，必须确认其父目录项。
+        sync(&store.layout.exchange_dir)?;
+        sync(&store.layout.root)?;
         store.save(state)?;
         Ok(store)
     }
@@ -573,5 +583,74 @@ mod tests {
                 .windows(2)
                 .any(|paths| paths == [root.clone(), parent.clone()])
         );
+    }
+
+    #[test]
+    fn initialization_confirms_the_parent_of_an_empty_residual_account_directory() {
+        let dir = TestDir::new();
+        let root = dir.0.join("data");
+        let exchange = root.join("mock");
+        let account = exchange.join("account");
+        // A failed directory sync in create_dir_mode leaves exactly this empty path.
+        fs::create_dir_all(&account).unwrap();
+        let identity = AccountIdentity {
+            exchange_id: "mock".into(),
+            account_id: "account".into(),
+        };
+        let state: AccountState<()> = AccountState::new(identity.clone(), BTreeMap::new(), 1);
+        let mut synced = vec![];
+        let store = StateFile::initialize_with_sync(&root, identity, &state, |path| {
+            sync_dir(path)?;
+            synced.push(path.to_path_buf());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(store.load::<()>().unwrap(), state);
+        for required in [account, exchange, root] {
+            assert!(
+                synced.contains(&required),
+                "unconfirmed directory: {required:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn initialization_retries_after_each_account_creation_sync_failure() {
+        for fail_parent in [false, true] {
+            let dir = TestDir::new();
+            let root = dir.0.join("data");
+            let exchange = root.join("mock");
+            let account = exchange.join("account");
+            let identity = AccountIdentity {
+                exchange_id: "mock".into(),
+                account_id: "account".into(),
+            };
+            let state: AccountState<()> = AccountState::new(identity.clone(), BTreeMap::new(), 1);
+            let failure_path = if fail_parent { &exchange } else { &account };
+            assert!(
+                StateFile::initialize_with_sync(&root, identity.clone(), &state, |path| {
+                    if account.exists() && path == failure_path {
+                        return Err(io("injected account creation sync failure"));
+                    }
+                    sync_dir(path)
+                })
+                .is_err()
+            );
+            assert!(fs::read_dir(&account).unwrap().next().is_none());
+            let mut synced = vec![];
+            let store = StateFile::initialize_with_sync(&root, identity, &state, |path| {
+                sync_dir(path)?;
+                synced.push(path.to_path_buf());
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(store.load::<()>().unwrap(), state);
+            for required in [&account, &exchange, &root] {
+                assert!(
+                    synced.contains(required),
+                    "unconfirmed directory: {required:?}"
+                );
+            }
+        }
     }
 }

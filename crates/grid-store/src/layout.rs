@@ -251,6 +251,13 @@ pub fn verify_permissions(layout: &DataLayout) -> Result<(), StoreError> {
 /// 创建（非递归）单级 0700 目录；新建时同步该目录及其父目录，使目录项在
 /// 任何文件提交被确认之前已经持久化。已存在目录只校正权限。
 pub(crate) fn create_dir_mode(path: &Path) -> Result<(), StoreError> {
+    create_dir_mode_with_sync(path, sync_dir)
+}
+
+pub(crate) fn create_dir_mode_with_sync(
+    path: &Path,
+    mut sync: impl FnMut(&Path) -> Result<(), StoreError>,
+) -> Result<(), StoreError> {
     let existed = path.exists();
     if !existed {
         let mut builder = DirBuilder::new();
@@ -262,8 +269,10 @@ pub(crate) fn create_dir_mode(path: &Path) -> Result<(), StoreError> {
         builder
             .create(path)
             .map_err(|e| StoreError::Io(format!("create dir {}: {e}", path.display())))?;
-        sync_dir(path)?;
-        sync_parent(path)?;
+        sync(path)?;
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            sync(parent)?;
+        }
     }
     // 已存在目录也要保证 0700。
     #[cfg(unix)]
