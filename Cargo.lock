@@ -11,6 +11,7 @@ dependencies = [
  "futures-util",
  "grid-core",
  "grid-runtime",
+ "grid-store",
  "http",
  "rust_decimal",
  "serde",

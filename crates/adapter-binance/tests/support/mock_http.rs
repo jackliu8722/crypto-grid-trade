@@ -4,6 +4,8 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
+type RequestHandler = Arc<dyn Fn(&RecordedRequest) -> MockResponse + Send + Sync>;
+
 #[derive(Clone, Debug)]
 enum Fault {
     None,
@@ -68,9 +70,10 @@ struct State {
     requests: Vec<RecordedRequest>,
     stop: bool,
     enforce_spot_filters: bool,
+    handler: Option<RequestHandler>,
 }
 
-/// 阻塞 TCP 的单线程 HTTP/1.1 模拟服务；每个连接只处理一个请求后关闭。
+/// 阻塞 TCP HTTP/1.1 模拟服务；独立连接允许一个交易对超时而其它交易对继续。
 pub struct MockExchange {
     pub base_url: String,
     state: Arc<Mutex<State>>,
@@ -81,14 +84,25 @@ pub struct MockExchange {
 impl MockExchange {
     /// 独立模拟交易所规则：step=0.001、数量 0.001..1000、名义额 10..1000000。
     pub fn start_with_spot_filters(responses: Vec<MockResponse>) -> Self {
-        Self::start_internal(responses, true)
+        Self::start_internal(responses, true, None)
     }
 
     pub fn start(responses: Vec<MockResponse>) -> Self {
-        Self::start_internal(responses, false)
+        Self::start_internal(responses, false, None)
     }
 
-    fn start_internal(responses: Vec<MockResponse>, enforce_spot_filters: bool) -> Self {
+    pub fn start_handler(
+        handler: impl Fn(&RecordedRequest) -> MockResponse + Send + Sync + 'static,
+    ) -> Self {
+        Self::start_internal(vec![], false, Some(Arc::new(handler)))
+    }
+
+    fn start_internal(
+        responses: Vec<MockResponse>,
+        enforce_spot_filters: bool,
+        handler: Option<RequestHandler>,
+    ) -> Self {
+        let concurrent = handler.is_some();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let state = Arc::new(Mutex::new(State {
@@ -96,11 +110,13 @@ impl MockExchange {
             requests: Vec::new(),
             stop: false,
             enforce_spot_filters,
+            handler,
         }));
         let shared = state.clone();
         let release = Arc::new((Mutex::new(false), Condvar::new()));
         let release_server = release.clone();
         let handle = std::thread::spawn(move || {
+            let mut workers = vec![];
             loop {
                 if shared.lock().unwrap().stop {
                     break;
@@ -108,8 +124,22 @@ impl MockExchange {
                 let Ok((stream, _)) = listener.accept() else {
                     break;
                 };
-                handle_connection(stream, &shared, &release_server);
+                if concurrent {
+                    let state = shared.clone();
+                    let release = release_server.clone();
+                    workers.push(std::thread::spawn(move || {
+                        handle_connection(stream, &state, &release);
+                    }));
+                } else {
+                    // Existing FIFO fixtures retain their original processing order.
+                    handle_connection(stream, &shared, &release_server);
+                }
             }
+            let mut failed = false;
+            for worker in workers {
+                failed |= worker.join().is_err();
+            }
+            assert!(!failed, "local HTTP request callback failed");
         });
         Self {
             base_url: format!("http://{addr}"),
@@ -137,7 +167,10 @@ impl Drop for MockExchange {
         // 触发一次连接让 accept 退出。
         let _ = TcpStream::connect(self.base_url.trim_start_matches("http://"));
         if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+            let result = handle.join();
+            if !std::thread::panicking() {
+                result.expect("local HTTP fixture worker failed");
+            }
         }
     }
 }
@@ -150,6 +183,9 @@ fn handle_connection(
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut request_line = String::new();
     if reader.read_line(&mut request_line).is_err() {
+        return;
+    }
+    if request_line.is_empty() {
         return;
     }
     let mut parts = request_line.split_whitespace();
@@ -179,20 +215,23 @@ fn handle_connection(
         target,
         body: String::from_utf8_lossy(&body).into_owned(),
     };
-    let response = {
+    let (handler, response) = {
         let mut state = state.lock().unwrap();
         let rejection = state
             .enforce_spot_filters
             .then(|| filter_rejection(&request))
             .flatten();
-        state.requests.push(request);
-        rejection.unwrap_or_else(|| {
+        state.requests.push(request.clone());
+        let handler = state.handler.clone();
+        let response = rejection.unwrap_or_else(|| {
             state
                 .responses
                 .pop_front()
                 .unwrap_or_else(|| MockResponse::json(200, "{}"))
-        })
+        });
+        (handler, response)
     };
+    let response = handler.map_or(response, |handler| handler(&request));
     match response.fault {
         Fault::Disconnect => return,
         Fault::Timeout => {

@@ -5,6 +5,7 @@
 
 pub mod mock_http;
 pub mod mock_ws;
+pub mod stateful_http;
 
 pub use mock_http::{MockExchange, MockResponse};
 pub use mock_ws::MockWs;

@@ -16,6 +16,7 @@ tokio = { version = "1", features = ["rt", "sync", "time"] }
 
 [dev-dependencies]
 grid-runtime = { path = "../grid-runtime" }
+grid-store = { path = "../grid-store" }
 futures-util = "0.3"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "macros"] }
 tokio-tungstenite = "0.26"
