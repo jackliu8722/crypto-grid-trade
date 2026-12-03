@@ -23,6 +23,43 @@ fn explicit_initialization_round_trips_fixed_grid_stop_and_pending_orders() {
 }
 
 #[test]
+fn initialization_creates_a_missing_multilevel_root_and_reopens_saved_state() {
+    let dir = TestDir::new("nested-root");
+    let root = dir.path().join("new-parent/data");
+    let initial = state(1);
+    let store = StateFile::initialize(&root, identity(), &initial).unwrap();
+    assert_eq!(store.load::<Strategy>().unwrap(), initial);
+    drop(store);
+    let (_, restored) = StateFile::open::<Strategy>(&root, identity()).unwrap();
+    assert_eq!(restored, initial);
+}
+
+#[cfg(unix)]
+#[test]
+fn initialization_preserves_existing_root_and_ancestor_permissions_and_contents() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TestDir::new("root-preserved");
+    let root = dir.path().join("data");
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o750)).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(dir.path().join("parent-entry"), b"parent").unwrap();
+    fs::write(root.join("root-entry"), b"root").unwrap();
+    let _store = StateFile::initialize(&root, identity(), &state(1)).unwrap();
+    for (path, mode) in [(dir.path(), 0o750), (root.as_path(), 0o755)] {
+        assert_eq!(
+            fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            mode
+        );
+    }
+    assert_eq!(
+        fs::read(dir.path().join("parent-entry")).unwrap(),
+        b"parent"
+    );
+    assert_eq!(fs::read(root.join("root-entry")).unwrap(), b"root");
+}
+
+#[test]
 fn missing_state_is_never_implicitly_initialized() {
     let dir = TestDir::new("missing");
     assert!(matches!(

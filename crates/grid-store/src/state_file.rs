@@ -185,13 +185,7 @@ impl StateFile {
         // 序列化先于写入，避免不可序列化负载留下初始化痕迹。
         serialize(state)?;
         layout.check_directories()?;
-        if !layout.root.exists() {
-            fs::create_dir_all(&layout.root).map_err(|_| io("create state root"))?;
-            sync_dir(&layout.root)?;
-            if let Some(parent) = layout.root.parent().filter(|p| !p.as_os_str().is_empty()) {
-                sync_dir(parent)?;
-            }
-        }
+        create_state_root(&layout.root, sync_dir)?;
         plain_file(&layout.runtime_lock_path)?;
         let runtime_lock = FileLock::acquire(&layout.runtime_lock_path)?;
         if layout.account_dir.exists()
@@ -359,6 +353,36 @@ impl StateFile {
         sync_dir(&self.layout.account_dir)
     }
 }
+fn create_state_root(
+    root: &Path,
+    mut sync: impl FnMut(&Path) -> Result<(), StoreError>,
+) -> Result<(), StoreError> {
+    let ancestors: Vec<_> = root
+        .ancestors()
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect();
+    for path in ancestors.into_iter().rev() {
+        match fs::metadata(path) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Err(io("state root ancestor is not a directory")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(path).map_err(|_| io("create state root directory"))?;
+            }
+            Err(_) => return Err(io("inspect state root ancestor")),
+        }
+        // 既有目录也可能来自中断的初始化，不能把“存在”当作目录项已刷盘。
+        sync(path)?;
+        if let Some(parent) = path.parent() {
+            let parent = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            sync(parent)?;
+        }
+    }
+    Ok(())
+}
 fn serialize<T: Serialize>(state: &AccountState<T>) -> Result<Vec<u8>, StoreError> {
     serde_json::to_vec(state)
         .map_err(|_| StoreError::StateCorrupt("state serialization failed".into()))
@@ -408,4 +432,146 @@ fn verify_mode(path: &Path, mode: u32) -> Result<(), StoreError> {
     #[cfg(not(unix))]
     let _ = (path, mode);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TestDir(PathBuf);
+    impl TestDir {
+        fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "grid-state-root-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[test]
+    fn state_root_syncs_each_new_directory_and_its_parent_before_creating_descendants() {
+        let dir = TestDir::new();
+        let parent = dir.0.join("new-parent");
+        let root = parent.join("data");
+        let expected = vec![parent.clone(), dir.0.clone(), root.clone(), parent];
+        let mut synced = vec![];
+        create_state_root(&root, |path| {
+            if path == expected[0] && !synced.contains(&expected[0]) {
+                assert!(
+                    !root.exists(),
+                    "descendant created before parent was synced"
+                );
+            }
+            sync_dir(path)?;
+            synced.push(path.to_path_buf());
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            synced
+                .windows(expected.len())
+                .any(|paths| paths == expected)
+        );
+    }
+
+    #[test]
+    fn state_root_sync_failure_stops_before_creating_further_directories() {
+        let probe = TestDir::new();
+        let mut calls = 0;
+        create_state_root(&probe.0.join("new-parent/data"), |path| {
+            sync_dir(path)?;
+            calls += 1;
+            Ok(())
+        })
+        .unwrap();
+        for failure in 0..calls {
+            let dir = TestDir::new();
+            let parent = dir.0.join("new-parent");
+            let root = parent.join("data");
+            let mut synced = vec![];
+            let result = create_state_root(&root, |path| {
+                synced.push(path.to_path_buf());
+                if synced.len() == failure + 1 {
+                    return Err(io("injected state root sync failure"));
+                }
+                sync_dir(path)
+            });
+            assert!(result.is_err(), "failure {failure} was ignored");
+            assert_eq!(synced.len(), failure + 1);
+            if failure + 1 < calls - 1 {
+                assert!(
+                    !root.exists(),
+                    "created descendant after failed ancestor sync"
+                );
+            }
+            assert!(!root.join("runtime.lock").exists());
+        }
+    }
+
+    #[test]
+    fn state_root_retry_confirms_ancestors_left_by_a_failed_sync() {
+        let dir = TestDir::new();
+        let parent = dir.0.join("new-parent");
+        let root = parent.join("data");
+        assert!(
+            create_state_root(&root, |path| {
+                if path == parent {
+                    Err(io("injected sync failure"))
+                } else {
+                    sync_dir(path)
+                }
+            })
+            .is_err()
+        );
+        assert!(parent.is_dir());
+        assert!(!root.exists());
+        let mut synced = vec![];
+        create_state_root(&root, |path| {
+            sync_dir(path)?;
+            synced.push(path.to_path_buf());
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            synced
+                .windows(2)
+                .any(|paths| paths == [parent.clone(), dir.0.clone()]),
+            "retry never confirmed the existing ancestor directory entry"
+        );
+    }
+
+    #[test]
+    fn state_root_confirms_an_existing_complete_path_before_initialization() {
+        let dir = TestDir::new();
+        let parent = dir.0.join("new-parent");
+        let root = parent.join("data");
+        fs::create_dir_all(&root).unwrap();
+        let mut synced = vec![];
+        create_state_root(&root, |path| {
+            sync_dir(path)?;
+            synced.push(path.to_path_buf());
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            synced
+                .windows(2)
+                .any(|paths| paths == [parent.clone(), dir.0.clone()])
+        );
+        assert!(
+            synced
+                .windows(2)
+                .any(|paths| paths == [root.clone(), parent.clone()])
+        );
+    }
 }
