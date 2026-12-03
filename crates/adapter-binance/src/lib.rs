@@ -104,6 +104,15 @@ impl ExchangeAdapter for BinanceAdapter {
         Box::pin(async move { rest::place_maker(&self.rest, &self.config.account, request).await })
     }
 
+    fn open_orders<'a>(
+        &'a self,
+        instrument: &'a InstrumentId,
+    ) -> AdapterFuture<'a, Vec<exchange_api::OrderSnapshot>> {
+        Box::pin(
+            async move { rest::open_orders(&self.rest, &self.config.account, instrument).await },
+        )
+    }
+
     fn query_order<'a>(&'a self, key: &'a OrderKey) -> AdapterFuture<'a, QueryObservation> {
         Box::pin(async move { rest::query_order(&self.rest, key).await })
     }

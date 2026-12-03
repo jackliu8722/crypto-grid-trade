@@ -349,3 +349,50 @@ fn error_text_never_leaks_credentials() {
     assert!(!rendered.contains("fake-secret"));
     let _ = Arc::new(());
 }
+
+#[test]
+fn open_orders_is_symbol_scoped_and_pending_cancel_never_means_terminal() {
+    let response = new_order_response("PENDING_CANCEL", "0.01");
+    let server = MockExchange::start(vec![MockResponse::json(
+        200,
+        &format!("[{}]", response.body),
+    )]);
+    let adapter = BinanceAdapter::new(config(&server)).unwrap();
+    let orders = runtime()
+        .block_on(adapter.open_orders(&instrument()))
+        .unwrap();
+    assert_eq!(orders.len(), 1);
+    assert!(!orders[0].status.is_terminal());
+    let requests = server.requests();
+    assert_eq!(requests[0].method, "GET");
+    assert!(requests[0].target.starts_with("/api/v3/openOrders?"));
+    assert!(requests[0].target.contains("symbol=BTCUSDT"));
+}
+
+#[test]
+fn open_orders_malformed_response_is_error_not_empty_list() {
+    let server = MockExchange::start(vec![MockResponse::json(200, "{}")]);
+    let adapter = BinanceAdapter::new(config(&server)).unwrap();
+    assert!(
+        runtime()
+            .block_on(adapter.open_orders(&instrument()))
+            .is_err()
+    );
+}
+
+#[test]
+fn terminal_query_or_cancel_missing_execution_fields_cannot_claim_zero() {
+    for method in ["query", "cancel"] {
+        let server = MockExchange::start(vec![MockResponse::json(
+            200,
+            r#"{"symbol":"BTCUSDT","orderId":42,"clientOrderId":"buy-920","status":"CANCELED"}"#,
+        )]);
+        let adapter = BinanceAdapter::new(config(&server)).unwrap();
+        let key = key("buy-920", Some("42"));
+        if method == "query" {
+            assert!(runtime().block_on(adapter.query_order(&key)).is_err());
+        } else {
+            assert!(runtime().block_on(adapter.cancel_order(&key)).is_err());
+        }
+    }
+}

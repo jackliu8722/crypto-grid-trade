@@ -19,6 +19,7 @@ pub enum Call {
     EstimateFees { order: OrderDraft },
     ValidateOrder { order: OrderDraft },
     PlaceMaker { request: PreparedOrder },
+    OpenOrders { instrument: InstrumentId },
     QueryOrder { key: OrderKey },
     CancelOrder { key: OrderKey },
     OrderFills { query: OrderFillQuery },
@@ -33,6 +34,7 @@ struct Queues {
     fees: VecDeque<Result<FeeEstimate, AdapterError>>,
     validations: VecDeque<Result<ValidationResult, AdapterError>>,
     submits: VecDeque<Result<SubmitObservation, AdapterError>>,
+    open_orders: VecDeque<Result<Vec<OrderSnapshot>, AdapterError>>,
     queries: VecDeque<Result<QueryObservation, AdapterError>>,
     cancels: VecDeque<Result<CancelObservation, AdapterError>>,
     fill_pages: VecDeque<Result<FillPage, AdapterError>>,
@@ -73,6 +75,19 @@ impl MockAdapter {
         self.state.lock().unwrap().queues.books.push_back(v);
     }
 
+    /// 模拟交易所原生符号映射；符号不匹配不能送入标准盘口。
+    pub fn arrange_native_book(
+        &self,
+        native: &str,
+        snapshot: BookSnapshot,
+    ) -> Result<(), AdapterError> {
+        if native != self.native_symbol {
+            return Err(AdapterError::InvalidOrder("unmapped native symbol".into()));
+        }
+        self.arrange_book(Ok(snapshot));
+        Ok(())
+    }
+
     pub fn arrange_balances(&self, v: Result<Vec<BalanceSnapshot>, AdapterError>) {
         self.state.lock().unwrap().queues.balances.push_back(v);
     }
@@ -87,6 +102,10 @@ impl MockAdapter {
 
     pub fn arrange_submit(&self, v: Result<SubmitObservation, AdapterError>) {
         self.state.lock().unwrap().queues.submits.push_back(v);
+    }
+
+    pub fn arrange_open_orders(&self, v: Result<Vec<OrderSnapshot>, AdapterError>) {
+        self.state.lock().unwrap().queues.open_orders.push_back(v);
     }
 
     pub fn arrange_query(&self, v: Result<QueryObservation, AdapterError>) {
@@ -186,6 +205,17 @@ impl ExchangeAdapter for MockAdapter {
             return Box::pin(async move { Err(AdapterError::Unsupported) });
         }
         let result = self.pop("place_maker", |q| &mut q.submits);
+        Box::pin(async move { result })
+    }
+
+    fn open_orders<'a>(
+        &'a self,
+        instrument: &'a InstrumentId,
+    ) -> AdapterFuture<'a, Vec<OrderSnapshot>> {
+        self.record(Call::OpenOrders {
+            instrument: instrument.clone(),
+        });
+        let result = self.pop("open_orders", |q| &mut q.open_orders);
         Box::pin(async move { result })
     }
 

@@ -39,7 +39,9 @@ pub fn order_status(raw: &str) -> Option<OrderStatus> {
         "NEW" | "PENDING_NEW" => Some(OrderStatus::Open),
         "PARTIALLY_FILLED" => Some(OrderStatus::PartiallyFilled),
         "FILLED" => Some(OrderStatus::Filled),
-        "CANCELED" | "PENDING_CANCEL" => Some(OrderStatus::Canceled),
+        "CANCELED" => Some(OrderStatus::Canceled),
+        // 官方枚举目前标记 unused；若观察到它，保留活动占位，不能确认撤单。
+        "PENDING_CANCEL" => Some(OrderStatus::Open),
         "EXPIRED" | "EXPIRED_IN_MATCH" => Some(OrderStatus::Expired),
         "REJECTED" => Some(OrderStatus::Rejected),
         _ => None,

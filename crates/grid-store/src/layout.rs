@@ -12,6 +12,27 @@ pub struct FileLock {
 }
 
 impl FileLock {
+    /// 检查路径仍指向本句柄锁定的文件，防止删锁文件后继续保存。
+    pub(crate) fn verify_path(&self, path: &Path) -> Result<(), StoreError> {
+        let current = fs::symlink_metadata(path)
+            .map_err(|_| StoreError::LockHeld("lock path missing".into()))?;
+        if !current.is_file() || current.file_type().is_symlink() {
+            return Err(StoreError::LockHeld("lock path replaced".into()));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let held = self
+                ._file
+                .metadata()
+                .map_err(|_| StoreError::LockHeld("cannot inspect held lock".into()))?;
+            if current.dev() != held.dev() || current.ino() != held.ino() || current.nlink() != 1 {
+                return Err(StoreError::LockHeld("lock path replaced".into()));
+            }
+        }
+        Ok(())
+    }
+
     /// 以独占、非阻塞方式取得锁；已被占用返回 `LockHeld`，不使用 PID 文件替代。
     pub fn acquire(path: &Path) -> Result<Self, StoreError> {
         let file = create_private_file(path, false)?;
@@ -229,7 +250,7 @@ pub fn verify_permissions(layout: &DataLayout) -> Result<(), StoreError> {
 
 /// 创建（非递归）单级 0700 目录；新建时同步该目录及其父目录，使目录项在
 /// 任何文件提交被确认之前已经持久化。已存在目录只校正权限。
-fn create_dir_mode(path: &Path) -> Result<(), StoreError> {
+pub(crate) fn create_dir_mode(path: &Path) -> Result<(), StoreError> {
     let existed = path.exists();
     if !existed {
         let mut builder = DirBuilder::new();

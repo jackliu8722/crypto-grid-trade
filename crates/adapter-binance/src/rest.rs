@@ -166,6 +166,53 @@ fn submit_from_error(
     }
 }
 
+/// 官方 REST `GET /api/v3/openOrders`，显式限定标的，不扫描全账户。
+pub async fn open_orders(
+    rest: &RestApi,
+    account: &AccountKey,
+    instrument: &InstrumentId,
+) -> Result<Vec<OrderSnapshot>, AdapterError> {
+    let response: Vec<OrderResponse> = call(
+        rest,
+        "/api/v3/openOrders",
+        Method::GET,
+        params([("symbol", json!(symbol(instrument)))]),
+        true,
+    )
+    .await
+    .map_err(|e| e.into_adapter_error())?;
+    response
+        .into_iter()
+        .map(|raw| {
+            if raw.symbol != symbol(instrument) {
+                return Err(AdapterError::Unsupported);
+            }
+            let client = raw.client_order_id.ok_or(AdapterError::Unsupported)?;
+            if client.is_empty() {
+                return Err(AdapterError::Unsupported);
+            }
+            Ok(OrderSnapshot {
+                key: order_key(account, instrument, &client, Some(raw.order_id)),
+                status: raw
+                    .status
+                    .as_deref()
+                    .and_then(order_status)
+                    .ok_or(AdapterError::Unsupported)?,
+                filled_qty: parse_base(
+                    raw.executed_qty
+                        .as_deref()
+                        .ok_or(AdapterError::Unsupported)?,
+                )?,
+                cumulative_quote: parse_quote(
+                    raw.cumulative_quote
+                        .as_deref()
+                        .ok_or(AdapterError::Unsupported)?,
+                )?,
+            })
+        })
+        .collect()
+}
+
 /// 契约 G7、G8：按客户端 ID 查单。
 pub async fn query_order(rest: &RestApi, key: &OrderKey) -> Result<QueryObservation, AdapterError> {
     let query = params([
@@ -183,8 +230,18 @@ pub async fn query_order(rest: &RestApi, key: &OrderKey) -> Result<QueryObservat
         .as_deref()
         .and_then(order_status)
         .ok_or(AdapterError::Unsupported)?;
-    let filled_qty = parse_base(response.executed_qty.as_deref().unwrap_or("0"))?;
-    let cumulative_quote = parse_quote(response.cumulative_quote.as_deref().unwrap_or("0"))?;
+    let filled_qty = parse_base(
+        response
+            .executed_qty
+            .as_deref()
+            .ok_or(AdapterError::OutcomeUnknown)?,
+    )?;
+    let cumulative_quote = parse_quote(
+        response
+            .cumulative_quote
+            .as_deref()
+            .ok_or(AdapterError::OutcomeUnknown)?,
+    )?;
     let observed = OrderKey::new(
         key.account.clone(),
         key.instrument.clone(),
@@ -217,7 +274,12 @@ pub async fn cancel_order(
             Err(ErrorClass::OutcomeUnknown) => return Ok(CancelObservation::OutcomeUnknown),
             Err(class) => return Err(class.into_adapter_error()),
         };
-    let final_filled_qty = parse_base(response.executed_qty.as_deref().unwrap_or("0"))?;
+    let final_filled_qty = parse_base(
+        response
+            .executed_qty
+            .as_deref()
+            .ok_or(AdapterError::OutcomeUnknown)?,
+    )?;
     let observed = OrderKey::new(
         key.account.clone(),
         key.instrument.clone(),

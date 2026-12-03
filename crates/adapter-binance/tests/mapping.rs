@@ -40,7 +40,7 @@ fn order_status_table_is_exhaustive_and_does_not_guess() {
         ("PARTIALLY_FILLED", OrderStatus::PartiallyFilled),
         ("FILLED", OrderStatus::Filled),
         ("CANCELED", OrderStatus::Canceled),
-        ("PENDING_CANCEL", OrderStatus::Canceled),
+        ("PENDING_CANCEL", OrderStatus::Open),
         ("EXPIRED", OrderStatus::Expired),
         ("EXPIRED_IN_MATCH", OrderStatus::Expired),
         ("REJECTED", OrderStatus::Rejected),

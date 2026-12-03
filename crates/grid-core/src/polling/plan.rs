@@ -1,0 +1,457 @@
+use super::*;
+use crate::model::CoreError;
+use crate::model::amount::{BaseQty, QuoteAmount, align_price_up};
+use crate::model::ids::{OrderKey, TimestampMillis};
+use crate::model::market::{BookSnapshot, InstrumentRules};
+use crate::model::order::OrderSide;
+use rust_decimal::Decimal;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObservedOrder {
+    pub key: OrderKey,
+    pub status: PollingStatus,
+    pub cumulative_qty: BaseQty,
+    pub cumulative_quote: QuoteAmount,
+    pub fills: Vec<RawFill>,
+    pub details_complete: bool,
+}
+/// 调用方必须先完成挂单、已知订单和成交分页查询，然后提供唯一盘口。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CycleObservation {
+    pub open_orders: Vec<ObservedOrder>,
+    pub known_orders: Vec<ObservedOrder>,
+    pub book: BookSnapshot,
+    pub now: TimestampMillis,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PollingAction {
+    Cancel {
+        key: OrderKey,
+    },
+    /// 参数在规划时固定；安装并持久化 state 后才可执行。
+    Place {
+        cell_index: usize,
+        order: PollingOrder,
+    },
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CyclePlan {
+    pub state: PollingState,
+    pub actions: Vec<PollingAction>,
+}
+
+/// 纯函数：失败不改变输入状态，不依赖执行阶段的盘口或请求结果。
+pub fn plan_cycle(
+    state: &PollingState,
+    config: &PollingConfig,
+    rules: &InstrumentRules,
+    observation: &CycleObservation,
+) -> Result<CyclePlan, CoreError> {
+    validate_polling_grid(&state.prices, config, rules)?;
+    if state.cells.len() + 1 != state.prices.len()
+        || observation.book.instrument != state.instrument
+        || observation.book.best_bid >= observation.book.best_ask
+        || observation.book.received_at > observation.now
+    {
+        return Err(CoreError::StateConflict(
+            "invalid state or cycle book".into(),
+        ));
+    }
+    validate_state(state)?;
+    let mut state = state.clone();
+    for seen in observation
+        .open_orders
+        .iter()
+        .chain(&observation.known_orders)
+    {
+        let Some(order) = state
+            .orders
+            .iter_mut()
+            .find(|o| o.key.client_order_id == seen.key.client_order_id)
+        else {
+            continue;
+        };
+        merge_observation(order, seen)?;
+    }
+    for i in 0..state.cells.len() {
+        reconcile_cell(&mut state, i, config, rules)?;
+    }
+    let mut actions = vec![];
+    // 撤旧永远只生成撤单动作，不在本轮假设旧单已经结束。
+    for order in &mut state.orders {
+        if order.status.is_terminal() || order.request_pending || order.cancel_pending {
+            continue;
+        }
+        let candidate = align_price_up(
+            order.target_price.max(observation.book.best_ask),
+            rules.price_tick,
+        )?;
+        let elapsed = observation.now.0.saturating_sub(order.listed_at.0);
+        if state.stopped
+            || (order.side == OrderSide::Sell
+                && elapsed >= config.reprice_wait_ms
+                && candidate < order.price)
+        {
+            order.cancel_pending = true;
+            actions.push(PollingAction::Cancel {
+                key: order.key.clone(),
+            });
+        }
+    }
+    if state.stopped {
+        return Ok(CyclePlan { state, actions });
+    }
+    // 先规划全部有来源的卖单，再统一决定买单缺口。
+    for i in 0..state.cells.len() {
+        if state.cells[i].phase != GridPhase::AwaitingSell {
+            continue;
+        }
+        let Some(bi) = state.cells[i].batch_index else {
+            continue;
+        };
+        let batch = &state.batches[bi];
+        let remaining = batch.planned_sell.checked_sub(batch.sold_qty)?;
+        let price = align_price_up(
+            batch.target_price.max(observation.book.best_ask),
+            rules.price_tick,
+        )?;
+        if !legal_order(price, remaining, rules)? || price <= observation.book.best_bid {
+            continue;
+        }
+        let order = prepare_order(
+            &mut state,
+            OrderSide::Sell,
+            i,
+            price,
+            remaining,
+            observation.now,
+        )?;
+        state.batches[bi]
+            .sell_order_ids
+            .push(order.key.client_order_id.clone());
+        state.cells[i].phase = GridPhase::SellOpen;
+        actions.push(PollingAction::Place {
+            cell_index: i,
+            order,
+        });
+    }
+    let in_range = observation.book.best_bid >= state.prices[0]
+        && observation.book.best_bid <= state.prices[state.prices.len() - 1];
+    if !in_range {
+        return Ok(CyclePlan { state, actions });
+    }
+    // 返买独立于最低数量目标；失败时保留 AwaitingRebuy，不丢后继动作。
+    for i in 0..state.cells.len() {
+        if state.cells[i].phase == GridPhase::AwaitingRebuy {
+            try_buy(&mut state, i, config, rules, observation, &mut actions)?;
+        }
+    }
+    let count = state.cells.iter().filter(|c| active_buy(&state, c)).count();
+    let mut deficit = config.initial_buy_levels.saturating_sub(count);
+    if !state.initialized {
+        for i in (0..state.cells.len()).rev() {
+            if deficit == 0 {
+                break;
+            }
+            if state.prices[i] < observation.book.best_bid
+                && try_buy(&mut state, i, config, rules, observation, &mut actions)?
+            {
+                deficit -= 1;
+            }
+        }
+        if state.cells.iter().any(|c| c.phase == GridPhase::BuyOpen) {
+            state.initialized = true;
+        }
+    } else {
+        // 活动买单全部终结后沿用持久化最低买点，不重新按当前盘口铺网格。
+        let reference = state
+            .cells
+            .iter()
+            .position(|c| active_buy(&state, c))
+            .or(state.lowest_buy_index);
+        if let Some(reference) = reference {
+            for i in (0..reference).rev() {
+                if deficit == 0 {
+                    break;
+                }
+                if try_buy(&mut state, i, config, rules, observation, &mut actions)? {
+                    deficit -= 1;
+                }
+            }
+        }
+    }
+    Ok(CyclePlan { state, actions })
+}
+
+fn merge_observation(order: &mut PollingOrder, seen: &ObservedOrder) -> Result<(), CoreError> {
+    if !order.key.matches(&seen.key) || seen.cumulative_qty > order.qty {
+        return Err(CoreError::AssetAnomaly(
+            "order identity or cumulative quantity conflict".into(),
+        ));
+    }
+    if order.status.is_terminal() && !seen.status.is_terminal() {
+        return Ok(());
+    }
+    if let Some(final_qty) = order.final_qty
+        && seen.status.is_terminal()
+        && (Some(seen.cumulative_quote) != order.final_quote
+            || final_qty != seen.cumulative_qty
+            || seen.status != order.status)
+    {
+        return Err(CoreError::AssetAnomaly(
+            "conflicting final order fact".into(),
+        ));
+    }
+    if seen.status == PollingStatus::Filled && seen.cumulative_qty != order.qty {
+        return Err(CoreError::AssetAnomaly(
+            "filled status has incomplete cumulative quantity".into(),
+        ));
+    }
+    if order.key.exchange_order_id.is_none() {
+        order.key.exchange_order_id = seen.key.exchange_order_id.clone();
+    }
+    order.status = seen.status;
+    order.request_pending = false;
+    if seen.status.is_terminal() {
+        order.cancel_pending = false;
+        order.final_qty = Some(seen.cumulative_qty);
+        order.final_quote = Some(seen.cumulative_quote);
+    }
+    for fill in &seen.fills {
+        order.merge_fill(fill)?;
+    }
+    order.details_complete |= seen.details_complete;
+    if order.gross_qty()? > seen.cumulative_qty || order.actual_quote()? > seen.cumulative_quote {
+        return Err(CoreError::AssetAnomaly(
+            "trade facts exceed cumulative execution".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn reconcile_cell(
+    state: &mut PollingState,
+    i: usize,
+    config: &PollingConfig,
+    rules: &InstrumentRules,
+) -> Result<(), CoreError> {
+    if state.cells[i].phase == GridPhase::BuyOpen {
+        let cid = state.cells[i]
+            .buy_order_id
+            .as_deref()
+            .ok_or_else(|| CoreError::StateConflict("buy cell missing order".into()))?;
+        let oi = state
+            .orders
+            .iter()
+            .position(|o| o.key.client_order_id == cid)
+            .ok_or_else(|| CoreError::StateConflict("unknown cell order".into()))?;
+        let buy = &state.orders[oi];
+        if buy.successor_prepared || !buy.facts_complete()? {
+            return Ok(());
+        }
+        let received = buy
+            .actual_received()?
+            .ok_or_else(|| CoreError::StateConflict("missing fees".into()))?;
+        if buy.gross_qty()?.get() == Decimal::ZERO {
+            state.cells[i].manual_cancelled = buy.status != PollingStatus::Rejected;
+            state.cells[i].phase = if buy.status == PollingStatus::Rejected {
+                GridPhase::AwaitingRebuy
+            } else {
+                GridPhase::Idle
+            };
+        } else {
+            let sized = size_sell(received, config.sell_ratio, rules.qty_step)?;
+            state.batches.push(PollingBatch {
+                buy_order_id: cid.to_owned(),
+                gross_qty: buy.gross_qty()?,
+                actual_received: received,
+                actual_buy_quote: buy.actual_quote()?,
+                planned_sell: sized.planned_sell,
+                sold_qty: BaseQty::new(Decimal::ZERO)?,
+                retained: sized.retained,
+                dust: sized.dust,
+                target_price: state.prices[i + 1],
+                sell_order_ids: vec![],
+                complete: false,
+            });
+            state.cells[i].batch_index = Some(state.batches.len() - 1);
+            state.cells[i].phase = GridPhase::AwaitingSell;
+        }
+        state.orders[oi].successor_prepared = true;
+    }
+    if state.cells[i].phase == GridPhase::SellOpen {
+        let bi = state.cells[i]
+            .batch_index
+            .ok_or_else(|| CoreError::StateConflict("sell cell missing batch".into()))?;
+        let mut sold = BaseQty::new(Decimal::ZERO)?;
+        let mut all_terminal = true;
+        for cid in &state.batches[bi].sell_order_ids {
+            let order = state
+                .orders
+                .iter()
+                .find(|o| &o.key.client_order_id == cid)
+                .ok_or_else(|| CoreError::StateConflict("unknown sell order".into()))?;
+            sold = sold.checked_add(order.final_qty.unwrap_or(order.gross_qty()?))?;
+            all_terminal &= order.facts_complete()?;
+        }
+        if sold > state.batches[bi].planned_sell || sold > state.batches[bi].actual_received {
+            return Err(CoreError::AssetAnomaly(
+                "sell execution exceeds batch source".into(),
+            ));
+        }
+        state.batches[bi].sold_qty = sold;
+        if all_terminal {
+            for cid in &state.batches[bi].sell_order_ids {
+                if let Some(order) = state
+                    .orders
+                    .iter_mut()
+                    .find(|o| &o.key.client_order_id == cid)
+                {
+                    order.successor_prepared = true;
+                }
+            }
+            if sold == state.batches[bi].planned_sell {
+                state.batches[bi].complete = true;
+                state.cells[i].phase = GridPhase::AwaitingRebuy;
+            } else {
+                state.cells[i].phase = GridPhase::AwaitingSell;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn prepare_order(
+    state: &mut PollingState,
+    side: OrderSide,
+    i: usize,
+    price: crate::model::amount::Price,
+    qty: BaseQty,
+    at: TimestampMillis,
+) -> Result<PollingOrder, CoreError> {
+    let id = state.sequence.allocate()?;
+    if state.orders.iter().any(|o| o.key.client_order_id == id) {
+        return Err(CoreError::StateConflict(
+            "order sequence reuses an existing ID".into(),
+        ));
+    }
+    let key = OrderKey::new(state.account.clone(), state.instrument.clone(), id, None);
+    let target = state.prices[i + usize::from(side == OrderSide::Sell)];
+    let order = PollingOrder::prepared(key, side, target, price, qty, at);
+    state.orders.push(order.clone());
+    Ok(order)
+}
+fn try_buy(
+    state: &mut PollingState,
+    i: usize,
+    config: &PollingConfig,
+    rules: &InstrumentRules,
+    obs: &CycleObservation,
+    actions: &mut Vec<PollingAction>,
+) -> Result<bool, CoreError> {
+    let cell = &state.cells[i];
+    if !matches!(cell.phase, GridPhase::Idle | GridPhase::AwaitingRebuy) || cell.manual_cancelled {
+        return Ok(false);
+    }
+    let price = state.prices[i];
+    let qty = buy_qty(price, config.grid_quote_amount, rules.qty_step)?;
+    if price >= obs.book.best_ask
+        || !legal_order(price, qty, rules)?
+        || !can_reserve_buy(state, notional(price, qty)?, config.strategy_budget)?
+    {
+        return Ok(false);
+    }
+    let order = prepare_order(state, OrderSide::Buy, i, price, qty, obs.now)?;
+    state.cells[i].buy_order_id = Some(order.key.client_order_id.clone());
+    state.cells[i].batch_index = None;
+    state.cells[i].phase = GridPhase::BuyOpen;
+    state.lowest_buy_index = Some(state.lowest_buy_index.map_or(i, |old| old.min(i)));
+    actions.push(PollingAction::Place {
+        cell_index: i,
+        order,
+    });
+    Ok(true)
+}
+
+// 网格占用与活动名额不同：终态待明细仍占格/成本，不再计入活动买单。
+fn active_buy(state: &PollingState, cell: &PollingCell) -> bool {
+    cell.phase == GridPhase::BuyOpen
+        && cell.buy_order_id.as_ref().is_some_and(|id| {
+            state
+                .orders
+                .iter()
+                .any(|o| &o.key.client_order_id == id && !o.status.is_terminal())
+        })
+}
+
+fn validate_state(state: &PollingState) -> Result<(), CoreError> {
+    use std::collections::BTreeSet;
+    let mut ids = BTreeSet::new();
+    for order in &state.orders {
+        if order.key.account != state.account
+            || order.key.instrument != state.instrument
+            || !order
+                .key
+                .client_order_id
+                .starts_with(&state.sequence.prefix)
+            || !ids.insert(&order.key.client_order_id)
+        {
+            return Err(CoreError::StateConflict(
+                "invalid or duplicate persisted order identity".into(),
+            ));
+        }
+    }
+    if state
+        .lowest_buy_index
+        .is_some_and(|i| i >= state.cells.len())
+    {
+        return Err(CoreError::StateConflict(
+            "invalid persisted lowest buy point".into(),
+        ));
+    }
+    let mut held_batches = BTreeSet::new();
+    for cell in &state.cells {
+        if let Some(batch) = cell.batch_index
+            && !held_batches.insert(batch)
+        {
+            return Err(CoreError::StateConflict(
+                "batch is held by multiple cells".into(),
+            ));
+        }
+        if cell.batch_index.is_some_and(|i| i >= state.batches.len())
+            || cell
+                .buy_order_id
+                .as_ref()
+                .is_some_and(|id| !ids.contains(id))
+        {
+            return Err(CoreError::StateConflict(
+                "invalid persisted cell reference".into(),
+            ));
+        }
+    }
+    let mut sell_ids = BTreeSet::new();
+    let mut buy_ids = BTreeSet::new();
+    for batch in &state.batches {
+        if !buy_ids.insert(&batch.buy_order_id)
+            || batch.sell_order_ids.iter().any(|id| !sell_ids.insert(id))
+        {
+            return Err(CoreError::StateConflict(
+                "batch source or sell identity is duplicated".into(),
+            ));
+        }
+        if !ids.contains(&batch.buy_order_id)
+            || batch.sell_order_ids.iter().any(|id| !ids.contains(id))
+            || batch.sold_qty > batch.planned_sell
+            || batch
+                .planned_sell
+                .checked_add(batch.retained)?
+                .checked_add(batch.dust)?
+                > batch.actual_received
+        {
+            return Err(CoreError::StateConflict(
+                "invalid persisted batch source".into(),
+            ));
+        }
+    }
+    Ok(())
+}

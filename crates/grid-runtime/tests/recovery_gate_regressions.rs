@@ -315,6 +315,13 @@ impl ExchangeAdapter for KeyAdapter {
             ),
         })))
     }
+    fn open_orders<'a>(
+        &'a self,
+        _instrument: &'a InstrumentId,
+    ) -> AdapterFuture<'a, Vec<exchange_api::OrderSnapshot>> {
+        Box::pin(async { Err(AdapterError::Unsupported) })
+    }
+
     fn query_order<'a>(&'a self, key: &'a OrderKey) -> AdapterFuture<'a, QueryObservation> {
         let mut st = self.state.lock().unwrap();
         st.queried.push(key.client_order_id.clone());

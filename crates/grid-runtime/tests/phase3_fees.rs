@@ -327,6 +327,13 @@ fn recovery_settles_third_asset_fee_without_valuation() {
         ) -> exchange_api::AdapterFuture<'a, SubmitObservation> {
             Box::pin(async { Err(exchange_api::AdapterError::Unsupported) })
         }
+        fn open_orders<'a>(
+            &'a self,
+            _instrument: &'a InstrumentId,
+        ) -> exchange_api::AdapterFuture<'a, Vec<exchange_api::OrderSnapshot>> {
+            Box::pin(async { Err(exchange_api::AdapterError::Unsupported) })
+        }
+
         fn query_order<'a>(
             &'a self,
             key: &'a OrderKey,

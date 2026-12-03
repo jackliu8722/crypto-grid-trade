@@ -1,4 +1,68 @@
-# 第一阶段验收与实际验证记录
+# 新版阶段 1 验收与实际验证记录
+
+日期：2026-12-02。依据需求 1.0、技术设计 1.0 与当前阶段 1 计划。本节是新版证据；下方历史记录仅证明旧实现，不映射到新版 A01–A23。
+
+## 新版对象与结论
+
+- 基线：`9247f4d`；分支 `feat/phase1-simplified`，用户指定的既有 worktree。开始时无未提交改动，基线 workspace 测试 361 passed / 0 failed。
+- 工具链：rustc 1.94.1；另实际使用 1.89.0 检查 MSRV。依赖已缓存，以下 Cargo 命令实际添加 `--offline`，无依赖或锁文件变更。
+- **新版阶段 1 本地验收完成**：Task 1–4 聚焦测试通过；全 workspace 398 项通过，格式、Clippy、构建与 MSRV 检查通过。用户确认的零活动买单参照已实现。该结论仅限本阶段纯决策及 REST 契约。
+- 没有暂存、提交、推送、PR、合并或部署；未访问真实账户。新增代码未接生产运行入口。
+
+## 实际命令与观察结果
+
+| 命令 | 实际结果 |
+| --- | --- |
+| `cargo test -p grid-core --test polling_model --locked --offline` | 退出 0，5 passed |
+| `cargo test -p grid-core --test polling_grid --locked --offline` | 退出 0，4 passed |
+| `cargo test -p grid-core --test polling_plan --locked --offline` | 与 polling_model/grid 合并运行退出 0；20 passed |
+| `cargo test -p exchange-api --test rest_contract --locked --offline` | 退出 0，5 passed |
+| `cargo test -p adapter-binance --test mapping --test rest --locked --offline` | 最终全量输出对应目标：7 + 14 passed |
+| `cargo check --workspace --all-targets --locked --offline` | 退出 0，全部 Adapter 实现者与旧消费者兼容 |
+| `cargo test --workspace --locked --offline` | **退出 0；398 passed / 0 failed / 0 ignored / 0 filtered**，所有 workspace 测试及 doc-tests 完成 |
+| `cargo fmt --all -- --check` | 退出 0 |
+| `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` | 退出 0 |
+| `cargo build --workspace --locked --offline` | 退出 0 |
+| `cargo +1.89.0 check --workspace --all-targets --locked --offline` | 退出 0 |
+| `git diff --check` | 退出 0；未跟踪文件另逐一做 no-index 空白检查 |
+
+历史过程：业务边界确认前的全量验收曾退出 101（395 passed / 1 failed），也曾执行过滤该用例的排查运行；这些都不是最终通过证据。用户确认后，扩展后的规划器测试先实际观察到 17 passed / 3 failed，补齐持久化参照分支后 20 passed；最终无过滤的全量结果以上表为准。
+
+## 已确认并实现：零活动买单的最低参照
+
+用户于 2026-12-02 经示例解释后确认：首次启动按买一选格；首次铺单后，若没有活动买单和本轮已准备的原格返买，沿用持久化的已准备买单最低点，从它下一格向下补。原格返买不受该向下规则限制；有活动买单时仍以当前最低活动买点为参照。
+
+实现使用现有 `lowest_buy_index`，成功准备买单才向下更新。预算不足、越界或无合法候选不会清空参照；JSON 往返重启沿用，不重新按新盘口选启动买点。需求 §5.1/§12 和技术设计 §4.1/§6.1 已登记本次确认。
+
+`zero_active_buys_continue_below_persisted_reference` 验证原 940/930 买单全成交后产生 2 笔有来源卖单，并补 920/910；新增用例验证预算等待后 JSON 重启、盘口变为 955 仍补 920/910、重复轮询不重复补买、全部人工撤单后向下补及到 900 后不越界。原格返买和首次选格回归仍通过。独立只读复核未发现本轮范围内问题。
+
+## 新版实际覆盖
+
+| 场景 | 证据及边界 |
+| --- | --- |
+| A01–A03、A10 | `polling_grid` 等差/等比/规范化与静态卖量；`polling_plan` 首次选格、候选不足和零候选等待 |
+| A04–A07、A23 | 买入事实完整后卖单；有剩余活动买点时多笔成交只算一次总缺口；卖完原格返买及重启去重；人工撤买原格跳过；零活动沿用持久化参照、JSON 重启及下边界均有回归 |
+| A08–A09 | `polling_model` 0.100 成交、0.0001 BTC 费用→0.0999；None→Some 不重复数量；BNB 原币 JSON 往返；`rest_contract` 真实标准事实转换到 planner |
+| A11–A12 | 只撤旧、下一轮终态且明细齐才替换；替换只承接剩余固定计划卖量；同价/更高/未到时不撤，价格向上对齐 |
+| A17 | 实际买入 quote 成本，不按净到账重算；部分卖出不释放整批成本；预算190.23、成本92拒绝新增98.28；预算不拦有来源卖单 |
+| A18–A19 | 手工单不认领、不计数、不撤；越界暂停买入、继续有来源卖出 |
+| A22 | 动作价格由唯一输入盘口固定，返回后盘口变化不改动作；原生 LIMIT_MAKER 本地 HTTP 断言。完整运行时顺序由阶段2/3交付 |
+| 持久化事实与资产保护 | 策略状态 JSON 往返，序号持续，费用原币保留；冲突/超额事实、重复批次引用和卖单身份、坏索引与ID复用返回结构化错误 |
+| REST 契约 | openOrders 显式标的；动态分发；脚本耗尽报错；Found/NotFound/Err；Accepted/明确拒绝/未知；缺费用和分页；两种实际模拟符号映射共用决策 |
+
+补充修复均先观察失败再修改：明确拒单原格重试、终态待明细不占活动名额、PENDING_CANCEL 不误终态、HTTP200缺累计字段不补零、坏状态索引及重复来源保护。独立只读审查发现的问题已按回归修复；本次确认的零活动参照也已实现并回归通过。
+
+官方协议于本次实现时核验：[REST openOrders](https://github.com/binance/binance-spot-api-docs/blob/master/rest-api.md#current-open-orders-user_data)、[订单状态](https://github.com/binance/binance-spot-api-docs/blob/master/enums.md#order-status-status)。`PENDING_CANCEL` 目前官方标记 unused，观察到时保守映射为非终态，不确认已撤销。没有写死新增限频阈值。
+
+## 临时旧入口与后续边界
+
+旧 `strategy/fees/funds/risk/settlement`、ExchangeAdapter 的 `subscribe/estimate_fees`、旧 grid-runtime 协调/恢复/事件账本和 Binance WS 仍为既有消费者保留；新 polling 不调用这些接口。阶段 3 切换消费者后统一清理，不允许两条策略路径同时管理同一订单。
+
+本阶段只有纯事实/规划及 REST 契约。阶段 2 的账户 JSON 原子存储、主循环、提交前保存/失败隔离/停止恢复，以及阶段 3 的运行入口和全场景本地 HTTP 闭环，均未在本次实现。不能把纯状态 JSON 往返称作文件持久化完成，也不能把模拟 maker 测试称作真实账户验证。
+
+---
+
+# 历史记录：旧版第一阶段验收与实际验证
 
 本记录只登记实际检查和本地模拟验证。历史记录保存在 Git 中；第七轮曾有 203 个测试通过，对合并后的 main 独立审查仍发现两项数量合法性边界缺陷；旧的完成结论不能作为当前正确性的证明。
 
