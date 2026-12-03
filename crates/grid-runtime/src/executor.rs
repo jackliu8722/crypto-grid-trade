@@ -40,6 +40,14 @@ pub enum PairExecution {
     },
 }
 
+/// 停止标记与已保存的订单事实共同决定进度，不另存一份可能失配的生命周期。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StrategyStatus {
+    Running,
+    Stopping,
+    Stopped,
+}
+
 /// 独占状态文件及账户内存；不接受外部候选计划，避免重放旧计划或覆盖新状态。
 pub struct PollingRuntime {
     store: Option<StateFile>,
@@ -76,6 +84,54 @@ impl PollingRuntime {
     }
     pub fn state(&self) -> &AccountState<PollingState> {
         &self.state
+    }
+
+    pub fn strategy_status(&self, id: &str) -> Option<StrategyStatus> {
+        let state = self.state.strategies.get(id)?;
+        Some(if !state.stopped {
+            StrategyStatus::Running
+        } else if !self.blocked
+            && state.orders.iter().all(|order| {
+                !order.request_pending
+                    && !order.cancel_pending
+                    && order.facts_complete().unwrap_or(false)
+            })
+        {
+            StrategyStatus::Stopped
+        } else {
+            StrategyStatus::Stopping
+        })
+    }
+
+    /// 只保存停止意图；随后由 run_once 查询、撤单和保存最终成交。
+    /// 成功返回仅表示停止意图已持久化，不表示订单已全部终结。
+    pub async fn request_stop(
+        &mut self,
+        id: &str,
+        at: TimestampMillis,
+    ) -> Result<(), ExecutionError> {
+        if self.blocked || self.store.is_none() {
+            return Err(ExecutionError::ReopenRequired);
+        }
+        let Some(state) = self.state.strategies.get(id) else {
+            return Err(ExecutionError::Core(
+                grid_core::model::CoreError::StateConflict("unknown strategy".into()),
+            ));
+        };
+        if state.stopped {
+            return Ok(());
+        }
+        let mut candidate = self.state.clone();
+        if let Some(state) = candidate.strategies.get_mut(id) {
+            state.stopped = true;
+        }
+        candidate.last_saved_at = at.0;
+        // 和 run_once 共用失败/取消屏障；保存失败不能继续发出任何交易请求。
+        self.blocked = true;
+        self.save(candidate.clone()).await?;
+        self.state = candidate;
+        self.blocked = false;
+        Ok(())
     }
 
     /// 正常运行与重启共用。每对完整查询、保存、执行后才处理下一对。

@@ -1,3 +1,50 @@
+# 新版阶段 2 Task 5 验证记录
+
+日期：2026-12-03。依据新版阶段 2 计划 Task 5、需求 §9 / A14–A16、技术设计 §6 / §10。基线 `3ffe242`，分支 `feat/phase1-simplified`，沿用指定 worktree；开始时工作区干净。实施与验证期间未暂存或提交，后续按用户要求创建本地提交；无推送、PR、合并、部署、Testnet 或真实账户操作。下方 Task 1–4 与旧事件账本记录均为历史证据。
+
+## 实现与兼容边界
+
+- `PollingRuntime::request_stop` 先原子保存现有 `stopped` 标记，再由同一 `run_once` 查询、撤单和保存每笔回执。不增加独立停止/恢复循环，不调用旧事件入口。
+- `StrategyStatus` 从停止意图、完整订单事实及执行屏障派生 `Running` / `Stopping` / `Stopped`；不添加 JSON 字段、版本迁移或依赖。已有 `stopped` 字段表示禁止新单的意图，不能仅凭它报告停止完成。
+- 停止策略不生成新买、新卖、替换或返买；完整成交仍进入原订单和批次。全部订单终态、成交/费用完整、无待核实请求且保存成功后才报告 `Stopped`。已保存的完整事实在重开后继续证明停止进度，已停止策略不自动挂单。
+- 撤单 ACK 保持待核实；Unknown / Prepared 的原 ID、参数与预算占位不因停止或 NotFound 消失。未知下单仍不自动重试，沿用 Task 4 的保守边界。
+- 保存失败或执行 future 被取消后禁止继续交易，必须重开实际文件。查询失败只影响当前交易对；其他交易对继续轮询。`request_stop` 成功只说明意图已保存，调用方须继续 `run_once` 并查询进度。
+- Task 5 的最小实现点位于执行器：只读 poller 和纯规划器已有停止时仅撤单/记账行为，无须修改其算法。技术设计 §10 已补充现有字段的派生状态语义。
+
+## 聚焦证据
+
+新增 `polling_stop` 11 项；`polling_restart` 新增 2 项，现共 23 项（其中一项分别验证停机买入成交和卖出成交）。均使用临时目录真实文件 IO、内存 Adapter、注入业务时间和暂停的 Tokio 时间，无真实 sleep。
+
+| 范围 | 实际证据 |
+| --- | --- |
+| 停止先落盘 | 请求停止后读取正式 JSON；首笔 DELETE 等待中读取 JSON，确认停止标记及全部撤单意图已保存；取消 future 后禁止复用，重开继续撤原单 |
+| 停止完成边界 | 撤单 ACK 后仍为 Stopping；下一轮终态及完整成交保存后才为 Stopped；正式 JSON 等于内存状态，重开仍保持停止 |
+| 成交竞态 | 停止中买入成交创建真实来源批次但不下卖单/补买；撤卖单竞态成交更新实际卖量，不替换、不返买 |
+| 未知与缺费用 | Unknown / Prepared 连续 NotFound 保留全部原订单；后续查到活动单继续撤；终态缺费用跨重启保持 Stopping，补齐后只合并一次成交 |
+| 失败与隔离 | 停止标记保存失败无任何请求；最终事实保存失败不能报告 Stopped，重开继续 Stopping；停止交易对请求失败时另一对仍执行买单 |
+| 普通重启 A14 | 有效旧买卖单、固定网格、批次和序号保持；停机成交仅补缺失卖单/向下补买或原格返买，再次重启不重复生成 |
+| 已停止重启 A15 | 已停止策略不自动挂单；空策略停止请求幂等，未知策略返回错误且不阻塞合法停止 |
+
+先运行新停止测试，观察缺失 `StrategyStatus` / `request_stop` / `strategy_status` 的编译失败，再补最小实现。普通重启用例直接验证已有同一入口的行为，没有为其新增生产算法。独立只读审查追读执行器、poller、规划器、事实完整性和原子保存路径，并独立执行 34 项聚焦测试：`No issues found in the inspected scope.`
+
+## 实际验证
+
+以下命令实际执行成功；依赖已缓存，Cargo 除独立审查的聚焦命令外使用 `--locked --offline`。
+
+| 命令 | 观察结果 |
+| --- | --- |
+| `cargo test -p grid-runtime --test polling_stop --test polling_restart --locked` | **11 + 23 = 34 passed / 0 failed**；独立审查实际执行 |
+| `cargo test --workspace --locked --offline` | **465 passed / 0 failed / 0 ignored**；包含全部测试目标和 doc-tests |
+| `cargo fmt --all -- --check` | 无格式差异 |
+| `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` | 无 warning/error |
+| `cargo build --workspace --locked --offline` | 构建完成 |
+| `cargo +1.89.0 check --workspace --all-targets --locked --offline --target-dir <临时构建目录>` | MSRV 检查完成 |
+| `git diff --check`；新增停止测试另做 `git diff --no-index --check /dev/null <文件>` | 无空白诊断（no-index 因新增文件差异返回 1） |
+
+Task 5 完成；Task 6 的整阶段证据汇总和完成判据仍待执行，本记录不等同于阶段 2 整体验收。故障窗口由可控保存失败和 future 取消构造，不等同于真实强杀或断电实验；没有远端 CI 结果。
+
+---
+
 # 新版阶段 2 Task 3–4 验证记录
 
 日期：2026-12-03。依据需求 1.0、技术设计 §6/§8/§10 和新版阶段 2 计划 Task 3–4。以下 Task 2、Task 1 记录为各自实施时的历史结果。

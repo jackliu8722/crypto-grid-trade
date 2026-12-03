@@ -1027,3 +1027,179 @@ fn cancellation_intent_save_failure_sends_no_delete() {
         );
     });
 }
+
+#[test]
+fn ordinary_restart_retains_valid_old_buys_sells_batches_and_fixed_grid() {
+    run(async {
+        let dir = disk::TestDir::new("restart-retain-orders");
+        let mut s = domain::buy_filled().state;
+        for o in s.orders.iter_mut().filter(|o| !o.status.is_terminal()) {
+            o.status = PollingStatus::Open;
+            o.request_pending = false;
+        }
+        let file =
+            StateFile::initialize(dir.path(), disk::identity(), &account(s.clone())).unwrap();
+        drop(file);
+        let a = MockAdapter::new();
+        a.set_rules(domain::rules());
+        a.set_book(domain::book(&s, "945", "970"));
+        a.push_open(Ok(s
+            .orders
+            .iter()
+            .filter(|o| !o.status.is_terminal())
+            .map(|o| exchange_api::OrderSnapshot {
+                key: o.key.clone(),
+                status: grid_core::model::state::OrderStatus::Open,
+                filled_qty: "0".parse().unwrap(),
+                cumulative_quote: "0".parse().unwrap(),
+            })
+            .collect()));
+        let mut runtime = PollingRuntime::open(dir.path().into(), disk::identity())
+            .await
+            .unwrap();
+        runtime
+            .run_once(&a, || TimestampMillis(100000), &configs())
+            .await
+            .unwrap();
+        assert_eq!(runtime.state().strategies["BTC-USDT"], s);
+        assert!(
+            !a.calls()
+                .iter()
+                .any(|c| matches!(c, Call::Place | Call::Cancel))
+        );
+    });
+}
+
+#[test]
+fn downtime_terminal_orders_prepare_only_missing_successors_once_across_restarts() {
+    run(async {
+        for sell_filled in [false, true] {
+            let dir = disk::TestDir::new("restart-missing-successors");
+            let mut s = if sell_filled {
+                domain::buy_filled().state
+            } else {
+                domain::initial().state
+            };
+            for o in s.orders.iter_mut().filter(|o| !o.status.is_terminal()) {
+                o.status = PollingStatus::Open;
+                o.request_pending = false;
+            }
+            let done = s
+                .orders
+                .iter()
+                .find(|o| {
+                    !o.status.is_terminal()
+                        && (o.side == grid_core::model::order::OrderSide::Sell) == sell_filled
+                })
+                .unwrap()
+                .clone();
+            let file =
+                StateFile::initialize(dir.path(), disk::identity(), &account(s.clone())).unwrap();
+            drop(file);
+            let a = MockAdapter::new();
+            a.set_rules(domain::rules());
+            a.set_book(domain::book(&s, "945", "970"));
+            a.push_open(Ok(s
+                .orders
+                .iter()
+                .filter(|o| !o.status.is_terminal() && o.key != done.key)
+                .map(|o| exchange_api::OrderSnapshot {
+                    key: o.key.clone(),
+                    status: grid_core::model::state::OrderStatus::Open,
+                    filled_qty: "0".parse().unwrap(),
+                    cumulative_quote: "0".parse().unwrap(),
+                })
+                .collect()));
+            let quote = grid_core::polling::notional(done.price, done.qty).unwrap();
+            a.push_query(Ok(QueryObservation::Found(exchange_api::OrderSnapshot {
+                key: done.key.clone(),
+                status: grid_core::model::state::OrderStatus::Filled,
+                filled_qty: done.qty,
+                cumulative_quote: quote,
+            })));
+            a.push_fills(Ok(exchange_api::FillPage {
+                fills: vec![exchange_api::FillRecord {
+                    fill_key: grid_core::model::ids::FillKey::new(
+                        done.key.account.clone(),
+                        done.key.instrument.clone(),
+                        &done.key.client_order_id,
+                        "downtime-trade",
+                    ),
+                    qty: done.qty,
+                    quote,
+                    fee: Some(grid_core::fees::ActualFee {
+                        asset: grid_core::fees::FeeAsset::Quote,
+                        amount: "0.01".parse().unwrap(),
+                        valuation: None,
+                        recovered: false,
+                    }),
+                    at: TimestampMillis(99000),
+                }],
+                next_cursor: None,
+                complete: true,
+            }));
+            let template = done.key.clone();
+            a.on_place(move |request, _| {
+                let mut key = template.clone();
+                key.client_order_id = request.client_order_id.clone();
+                SubmitObservation::Accepted { key }
+            });
+            let mut runtime = PollingRuntime::open(dir.path().into(), disk::identity())
+                .await
+                .unwrap();
+            runtime
+                .run_once(&a, || TimestampMillis(100000), &configs())
+                .await
+                .unwrap();
+            assert_eq!(post_count(&a), if sell_filled { 1 } else { 2 });
+            assert!(!a.calls().iter().any(|c| matches!(c, Call::Cancel)));
+            let after = runtime.state().strategies["BTC-USDT"].clone();
+            assert_eq!(after.prices, s.prices);
+            let successors = &after.orders[s.orders.len()..];
+            if sell_filled {
+                assert_eq!(successors[0].side, grid_core::model::order::OrderSide::Buy);
+                let bi = s
+                    .batches
+                    .iter()
+                    .position(|b| b.sell_order_ids.contains(&done.key.client_order_id))
+                    .unwrap();
+                let buy = s
+                    .orders
+                    .iter()
+                    .find(|o| o.key.client_order_id == s.batches[bi].buy_order_id)
+                    .unwrap();
+                assert_eq!(successors[0].price, buy.price);
+                assert!(after.batches[bi].complete);
+            } else {
+                assert_eq!(successors[0].side, grid_core::model::order::OrderSide::Sell);
+                assert_eq!(successors[1].side, grid_core::model::order::OrderSide::Buy);
+                assert!(successors[1].price < s.orders.iter().map(|o| o.price).min().unwrap());
+                assert_eq!(after.batches[0].buy_order_id, done.key.client_order_id);
+            }
+            drop(runtime);
+            let mut runtime = PollingRuntime::open(dir.path().into(), disk::identity())
+                .await
+                .unwrap();
+            let a = MockAdapter::new();
+            a.set_rules(domain::rules());
+            a.set_book(domain::book(&after, "945", "970"));
+            a.push_open(Ok(after
+                .orders
+                .iter()
+                .filter(|o| !o.status.is_terminal())
+                .map(|o| exchange_api::OrderSnapshot {
+                    key: o.key.clone(),
+                    status: grid_core::model::state::OrderStatus::Open,
+                    filled_qty: "0".parse().unwrap(),
+                    cumulative_quote: "0".parse().unwrap(),
+                })
+                .collect()));
+            runtime
+                .run_once(&a, || TimestampMillis(103000), &configs())
+                .await
+                .unwrap();
+            assert_eq!(post_count(&a), 0);
+            assert_eq!(runtime.state().strategies["BTC-USDT"], after);
+        }
+    });
+}

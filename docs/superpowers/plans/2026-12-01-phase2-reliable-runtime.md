@@ -102,14 +102,16 @@
 
 ### Task 5：停止与普通重启复用同一入口
 
-**Files:** `crates/grid-runtime/src/poller.rs`、`crates/grid-runtime/tests/{polling_stop,polling_restart}.rs`。
+**Files:** `crates/grid-runtime/src/executor.rs`（停止控制与执行器）、复用 `crates/grid-runtime/src/poller.rs`、`crates/grid-runtime/tests/{polling_stop,polling_restart}.rs`。
 
-- [ ] 先保存策略 `Stopping`，再撤本策略订单。查询和撤单可以继续，所有新买/新卖/替换意图禁止发送；未知下单身份不能因停止被删除。
-- [ ] 确认全部订单终结并保存期间成交后标 `Stopped`；网络错误、未知结果或保存失败时维持 `Stopping`，不能报告停止完成。
-- [ ] 重启后 `Stopping` 继续同一查询/撤单逻辑，`Stopped` 不挂单；其他交易对仍正常轮询。
-- [ ] 普通重启保留有效旧买单和卖单，不沿用旧设计的“撤旧买单重排”；停机期间终结订单只补缺失后继动作，不模拟不存在的连续交易。
-- [ ] 测试 A14、A15、A16，并覆盖停止中买入成交、撤卖单时再成交、结果未知下单后停止、保存停止标记后立即重启。
-- [ ] 执行 `cargo test -p grid-runtime --test polling_stop --test polling_restart --locked`。
+- [x] 先保存策略 `Stopping`，再撤本策略订单。查询和撤单可以继续，所有新买/新卖/替换意图禁止发送；未知下单身份不能因停止被删除。
+- [x] 确认全部订单终结并保存期间成交后标 `Stopped`；网络错误、未知结果或保存失败时维持 `Stopping`，不能报告停止完成。
+- [x] 重启后 `Stopping` 继续同一查询/撤单逻辑，`Stopped` 不挂单；其他交易对仍正常轮询。
+- [x] 普通重启保留有效旧买单和卖单，不沿用旧设计的“撤旧买单重排”；停机期间终结订单只补缺失后继动作，不模拟不存在的连续交易。
+- [x] 测试 A14、A15、A16，并覆盖停止中买入成交、撤卖单时再成交、结果未知下单后停止、保存停止标记后立即重启。
+- [x] 执行 `cargo test -p grid-runtime --test polling_stop --test polling_restart --locked`。
+
+**2026-12-03 实际结果：** Task 5 完成。新增 `request_stop` 先保存已有 `stopped` 标记；`StrategyStatus` 从标记、完整订单事实和执行屏障派生 Running/Stopping/Stopped，不增加 JSON 字段。停止和重启复用 `run_once`。聚焦停止 11 项、重启 23 项通过，全 workspace 465 项通过；fmt、Clippy、构建、MSRV 1.89 和差异检查通过；独立只读审查无范围内问题。Task 6 整阶段验收尚未执行；详见[验证记录](../../phase2-validation.md)。
 
 **建议提交主题：** `refactor(runtime): continue polling through stop and restart`。
 
