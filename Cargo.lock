@@ -758,11 +758,16 @@ dependencies = [
 name = "grid-app"
 version = "0.1.0"
 dependencies = [
+ "adapter-binance",
+ "exchange-api",
  "grid-core",
  "grid-runtime",
+ "grid-store",
  "rust_decimal",
  "serde",
+ "serde_json",
  "sha2",
+ "tokio",
  "toml",
  "url",
 ]

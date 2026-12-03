@@ -198,6 +198,16 @@ impl StateRoot {
         guard.check_locked_file()?;
         Ok(guard)
     }
+    /// Derive an account layout from this held root; never accept a second root path.
+    pub fn account_layout(
+        &self,
+        identity: &AccountIdentity,
+    ) -> Result<AccountStateLayout, StoreError> {
+        self.check_locked_file()?;
+        let layout = AccountStateLayout::new(self.root.clone(), identity)?;
+        layout.check_directories()?;
+        Ok(layout)
+    }
     fn check_locked_file(&self) -> Result<(), StoreError> {
         check_root_directory(&self.root)?;
         let path = self.root.join("runtime.lock");

@@ -155,7 +155,8 @@ pub(crate) fn validate_account_state(
     Ok(())
 }
 
-pub(crate) fn validate_account_config(
+/// Validate the complete persisted account/config set without exchange requests.
+pub fn validate_account_config(
     account: &AccountState<PollingState>,
     configs: &BTreeMap<String, PairPollingConfig>,
 ) -> Result<(), PollError> {

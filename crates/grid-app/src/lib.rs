@@ -1,4 +1,5 @@
-//! Startup-only local configuration preparation. No Adapter, state file or lock is opened.
+//! Local configuration preparation and explicit single-account startup.
+pub mod bootstrap;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::path::PathBuf;
