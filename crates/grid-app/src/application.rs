@@ -6,7 +6,7 @@ use std::sync::Arc;
 use exchange_api::ExchangeAdapter;
 use grid_core::model::ids::{AccountKey, TimestampMillis};
 use grid_core::polling::PollingState;
-use grid_runtime::executor::{ExecutionError, PairExecution};
+use grid_runtime::executor::{ExecutionError, PairExecution, StrategyStatus};
 use grid_store::state_file::{AccountState, StateRoot};
 
 use crate::PreparedConfig;
@@ -38,6 +38,19 @@ impl From<ExecutionError> for AccountRunError {
         }
     }
 }
+
+/// Static categories only; no target identifiers or raw runtime errors are retained.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApplicationStopError {
+    UnknownStrategy,
+    Runtime(AccountRunError),
+}
+impl fmt::Display for ApplicationStopError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "application stop failed: {self:?}")
+    }
+}
+impl std::error::Error for ApplicationStopError {}
 
 pub struct AccountRunReport {
     result: Result<BTreeMap<String, PairExecution>, AccountRunError>,
@@ -99,6 +112,37 @@ impl Application {
             .boot
             .as_ref()
             .map(|boot| boot.runtime.state())
+    }
+
+    /// Inspect the existing runtime status without IO or a separate lifecycle.
+    pub fn strategy_status(&self, key: &AccountKey, id: &str) -> Option<StrategyStatus> {
+        self.accounts
+            .get(key)?
+            .boot
+            .as_ref()?
+            .runtime
+            .strategy_status(id)
+    }
+
+    /// Persist only the stop intent; success does not mean all orders are terminal.
+    /// Later ordinary `run_once` passes query, cancel and save final facts. Unknown
+    /// accounts, uninitialized accounts and unsaved strategies perform no IO.
+    pub async fn request_stop(
+        &mut self,
+        key: &AccountKey,
+        id: &str,
+        at: TimestampMillis,
+    ) -> Result<(), ApplicationStopError> {
+        let boot = self
+            .accounts
+            .get_mut(key)
+            .and_then(|account| account.boot.as_mut())
+            .filter(|boot| boot.runtime.strategy_status(id).is_some())
+            .ok_or(ApplicationStopError::UnknownStrategy)?;
+        boot.runtime
+            .request_stop(id, at)
+            .await
+            .map_err(|error| ApplicationStopError::Runtime(AccountRunError::from(error)))
     }
 
     /// Sequentially invoke the existing runtime once for each active account, in key

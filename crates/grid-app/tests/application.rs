@@ -8,12 +8,12 @@ mod stateful_http;
 
 use adapter_binance::config::{Clock, Credentials};
 use exchange_api::ExchangeAdapter;
-use grid_app::application::{AccountRunError, Application};
+use grid_app::application::{AccountRunError, Application, ApplicationStopError};
 use grid_app::bootstrap::{BootstrapError, bootstrap_account};
 use grid_app::{PreparedConfig, prepare_config};
 use grid_core::model::ids::{AccountKey, TimestampMillis};
-use grid_runtime::executor::PairExecution;
-use grid_store::state_file::{AccountIdentity, AccountStateLayout, StateRoot};
+use grid_runtime::executor::{PairExecution, StrategyStatus};
+use grid_store::state_file::{AccountIdentity, AccountState, AccountStateLayout, StateRoot};
 use stateful_http::Venue;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -331,4 +331,206 @@ async fn query_failure_is_reported_without_blocking_other_accounts_or_implicit_t
     assert!(reports.values().all(|report| report.result().is_ok()));
     assert_eq!(f.venues[0].posts().len(), 2);
     assert_eq!(f.venues[1].posts().len(), 2);
+}
+
+#[tokio::test]
+async fn owner_stop_persists_without_http_then_normal_passes_confirm_terminal_orders() {
+    let mut f = Fixture::new().await;
+    let primary = f.config.accounts[0].key.clone();
+    let secondary = f.config.accounts[1].key.clone();
+    let mut app = f.application().await.unwrap();
+    assert!(
+        app.run_once(|| TimestampMillis(100_000))
+            .await
+            .values()
+            .all(|report| report.result().is_ok())
+    );
+    let path = f.layout(0).state_path;
+    let before = f.requests();
+    let other = app.account_state(&secondary).unwrap().clone();
+    app.request_stop(&primary, "btc", TimestampMillis(101_000))
+        .await
+        .unwrap();
+    let saved_bytes = std::fs::read(&path).unwrap();
+    let saved: AccountState<grid_core::polling::PollingState> =
+        serde_json::from_slice(&saved_bytes).unwrap();
+    assert!(saved.strategies["btc"].stopped, "stop intent was not saved");
+    assert_eq!(saved.last_saved_at, 101_000);
+    assert_eq!(app.account_state(&primary), Some(&saved));
+    assert_eq!(app.account_state(&secondary), Some(&other));
+    assert_eq!(
+        app.strategy_status(&primary, "btc"),
+        Some(StrategyStatus::Stopping)
+    );
+    assert_eq!(
+        app.strategy_status(&secondary, "eth"),
+        Some(StrategyStatus::Running)
+    );
+    app.request_stop(&primary, "btc", TimestampMillis(102_000))
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), saved_bytes);
+    assert_eq!(f.requests(), before, "stop/status issued HTTP");
+
+    let state_path = path.clone();
+    f.venues[0].observe(move |request| {
+        assert_ne!(request.method, "POST", "stopping strategy placed an order");
+        if request.method == "DELETE" {
+            let saved: AccountState<grid_core::polling::PollingState> =
+                serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+            assert!(saved.strategies["btc"].stopped);
+            let client = &stateful_http::params(request)["origClientOrderId"];
+            assert!(
+                saved.strategies["btc"]
+                    .orders
+                    .iter()
+                    .any(|order| { &order.key.client_order_id == client && order.cancel_pending })
+            );
+        }
+    });
+    let reports = app.run_once(|| TimestampMillis(103_000)).await;
+    assert!(reports.values().all(|report| report.result().is_ok()));
+    assert_eq!(
+        app.strategy_status(&primary, "btc"),
+        Some(StrategyStatus::Stopping)
+    );
+    assert!(f.venues[0].active().is_empty());
+    assert_eq!(
+        f.venues[0]
+            .requests()
+            .iter()
+            .filter(|r| r.method == "DELETE")
+            .count(),
+        2
+    );
+    assert_eq!(f.venues[1].active().len(), 2);
+    assert!(f.venues[1].requests().iter().all(|r| r.method != "DELETE"));
+    let reports = app.run_once(|| TimestampMillis(106_000)).await;
+    assert!(reports.values().all(|report| report.result().is_ok()));
+    assert_eq!(
+        app.strategy_status(&primary, "btc"),
+        Some(StrategyStatus::Stopped)
+    );
+    let terminal: AccountState<grid_core::polling::PollingState> =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(app.account_state(&primary), Some(&terminal));
+    assert!(terminal.strategies["btc"].orders.iter().all(|order| {
+        !order.cancel_pending && !order.request_pending && order.facts_complete().unwrap()
+    }));
+    drop(app);
+    f.root = Some(Arc::new(StateRoot::open(&f.path).unwrap()));
+    let before = f.requests();
+    let mut reopened = f.application().await.unwrap();
+    assert_eq!(f.requests(), before, "reopen must remain local");
+    assert_eq!(
+        reopened.strategy_status(&primary, "btc"),
+        Some(StrategyStatus::Stopped)
+    );
+    assert_eq!(reopened.account_state(&primary), Some(&terminal));
+    assert!(
+        reopened
+            .run_once(|| TimestampMillis(109_000))
+            .await
+            .values()
+            .all(|r| r.result().is_ok())
+    );
+    assert_eq!(
+        reopened.strategy_status(&primary, "btc"),
+        Some(StrategyStatus::Stopped)
+    );
+    assert_eq!(
+        f.venues.iter().map(|v| v.posts().len()).collect::<Vec<_>>(),
+        vec![2, 2]
+    );
+}
+
+#[tokio::test]
+async fn owner_stop_save_failure_is_static_and_blocks_only_the_failed_account() {
+    let mut f = Fixture::new().await;
+    let primary = f.config.accounts[0].key.clone();
+    let secondary = f.config.accounts[1].key.clone();
+    let mut app = f.application().await.unwrap();
+    let layout = f.layout(0);
+    let saved = std::fs::read(&layout.state_path).unwrap();
+    let state = app.account_state(&primary).unwrap().clone();
+    let before = f.requests();
+    std::fs::create_dir(&layout.temp_path).unwrap();
+    let error = app
+        .request_stop(&primary, "btc", TimestampMillis(101_000))
+        .await
+        .unwrap_err();
+    assert_eq!(error, ApplicationStopError::Runtime(AccountRunError::Store));
+    assert_eq!(
+        format!("{error:?} {error}"),
+        "Runtime(Store) application stop failed: Runtime(Store)"
+    );
+    assert_eq!(std::fs::read(&layout.state_path).unwrap(), saved);
+    assert_eq!(app.account_state(&primary), Some(&state));
+    assert_ne!(
+        app.strategy_status(&primary, "btc"),
+        Some(StrategyStatus::Stopped)
+    );
+    assert_eq!(f.requests(), before);
+    // Repairing the filesystem must not silently reopen this owner's runtime.
+    std::fs::remove_dir(&layout.temp_path).unwrap();
+    assert_eq!(
+        app.request_stop(&primary, "btc", TimestampMillis(102_000))
+            .await,
+        Err(ApplicationStopError::Runtime(
+            AccountRunError::ReopenRequired
+        ))
+    );
+    let reports = app.run_once(|| TimestampMillis(103_000)).await;
+    assert_eq!(
+        reports[&primary].result(),
+        &Err(AccountRunError::ReopenRequired)
+    );
+    assert!(reports[&secondary].result().is_ok());
+    assert_eq!(f.requests()[0], before[0]);
+    assert_eq!(f.venues[1].posts().len(), 2);
+    assert_eq!(std::fs::read(&layout.state_path).unwrap(), saved);
+}
+
+#[tokio::test]
+async fn owner_stop_unknown_targets_leave_disk_and_http_untouched() {
+    let mut f = Fixture::new().await;
+    f.config.strategies[1].enabled = false;
+    let primary = f.config.accounts[0].key.clone();
+    let secondary = f.config.accounts[1].key.clone();
+    let mut missing = primary.clone();
+    missing.account_id = "private-target-sentinel".into();
+    let mut app = f.application().await.unwrap();
+    let layout = f.layout(0);
+    let bytes = std::fs::read(&layout.state_path).unwrap();
+    let before = f.requests();
+    // Unknown targets must be rejected before attempting any state save.
+    std::fs::create_dir(&layout.temp_path).unwrap();
+    for (account, id) in [(&missing, "btc"), (&secondary, "eth"), (&primary, "eth")] {
+        assert_eq!(app.strategy_status(account, id), None);
+        let error = app
+            .request_stop(account, id, TimestampMillis(101_000))
+            .await
+            .unwrap_err();
+        assert_eq!(error, ApplicationStopError::UnknownStrategy);
+        assert_eq!(
+            format!("{error:?} {error}"),
+            "UnknownStrategy application stop failed: UnknownStrategy"
+        );
+        assert_eq!(std::fs::read(&layout.state_path).unwrap(), bytes);
+        assert!(!f.layout(1).account_dir.exists());
+        assert_eq!(f.requests(), before);
+    }
+    std::fs::remove_dir(&layout.temp_path).unwrap();
+    app.request_stop(&primary, "btc", TimestampMillis(102_000))
+        .await
+        .unwrap();
+    assert_eq!(
+        app.strategy_status(&primary, "btc"),
+        Some(StrategyStatus::Stopped)
+    );
+    assert_eq!(
+        f.requests(),
+        before,
+        "valid stop after unknown targets issued HTTP"
+    );
 }

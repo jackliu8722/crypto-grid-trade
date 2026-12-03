@@ -232,6 +232,24 @@ A13 仅验证未知请求沿原 ID 反复查询、NotFound 不重发、后续 Fo
 
 本子集不读取真实环境变量或墙上时钟，不获取状态锁或写文件，不改变 CLI、依赖、运行循环、限频和控制行为。未重复全仓测试；最近全仓 599 项结果仍属于此前多账户预检基线。Task 4 尚未完成。
 
+## 停止组合子集：应用所有者委托（2026-12-04）
+
+基于 `27c8fae`，`Application` 新增 `request_stop` 和 `strategy_status`，直接复用既有 runtime 的停止持久化与状态派生。停止请求成功只表示意图已保存；后续普通轮询负责查询、撤单和保存完整终态。不存在账户、未初始化账户或不属于该账户的策略返回静态 `UnknownStrategy`；runtime 错误只保留既有静态类别。
+
+| 实际命令 | 结果 |
+| --- | --- |
+| `cargo test -p grid-app --test application owner_stop --locked --offline` | 3 passed / 0 failed；父任务及两轮独立审查分别重跑 |
+| `cargo test -p grid-app --locked --offline` | 59 passed / 0 failed |
+| `cargo fmt --all -- --check` | 退出码 0 |
+| `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` | 退出码 0 |
+| `cargo build --workspace --locked --offline` | 退出码 0 |
+| `cargo +1.89.0 check --workspace --all-targets --locked --offline` | 退出码 0 |
+| `git diff --check` | 退出码 0 |
+
+缺 API 的编译失败与临时行为桩下的 3 项失败分开记录；最终桩已替换。真实 SDK、本地 HTTP 与状态文件覆盖停止意图先落盘且零 HTTP、重复幂等、撤单前保存取消意图、下一轮确认终态后才报告 `Stopped`、停止完成后普通重开不恢复下单、多账户隔离，以及保存失败后持续阻断该账户而其余账户继续。未知目标不写状态、不发请求，且不污染后续有效操作。父任务核读差异、行为 RED、应用测试及全部检查日志，独立规格和后续质量审查均未发现范围内问题。
+
+仅修改应用委托和测试，未改 runtime/core/store/Adapter、格式、依赖或控制方式。本子集未新增 Application future 取消实验，也未执行全仓测试；取消屏障复用既有 runtime，不能宣称本次验证了进程信号处理。停止命令传输、信号语义、CLI、定时循环与日志仍待实施。
+
 ## 旧版历史记录（2026-12-02）
 
 > 以下保留 `feat/phase3-binance-adapter` 分支旧版实施时的实际命令与结果。[第三阶段设计补遗](superpowers/specs/2026-12-02-phase3-binance-adapter-design.md)为当时依据；新版以文首需求 1.0 文档为准。旧条款编号、阶段编号、WS、费用结算和公共接口说明只描述当时基线，不代表当前契约。本记录不表示已连接真实账户、已使用 Testnet、已实盘下单或已部署。
