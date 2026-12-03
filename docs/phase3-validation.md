@@ -250,6 +250,26 @@ A13 仅验证未知请求沿原 ID 反复查询、NotFound 不重发、后续 Fo
 
 仅修改应用委托和测试，未改 runtime/core/store/Adapter、格式、依赖或控制方式。本子集未新增 Application future 取消实验，也未执行全仓测试；取消屏障复用既有 runtime，不能宣称本次验证了进程信号处理。停止命令传输、信号语义、CLI、定时循环与日志仍待实施。
 
+## 只读状态子集：已提交状态的无锁读取（2026-12-04）
+
+基于 `4da9f40`，存储新增 `read_committed_state<T>`，仅从已有账户读取原子提交的 `state.json`；不取得根锁或账户锁，不创建、修复或修改文件。复用 `load` 的 JSON、schema、身份及重复策略键校验，策略负载的业务校验留给调用方。目录、普通文件、初始化标记及权限检查保留，缺失锁文件视为不完整目录，不创建替代文件。未增加数据根或祖先权限要求。
+
+| 实际命令 | 结果 |
+| --- | --- |
+| `cargo test -p grid-store --test read_committed_state --locked --offline` | 13 passed / 0 failed；父任务及两轮独立审查分别重跑 |
+| `cargo test -p grid-store --locked --offline` | 88 passed / 0 failed |
+| `cargo test -p grid-runtime --locked --offline` | 137 passed / 0 failed |
+| `cargo test -p grid-app --locked --offline` | 59 passed / 0 failed |
+| `cargo fmt --all -- --check` | 退出码 0 |
+| `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` | 退出码 0 |
+| `cargo build --workspace --locked --offline` | 退出码 0 |
+| `cargo +1.89.0 check --workspace --all-targets --locked --offline` | 退出码 0 |
+| `git diff --check`、新增文件独立空白检查 | 无空白诊断 |
+
+初始缺 API 编译失败单独记录；返回缺失的临时行为桩在持锁读取和边界测试中失败，最终替换后通过。测试覆盖跨进程持双写锁读取、第二写入者仍被拒绝、读前后文件内容及目录项不变、半截临时文件不影响正式状态、缺失正式文件不提升临时文件，以及损坏/身份/版本/重复键/旧目录/权限/链接拒绝。屏障并发 32 次原子保存只观察到完整旧版或新版，不依赖 sleep；测试在完成同步后再断言结果，避免失败时卡住线程。
+
+为避免临时文件正常 rename 时 `exists + metadata` 竞态，文件类型与权限使用同一份 metadata；writer 原有锁句柄校验顺序和保存屏障不变。父任务核读最终差异、RED 及全部验证日志，规格和质量审查均未发现范围内问题。最后仅调整并发测试的失败报告方式后，聚焦、fmt、clippy、MSRV 和空白检查重跑通过。未执行全仓测试或其他平台实验，未实现状态视图、CLI 或查询时间记录。
+
 ## 旧版历史记录（2026-12-02）
 
 > 以下保留 `feat/phase3-binance-adapter` 分支旧版实施时的实际命令与结果。[第三阶段设计补遗](superpowers/specs/2026-12-02-phase3-binance-adapter-design.md)为当时依据；新版以文首需求 1.0 文档为准。旧条款编号、阶段编号、WS、费用结算和公共接口说明只描述当时基线，不代表当前契约。本记录不表示已连接真实账户、已使用 Testnet、已实盘下单或已部署。

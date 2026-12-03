@@ -154,6 +154,50 @@ impl AccountStateLayout {
         }
         plain_file(&self.runtime_lock_path)
     }
+    fn check_state_files(&self, identity: &AccountIdentity) -> Result<(), StoreError> {
+        verify_mode(&self.exchange_dir, 0o700)?;
+        verify_mode(&self.account_dir, 0o700)?;
+        for path in [
+            &self.state_path,
+            &self.initialized_path,
+            &self.temp_path,
+            &self.runtime_lock_path,
+            &self.account_lock_path,
+        ] {
+            // 临时文件可能正在被原子重命名；一次 metadata 检查避免正常提交造成误报。
+            if let Some(metadata) = plain_file_metadata(path)? {
+                verify_metadata_mode(&metadata, 0o600)?;
+            }
+        }
+        let bytes = fs::read(&self.initialized_path)
+            .map_err(|_| StoreError::StateCorrupt("initialization marker missing".into()))?;
+        let recorded: AccountIdentity = serde_json::from_slice(&bytes)
+            .map_err(|_| StoreError::StateCorrupt("invalid initialization marker".into()))?;
+        if &recorded != identity {
+            return Err(StoreError::StateIdentityMismatch);
+        }
+        Ok(())
+    }
+}
+
+/// 只读取已原子提交的账户状态；不取得写锁、不创建或修改文件。
+/// 临时文件仅校验安全属性，不解析或提升；策略负载的业务校验仍由调用方负责。
+pub fn read_committed_state<T: DeserializeOwned>(
+    root: impl Into<PathBuf>,
+    identity: AccountIdentity,
+) -> Result<AccountState<T>, StoreError> {
+    let layout = AccountStateLayout::new(root, &identity)?;
+    layout.check_directories()?;
+    if !layout.account_dir.exists() {
+        return Err(StoreError::MissingState);
+    }
+    layout.check_entries()?;
+    // 初始化必然留下这两个文件；只读入口不能通过创建它们修补不完整目录。
+    for path in [&layout.runtime_lock_path, &layout.account_lock_path] {
+        fs::symlink_metadata(path).map_err(|_| io("inspect existing state lock"))?;
+    }
+    layout.check_state_files(&identity)?;
+    read_state(&layout.state_path, &identity)
 }
 
 /// 故障注入只会令保存失败，不能绕过写入或持久化确认。
@@ -369,18 +413,7 @@ impl StateFile {
     }
     pub fn load<T: DeserializeOwned>(&self) -> Result<AccountState<T>, StoreError> {
         self.check_locked_files()?;
-        let bytes = fs::read(&self.layout.state_path).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                StoreError::MissingState
-            } else {
-                io("read account state")
-            }
-        })?;
-        // 不回传解析器上下文，避免损坏负载中的私有内容进入错误日志。
-        let state: AccountState<T> = serde_json::from_slice(&bytes)
-            .map_err(|_| StoreError::StateCorrupt("invalid or incomplete JSON state".into()))?;
-        state.validate(&self.identity)?;
-        Ok(state)
+        read_state(&self.layout.state_path, &self.identity)
     }
     pub fn save<T: Serialize>(&mut self, state: &AccountState<T>) -> Result<(), StoreError> {
         self.save_inner(state, None)
@@ -415,27 +448,7 @@ impl StateFile {
         self.root.check_locked_file()?;
         self.account_lock
             .verify_path(&self.layout.account_lock_path)?;
-        verify_mode(&self.layout.exchange_dir, 0o700)?;
-        verify_mode(&self.layout.account_dir, 0o700)?;
-        for path in [
-            &self.layout.state_path,
-            &self.layout.initialized_path,
-            &self.layout.temp_path,
-            &self.layout.runtime_lock_path,
-            &self.layout.account_lock_path,
-        ] {
-            if path.exists() {
-                verify_mode(path, 0o600)?;
-            }
-        }
-        let bytes = fs::read(&self.layout.initialized_path)
-            .map_err(|_| StoreError::StateCorrupt("initialization marker missing".into()))?;
-        let recorded: AccountIdentity = serde_json::from_slice(&bytes)
-            .map_err(|_| StoreError::StateCorrupt("invalid initialization marker".into()))?;
-        if recorded != self.identity {
-            return Err(StoreError::StateIdentityMismatch);
-        }
-        Ok(())
+        self.layout.check_state_files(&self.identity)
     }
     fn write_atomic(&self, bytes: &[u8], fault: Option<SaveFault>) -> Result<(), StoreError> {
         self.check_locked_files()?;
@@ -470,6 +483,23 @@ impl StateFile {
         sync_dir(&self.layout.account_dir)
     }
 }
+fn read_state<T: DeserializeOwned>(
+    path: &Path,
+    identity: &AccountIdentity,
+) -> Result<AccountState<T>, StoreError> {
+    let bytes = fs::read(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            StoreError::MissingState
+        } else {
+            io("read account state")
+        }
+    })?;
+    // 不回传解析器上下文，避免损坏负载中的私有内容进入错误日志。
+    let state: AccountState<T> = serde_json::from_slice(&bytes)
+        .map_err(|_| StoreError::StateCorrupt("invalid or incomplete JSON state".into()))?;
+    state.validate(identity)?;
+    Ok(state)
+}
 fn check_root_directory(root: &Path) -> Result<(), StoreError> {
     if let Ok(meta) = fs::symlink_metadata(root)
         && (meta.file_type().is_symlink() || !meta.is_dir())
@@ -496,6 +526,9 @@ fn io(operation: &str) -> StoreError {
     StoreError::Io(operation.into())
 }
 fn plain_file(path: &Path) -> Result<(), StoreError> {
+    plain_file_metadata(path).map(|_| ())
+}
+fn plain_file_metadata(path: &Path) -> Result<Option<fs::Metadata>, StoreError> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if !meta.is_file() || meta.file_type().is_symlink() {
@@ -512,30 +545,34 @@ fn plain_file(path: &Path) -> Result<(), StoreError> {
                     ));
                 }
             }
-            Ok(())
+            Ok(Some(meta))
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(_) => Err(io("inspect state entry")),
     }
 }
 fn verify_mode(path: &Path, mode: u32) -> Result<(), StoreError> {
     #[cfg(unix)]
     {
+        let metadata = fs::metadata(path).map_err(|_| io("inspect state permissions"))?;
+        verify_metadata_mode(&metadata, mode)?;
+    }
+    #[cfg(not(unix))]
+    let _ = (path, mode);
+    Ok(())
+}
+fn verify_metadata_mode(metadata: &fs::Metadata, mode: u32) -> Result<(), StoreError> {
+    #[cfg(unix)]
+    {
         use std::os::unix::fs::PermissionsExt;
-        if fs::metadata(path)
-            .map_err(|_| io("inspect state permissions"))?
-            .permissions()
-            .mode()
-            & 0o777
-            != mode
-        {
+        if metadata.permissions().mode() & 0o777 != mode {
             return Err(StoreError::Permission(
                 "state entry has excessive permissions".into(),
             ));
         }
     }
     #[cfg(not(unix))]
-    let _ = (path, mode);
+    let _ = (metadata, mode);
     Ok(())
 }
 
