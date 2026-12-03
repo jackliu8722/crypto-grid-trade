@@ -192,6 +192,28 @@ A13 仅验证未知请求沿原 ID 反复查询、NotFound 不重发、后续 Fo
 
 规格及其后的独立质量审查分别重跑 8 项跨账户测试，均未发现范围内问题。首次质量代理因平台会话错误未完成，已由新代理重新完成审查。本子集不提供全应用运行循环、运行 CLI、限频或控制/信号，Task 4 仍未完成；仅使用本地模拟端点与虚构凭证。
 
+### Task 4 所有者子集：顺序运行账户与失败隔离（2026-12-03）
+
+新增应用库 `Application`，集中持有共享根锁、所有注入 Adapter 及各账户 runtime；全禁用且无账户状态时仍保持根锁。构造仅复用完整启动预检，不执行交易；`run_once` 按账户键顺序调用既有 `PollingRuntime::run_once`，不复制订单算法或配置。只读账户状态及结果访问器不开放可变 runtime。
+
+账户保存/校验等致命失败转成静态错误类别，保留该 runtime 的阻断状态，不自动重开，后面的账户仍执行。普通查询失败保留逐策略结果，按既有轮询间隔在下一轮重试。所有者和报告默认 `Debug` 隐藏内部数据；显式结果中的嵌套类型可能带私有文本，访问器注明调用方必须按静态类别渲染，不能直接记日志。
+
+| 命令 | 实际结果 |
+| --- | --- |
+| `cargo test -p grid-app --locked --offline` | 退出码 0；52 passed / 0 failed（新增 2 unit、5 集成测试） |
+| `cargo test -p grid-app --lib --test application --locked --offline` | 父任务独立执行，退出码 0；7 passed / 0 failed |
+| `cargo fmt --all -- --check` | 退出码 0 |
+| `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` | 退出码 0 |
+| `cargo build --workspace --locked --offline` | 退出码 0 |
+| `cargo +1.89.0 check --workspace --all-targets --locked --offline` | 退出码 0 |
+| `git diff --check`、新增文件独立空白检查 | 无空白诊断 |
+
+初始 API 缺失的编译失败单独记录；空 `run_once` 行为桩导致 2 项运行测试失败（退出 101），委托真实 runtime 后通过。另有主动破坏脱敏实现后的回归失败证据，不冒充最初的行为 RED。父任务已核读上述日志、全部应用测试及格式/lint/构建/MSRV 的命令和退出码。
+
+真实 SDK、本地 HTTP 和状态文件测试覆盖全禁用根锁生命周期、构造前全账户预检、确定性账户顺序、POST 前意图已保存、普通重开无重复订单、账户锁路径变动导致保存失败后持续阻断 HTTP，及另一账户继续处理。查询失败测试验证下一轮恢复；敏感错误哨兵验证默认输出不展开内部错误。
+
+规格及其后的独立质量审查分别重跑全部 7 项聚焦测试，均未发现范围内问题。本次只新增应用组合库，未改 runtime/core/store/adapter、格式或依赖；未重复全仓测试，最近全仓 599 项结果属于前一多账户预检基线。本子集没有定时循环、运行 CLI、环境凭证读取、限频、控制或信号，Task 4 仍未完成。
+
 ## 旧版历史记录（2026-12-02）
 
 > 以下保留 `feat/phase3-binance-adapter` 分支旧版实施时的实际命令与结果。[第三阶段设计补遗](superpowers/specs/2026-12-02-phase3-binance-adapter-design.md)为当时依据；新版以文首需求 1.0 文档为准。旧条款编号、阶段编号、WS、费用结算和公共接口说明只描述当时基线，不代表当前契约。本记录不表示已连接真实账户、已使用 Testnet、已实盘下单或已部署。

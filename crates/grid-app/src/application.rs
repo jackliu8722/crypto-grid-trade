@@ -1,0 +1,189 @@
+//! One application owner for account runtimes, adapters and the shared state-root lock.
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::Arc;
+
+use exchange_api::ExchangeAdapter;
+use grid_core::model::ids::{AccountKey, TimestampMillis};
+use grid_core::polling::PollingState;
+use grid_runtime::executor::{ExecutionError, PairExecution};
+use grid_store::state_file::{AccountState, StateRoot};
+
+use crate::PreparedConfig;
+use crate::bootstrap::{BootstrapError, BootstrappedAccount, bootstrap_accounts};
+
+/// Static categories only: runtime errors may contain private strings or local paths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccountRunError {
+    Store,
+    Core,
+    InvalidState,
+    WorkerFailed,
+    ReopenRequired,
+}
+impl fmt::Display for AccountRunError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "account run failed: {self:?}")
+    }
+}
+impl std::error::Error for AccountRunError {}
+impl From<ExecutionError> for AccountRunError {
+    fn from(error: ExecutionError) -> Self {
+        match error {
+            ExecutionError::Store(_) => Self::Store,
+            ExecutionError::Core(_) => Self::Core,
+            ExecutionError::InvalidState(_) => Self::InvalidState,
+            ExecutionError::WorkerFailed => Self::WorkerFailed,
+            ExecutionError::ReopenRequired => Self::ReopenRequired,
+        }
+    }
+}
+
+pub struct AccountRunReport {
+    result: Result<BTreeMap<String, PairExecution>, AccountRunError>,
+}
+impl AccountRunReport {
+    /// Inspect typed outcomes explicitly. Nested query errors can contain private data;
+    /// callers must not directly format or log them. Render static categories instead.
+    pub fn result(&self) -> &Result<BTreeMap<String, PairExecution>, AccountRunError> {
+        &self.result
+    }
+}
+impl fmt::Debug for AccountRunReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AccountRunReport").finish_non_exhaustive()
+    }
+}
+
+struct OwnedAccount {
+    adapter: Arc<dyn ExchangeAdapter>,
+    boot: Option<BootstrappedAccount>,
+}
+
+pub struct Application {
+    accounts: BTreeMap<AccountKey, OwnedAccount>,
+    // Retain the root even when every new strategy is disabled and has no runtime.
+    _root: Arc<StateRoot>,
+}
+impl Application {
+    /// Complete all-account local preflight and initialization before allowing a pass.
+    /// The caller acquires the root and explicitly supplies adapters and credentials.
+    /// Construction never runs a trading cycle; an error may leave initialized accounts.
+    pub async fn new(
+        root: Arc<StateRoot>,
+        config: &PreparedConfig,
+        adapters: BTreeMap<AccountKey, Arc<dyn ExchangeAdapter>>,
+        clock: impl Fn() -> TimestampMillis,
+    ) -> Result<Self, BootstrapError> {
+        let borrowed = adapters
+            .iter()
+            .map(|(key, adapter)| (key.clone(), adapter.as_ref()))
+            .collect();
+        let mut boots = bootstrap_accounts(root.clone(), config, &borrowed, clock).await?;
+        let accounts = adapters
+            .into_iter()
+            .map(|(key, adapter)| {
+                let boot = boots.remove(&key);
+                (key, OwnedAccount { adapter, boot })
+            })
+            .collect();
+        Ok(Self {
+            accounts,
+            _root: root,
+        })
+    }
+
+    pub fn account_state(&self, key: &AccountKey) -> Option<&AccountState<PollingState>> {
+        self.accounts
+            .get(key)?
+            .boot
+            .as_ref()
+            .map(|boot| boot.runtime.state())
+    }
+
+    /// Sequentially invoke the existing runtime once for each active account, in key
+    /// order. An account failure is reported without preventing later accounts' passes.
+    /// A failed or cancelled runtime is retained with its existing fail-closed barrier;
+    /// this owner never reopens or automatically resumes it.
+    pub async fn run_once(
+        &mut self,
+        clock: impl Fn() -> TimestampMillis,
+    ) -> BTreeMap<AccountKey, AccountRunReport> {
+        let mut reports = BTreeMap::new();
+        for (key, account) in &mut self.accounts {
+            if let Some(boot) = &mut account.boot {
+                let result = boot
+                    .runtime
+                    .run_once(account.adapter.as_ref(), &clock, &boot.configs)
+                    .await
+                    .map_err(AccountRunError::from);
+                reports.insert(key.clone(), AccountRunReport { result });
+            }
+        }
+        reports
+    }
+}
+impl fmt::Debug for Application {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Application").finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use exchange_api::AdapterError;
+    use grid_runtime::poller::{PollError, QueryKind};
+
+    #[test]
+    fn report_debug_never_formats_nested_private_adapter_errors() {
+        let report = AccountRunReport {
+            result: Ok(BTreeMap::from([(
+                "strategy".into(),
+                PairExecution::QueryFailed(PollError::Adapter {
+                    kind: QueryKind::OpenOrders,
+                    error: AdapterError::Unavailable("private-response-sentinel".into()),
+                }),
+            )])),
+        };
+        assert_eq!(format!("{report:?}"), "AccountRunReport { .. }");
+        assert!(matches!(
+            &report.result().as_ref().unwrap()["strategy"],
+            PairExecution::QueryFailed(PollError::Adapter {
+                kind: QueryKind::OpenOrders,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn fatal_error_categories_discard_raw_details() {
+        for (source, expected) in [
+            (
+                ExecutionError::Store(grid_store::StoreError::Io("private-path-sentinel".into())),
+                AccountRunError::Store,
+            ),
+            (
+                ExecutionError::Core(grid_core::model::CoreError::StateConflict(
+                    "private-state-sentinel".into(),
+                )),
+                AccountRunError::Core,
+            ),
+            (
+                ExecutionError::InvalidState(PollError::InvalidObservation(
+                    "private-observation-sentinel",
+                )),
+                AccountRunError::InvalidState,
+            ),
+            (ExecutionError::WorkerFailed, AccountRunError::WorkerFailed),
+            (
+                ExecutionError::ReopenRequired,
+                AccountRunError::ReopenRequired,
+            ),
+        ] {
+            let error = AccountRunError::from(source);
+            assert_eq!(error, expected);
+            assert!(!format!("{error:?} {error}").contains("private-"));
+        }
+    }
+}

@@ -1,0 +1,334 @@
+mod common;
+#[allow(dead_code)] // Shared HTTP helpers also cover unrelated Adapter scenarios.
+#[path = "../../adapter-binance/tests/support/mock_http.rs"]
+mod mock_http;
+#[allow(dead_code)] // Shared venue helpers also cover unrelated Adapter scenarios.
+#[path = "../../adapter-binance/tests/support/stateful_http.rs"]
+mod stateful_http;
+
+use adapter_binance::config::{Clock, Credentials};
+use exchange_api::ExchangeAdapter;
+use grid_app::application::{AccountRunError, Application};
+use grid_app::bootstrap::{BootstrapError, bootstrap_account};
+use grid_app::{PreparedConfig, prepare_config};
+use grid_core::model::ids::{AccountKey, TimestampMillis};
+use grid_runtime::executor::PairExecution;
+use grid_store::state_file::{AccountIdentity, AccountStateLayout, StateRoot};
+use stateful_http::Venue;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
+
+struct Fixture {
+    path: PathBuf,
+    root: Option<Arc<StateRoot>>,
+    config: PreparedConfig,
+    venues: Vec<Venue>,
+    adapters: BTreeMap<AccountKey, Arc<dyn ExchangeAdapter>>,
+}
+impl Fixture {
+    async fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "grid-app-owner-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let input = common::VALID
+            .replace("lower_price = \"100\"", "lower_price = \"900\"")
+            .replace("upper_price = \"200\"", "upper_price = \"960\"")
+            .replace("grid_count = 10", "grid_count = 6")
+            .replace("grid_quote_amount = \"10\"", "grid_quote_amount = \"94\"")
+            .replace("strategy_budget = \"100\"", "strategy_budget = \"200\"");
+        let mut config = prepare_config(&input, |_| true).unwrap();
+        let mut second = prepare_config(
+            &input
+                .replace("\"primary\"", "\"secondary\"")
+                .replace("\"btc\"", "\"eth\"")
+                .replace("\"BTC\"", "\"ETH\"")
+                .replace("\"btc-\"", "\"eth-\""),
+            |_| true,
+        )
+        .unwrap();
+        config.accounts.append(&mut second.accounts);
+        config.strategies.append(&mut second.strategies);
+        let venues = vec![Venue::new(), Venue::new()];
+        venues[0].symbol("BTCUSDT", "BTC");
+        venues[1].symbol("ETHUSDT", "ETH");
+        let adapters = config
+            .accounts
+            .iter_mut()
+            .zip(&venues)
+            .map(|(account, venue)| {
+                account.rest_endpoint = venue.http.base_url.clone();
+                let adapter = account
+                    .binance_adapter(
+                        Credentials {
+                            api_key: "fictional-key".into(),
+                            api_secret: "fictional-secret".into(),
+                        },
+                        Clock::fixed(100_000),
+                    )
+                    .unwrap();
+                (
+                    account.key.clone(),
+                    Arc::new(adapter) as Arc<dyn ExchangeAdapter>,
+                )
+            })
+            .collect();
+        let root_path = path.clone();
+        let root = Arc::new(
+            tokio::task::spawn_blocking(move || StateRoot::create(root_path))
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        Self {
+            path,
+            root: Some(root),
+            config,
+            venues,
+            adapters,
+        }
+    }
+    async fn application(&mut self) -> Result<Application, grid_app::bootstrap::BootstrapError> {
+        Application::new(
+            self.root.take().unwrap(),
+            &self.config,
+            self.adapters.clone(),
+            || TimestampMillis(100_000),
+        )
+        .await
+    }
+    fn layout(&self, index: usize) -> AccountStateLayout {
+        let account = &self.config.accounts[index].key;
+        AccountStateLayout::new(
+            &self.path,
+            &AccountIdentity {
+                exchange_id: account.exchange_id.clone(),
+                account_id: account.account_id.clone(),
+            },
+        )
+        .unwrap()
+    }
+    fn requests(&self) -> Vec<usize> {
+        self.venues.iter().map(|v| v.requests().len()).collect()
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+#[tokio::test]
+async fn disabled_application_retains_exclusive_root_until_it_is_dropped() {
+    let mut f = Fixture::new().await;
+    for strategy in &mut f.config.strategies {
+        strategy.enabled = false;
+    }
+    let mut app = f.application().await.unwrap();
+    assert!(StateRoot::open(&f.path).is_err());
+    assert!(app.run_once(|| TimestampMillis(100_000)).await.is_empty());
+    assert!(
+        f.config
+            .accounts
+            .iter()
+            .all(|a| app.account_state(&a.key).is_none())
+    );
+    assert_eq!(f.requests(), vec![0, 0]);
+    assert!(!f.path.join("binance").exists());
+    drop(app);
+    assert!(StateRoot::open(&f.path).is_ok());
+}
+
+#[tokio::test]
+async fn construction_preflights_all_accounts_before_http_and_never_trades() {
+    let mut f = Fixture::new().await;
+    let account = &f.config.accounts[1];
+    drop(
+        bootstrap_account(
+            f.root.as_ref().unwrap().clone(),
+            account,
+            f.config
+                .strategies
+                .iter()
+                .filter(|s| s.account == account.key),
+            f.adapters[&account.key].as_ref(),
+            || TimestampMillis(100_000),
+        )
+        .await
+        .unwrap()
+        .unwrap(),
+    );
+    std::fs::write(f.layout(1).state_path, b"private malformed state").unwrap();
+    let before = f.requests();
+    let error = f.application().await.err().unwrap();
+    assert_eq!(error, BootstrapError::State);
+    assert_eq!(f.requests(), before);
+    assert!(!f.layout(0).state_path.exists());
+    assert!(f.venues.iter().all(|v| v.posts().is_empty()));
+    assert_eq!(
+        format!("{error:?} {error}"),
+        "State account bootstrap failed: State"
+    );
+}
+
+#[tokio::test]
+async fn application_runs_accounts_in_order_and_reopen_preserves_orders_without_duplicates() {
+    let mut f = Fixture::new().await;
+    // Configuration order must not determine account execution order.
+    f.config.accounts.reverse();
+    let primary = f.config.strategies[0].account.clone();
+    let secondary = f.config.strategies[1].account.clone();
+    let mut app = f.application().await.unwrap();
+    assert!(f.venues.iter().all(|v| v.posts().is_empty()));
+    assert!(StateRoot::open(&f.path).is_err());
+    let traversal = Arc::new(std::sync::Mutex::new(Vec::new()));
+    for (index, venue) in f.venues.iter().enumerate() {
+        let traversal = traversal.clone();
+        let (account, strategy) = if index == 0 {
+            ("primary", "btc")
+        } else {
+            ("secondary", "eth")
+        };
+        let state_path = f.path.join("binance").join(account).join("state.json");
+        venue.observe(move |request| {
+            traversal.lock().unwrap().push(index);
+            if request.method == "POST" {
+                let saved: grid_store::state_file::AccountState<grid_core::polling::PollingState> =
+                    serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+                assert!(
+                    saved.strategies[strategy].orders.iter().any(|order| {
+                        order.key.client_order_id
+                            == stateful_http::params(request)["newClientOrderId"]
+                            && order.request_pending
+                    }),
+                    "POST before persisted intent"
+                );
+            }
+        });
+    }
+    let reports = app.run_once(|| TimestampMillis(100_000)).await;
+    assert_eq!(
+        reports.keys().collect::<Vec<_>>(),
+        vec![&primary, &secondary]
+    );
+    for (account, strategy) in [(&primary, "btc"), (&secondary, "eth")] {
+        let pairs = reports[account].result().as_ref().unwrap();
+        assert!(
+            matches!(&pairs[strategy], PairExecution::Executed { receipts } if receipts.len() == 2)
+        );
+        assert_eq!(
+            app.account_state(account).unwrap().strategies[strategy]
+                .orders
+                .len(),
+            2
+        );
+    }
+    assert_eq!(
+        f.venues.iter().map(|v| v.posts().len()).collect::<Vec<_>>(),
+        vec![2, 2]
+    );
+    let traversal = traversal.lock().unwrap().clone();
+    assert!(traversal.contains(&0) && traversal.contains(&1));
+    assert!(traversal.windows(2).all(|pair| pair[0] <= pair[1]));
+    for venue in &f.venues {
+        venue.clear_observer();
+    }
+    let saved = [
+        app.account_state(&primary).unwrap().clone(),
+        app.account_state(&secondary).unwrap().clone(),
+    ];
+    assert_eq!(format!("{app:?}"), "Application { .. }");
+    drop(app);
+    f.root = Some(Arc::new(StateRoot::open(&f.path).unwrap()));
+    let before = f.requests();
+    let mut reopened = f.application().await.unwrap();
+    assert_eq!(f.requests(), before, "reopen bootstrap must remain local");
+    assert_eq!(reopened.account_state(&primary), Some(&saved[0]));
+    assert_eq!(reopened.account_state(&secondary), Some(&saved[1]));
+    assert!(
+        reopened
+            .run_once(|| TimestampMillis(100_001))
+            .await
+            .values()
+            .all(|r| r.result().is_ok())
+    );
+    assert_eq!(
+        f.venues.iter().map(|v| v.posts().len()).collect::<Vec<_>>(),
+        vec![2, 2]
+    );
+    assert!(StateRoot::open(&f.path).is_err());
+    drop(reopened);
+    assert!(StateRoot::open(&f.path).is_ok());
+}
+
+#[tokio::test]
+async fn failed_account_stays_blocked_while_other_account_continues() {
+    let mut f = Fixture::new().await;
+    let primary = f.config.accounts[0].key.clone();
+    let secondary = f.config.accounts[1].key.clone();
+    let mut app = f.application().await.unwrap();
+    let layout = f.layout(0);
+    let displaced = layout.account_lock_path.with_extension("displaced");
+    std::fs::rename(&layout.account_lock_path, &displaced).unwrap();
+    let reports = app.run_once(|| TimestampMillis(100_000)).await;
+    assert_eq!(reports[&primary].result(), &Err(AccountRunError::Store));
+    assert!(reports[&secondary].result().is_ok());
+    assert!(f.venues[0].posts().is_empty());
+    assert_eq!(f.venues[1].posts().len(), 2);
+    let blocked = app.account_state(&primary).unwrap().clone();
+    assert!(!blocked.strategies["btc"].initialized);
+    assert_eq!(
+        format!("{:?}", reports[&primary]),
+        "AccountRunReport { .. }"
+    );
+    assert!(!format!("{reports:?}").contains(&f.path.to_string_lossy().to_string()));
+    // Restoring the path does not authorize an implicit reopen/resume of the runtime.
+    std::fs::rename(displaced, layout.account_lock_path).unwrap();
+    let before = f.requests();
+    let reports = app.run_once(|| TimestampMillis(103_000)).await;
+    assert_eq!(
+        reports[&primary].result(),
+        &Err(AccountRunError::ReopenRequired)
+    );
+    assert!(reports[&secondary].result().is_ok());
+    assert_eq!(f.requests()[0], before[0], "blocked account issued HTTP");
+    assert!(
+        f.requests()[1] > before[1],
+        "healthy account was not polled"
+    );
+    assert_eq!(app.account_state(&primary), Some(&blocked));
+}
+
+#[tokio::test]
+async fn query_failure_is_reported_without_blocking_other_accounts_or_implicit_trades() {
+    let mut f = Fixture::new().await;
+    let primary = f.config.accounts[0].key.clone();
+    let secondary = f.config.accounts[1].key.clone();
+    let mut app = f.application().await.unwrap();
+    f.venues[0].fault(
+        "GET",
+        "/api/v3/openOrders",
+        "BTCUSDT",
+        mock_http::MockResponse::json(500, "private-response-sentinel"),
+        false,
+    );
+    let reports = app.run_once(|| TimestampMillis(100_000)).await;
+    assert!(matches!(
+        &reports[&primary].result().as_ref().unwrap()["btc"],
+        PairExecution::QueryFailed(_)
+    ));
+    assert!(reports[&secondary].result().is_ok());
+    assert!(f.venues[0].posts().is_empty());
+    assert_eq!(f.venues[1].posts().len(), 2);
+    assert!(!format!("{app:?} {reports:?}").contains("private-response-sentinel"));
+    let reports = app.run_once(|| TimestampMillis(103_000)).await;
+    assert!(reports.values().all(|report| report.result().is_ok()));
+    assert_eq!(f.venues[0].posts().len(), 2);
+    assert_eq!(f.venues[1].posts().len(), 2);
+}
