@@ -1,6 +1,7 @@
 //! Local configuration preparation and explicit account startup.
 pub mod application;
 pub mod bootstrap;
+pub mod startup;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::path::PathBuf;

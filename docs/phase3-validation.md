@@ -214,6 +214,24 @@ A13 仅验证未知请求沿原 ID 反复查询、NotFound 不重发、后续 Fo
 
 规格及其后的独立质量审查分别重跑全部 7 项聚焦测试，均未发现范围内问题。本次只新增应用组合库，未改 runtime/core/store/adapter、格式或依赖；未重复全仓测试，最近全仓 599 项结果属于前一多账户预检基线。本子集没有定时循环、运行 CLI、环境凭证读取、限频、控制或信号，Task 4 仍未完成。
 
+## Task 4 子集：一次性启动凭证解析（2026-12-04）
+
+在应用所有者基线 `ceb8a94` 上新增 `startup::prepare_startup`：完整本地配置校验通过后，按环境变量引用去重调用注入解析器；跨账户、key/secret 共用引用只读取一次。缺失和空值返回静态字段错误，非空凭证不 trim，全部解析成功后才构造拥有的 Adapter。临时缓存随函数退出释放，返回对象不保存额外凭证缓存，默认 Debug 隐藏内容。
+
+| 实际命令 | 结果 |
+| --- | --- |
+| `cargo test -p grid-app --test startup --locked --offline` | 4 passed / 0 failed；父任务和两轮独立审查分别重跑 |
+| `cargo test -p grid-app --locked --offline` | 56 passed / 0 failed |
+| `cargo fmt --all -- --check` | 退出码 0 |
+| `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` | 退出码 0 |
+| `cargo build --workspace --locked --offline` | 退出码 0 |
+| `cargo +1.89.0 check --workspace --all-targets --locked --offline` | 退出码 0 |
+| `git diff --check`、新增文件独立空白检查 | 无空白诊断 |
+
+行为 RED 分别观察到：本地业务配置无效时仍调用两次解析器，以及共享引用重复读取、缺少 Adapter 接线。最小实现后 4 项测试通过。API 尚不存在的初始编译失败独立记录，不当作行为 RED。测试覆盖首/后账户的 key/secret 缺失及空值、零 HTTP 与零目录创建、跨字段共享、非空值不 trim，以及真实 SDK 对各账户本地端点使用同一动态注入时钟。父任务核读实现、测试、RED 与检查日志，独立规格和后续质量审查均未发现范围内问题。
+
+本子集不读取真实环境变量或墙上时钟，不获取状态锁或写文件，不改变 CLI、依赖、运行循环、限频和控制行为。未重复全仓测试；最近全仓 599 项结果仍属于此前多账户预检基线。Task 4 尚未完成。
+
 ## 旧版历史记录（2026-12-02）
 
 > 以下保留 `feat/phase3-binance-adapter` 分支旧版实施时的实际命令与结果。[第三阶段设计补遗](superpowers/specs/2026-12-02-phase3-binance-adapter-design.md)为当时依据；新版以文首需求 1.0 文档为准。旧条款编号、阶段编号、WS、费用结算和公共接口说明只描述当时基线，不代表当前契约。本记录不表示已连接真实账户、已使用 Testnet、已实盘下单或已部署。
