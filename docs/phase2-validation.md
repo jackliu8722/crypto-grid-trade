@@ -1,3 +1,33 @@
+# 阶段 2 数据目录初始化收敛验证（2026-12-03）
+
+基线 `beee016`，分支 `feat/phase1-simplified`，开始时工作区干净。用户明确数据目录启动时提供，可为进程当前目录，无权限直接报错；取消待确认的额外边界参数方案。本记录补齐二次复核剩余的外层目录权限兼容问题，下方原“待确认”记录保留为历史事实。
+
+## 实现与回归
+
+- `create_state_root` 简化为创建传入数据目录并同步该目录，不再枚举和同步外部祖先；现有初始化参数、相对路径和缺失多级目录创建行为保持。
+- 以数据目录为范围，创建、读写、同步失败仍直接返回；内部交易所、账户目录同步、失败重试、独占锁、私有文件权限及原子保存保持。外层路径及数据目录在其父目录中的目录项不在本程序的断电持久性保证内，见技术设计 §10、计划 §7。
+- 原四项祖先同步单元测试依据新确认的行为调整为：只同步传入目录、同步失败返回、失败后重试确认、既有目录不额外同步外层路径。修改后先执行旧生产代码，观察四项预期失败，再简化实现并通过；没有删除账户目录自身/父目录同步失败后的重试断言。
+- 新增真实权限测试 `initialization_accepts_a_search_only_external_parent`：外层目录 `0111`、数据目录可读写，旧实现先因 `Permission denied` 失败，修复后初始化、加载及重开成功。另覆盖数据目录不可写时直接返回 IO 错误；特权测试用户可能绕过 Unix mode bits，测试按实际写入能力判断。
+- 新增子进程测试 `initialization_uses_the_child_process_working_directory_for_relative_paths`，分别使用 `.` 和 `relative/data` 初始化、加载、重开，并检查正式状态文件位置；不修改并行测试进程的当前目录。
+
+## 实际验证
+
+最终代码修改后执行以下命令，全部退出 0：
+
+| 命令 | 观察结果 |
+| --- | --- |
+| `cargo test -p grid-store --locked --offline` | **67 passed / 0 failed**，含状态文件 19 项、目录等单元 7 项、原子保存 3 项及旧存储测试 |
+| `cargo fmt --all -- --check` | 无格式差异 |
+| `cargo test --workspace --locked --offline` | **490 passed / 0 failed / 0 ignored / 0 filtered**，含全部测试目标和 doc-tests |
+| `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` | 无 warning/error |
+| `cargo build --workspace --locked --offline` | 构建完成 |
+| `cargo +1.89.0 check --workspace --all-targets --locked --offline` | MSRV 全目标检查完成 |
+| `git diff --check`、本次文档相对链接核查 | 无空白诊断，链接目标存在 |
+
+独立只读审查重新读取差异、存储调用方、初始化/打开/保存及目录辅助函数，独立运行 `cargo test -p grid-store --locked`，67 项通过，结论为 `No issues found in the inspected scope.` 主代理另审查最终差异；未新增公共接口、配置、依赖或存储格式，`AGENTS.md` 未修改。无真实断电、跨平台文件系统或远端 CI 结论，无真实账户、Testnet、推送、PR、合并和部署。
+
+---
+
 # 阶段 2 二次复核修复验证（2026-12-03）
 
 基线 `2564d87`，分支 `feat/phase1-simplified`，开始时工作区干净。用户要求修复二次复核发现的五项问题；本轮完成其中四项，祖先目录权限兼容涉及持久化边界契约，已提出选择、尚未收到答复。不得把下方历史审查结论当作当前五项全部完成。

@@ -59,6 +59,90 @@ fn initialization_preserves_existing_root_and_ancestor_permissions_and_contents(
     assert_eq!(fs::read(root.join("root-entry")).unwrap(), b"root");
 }
 
+#[cfg(unix)]
+#[test]
+fn initialization_accepts_a_search_only_external_parent() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TestDir::new("external-parent");
+    let parent = dir.path().join("external");
+    let root = parent.join("data");
+    fs::create_dir_all(&root).unwrap();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o111)).unwrap();
+    let initialized = StateFile::initialize(&root, identity(), &state(1));
+    // Restore before assertions so a failure cannot leave an unremovable test directory.
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+    let store = initialized.unwrap();
+    assert_eq!(store.load::<Strategy>().unwrap(), state(1));
+    drop(store);
+    assert_eq!(
+        StateFile::open::<Strategy>(&root, identity()).unwrap().1,
+        state(1)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn initialization_returns_an_error_when_the_data_directory_is_not_writable() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TestDir::new("root-not-writable");
+    let root = dir.path().join("data");
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o555)).unwrap();
+    let probe = root.join("write-probe");
+    let write_denied = match fs::File::create(&probe) {
+        Err(e) => e.kind() == std::io::ErrorKind::PermissionDenied,
+        Ok(file) => {
+            drop(file);
+            fs::remove_file(&probe).unwrap();
+            false // Privileged test users may bypass Unix mode bits.
+        }
+    };
+    let initialized = StateFile::initialize(&root, identity(), &state(1));
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+    if write_denied {
+        assert!(matches!(initialized, Err(StoreError::Io(_))));
+        assert!(!root.join("mock").exists());
+    }
+}
+
+#[test]
+fn initialization_uses_the_child_process_working_directory_for_relative_paths() {
+    const CHILD_ROOT: &str = "GRID_STATE_RELATIVE_ROOT";
+    if let Some(root) = std::env::var_os(CHILD_ROOT) {
+        let store = StateFile::initialize(&root, identity(), &state(1)).unwrap();
+        assert_eq!(store.load::<Strategy>().unwrap(), state(1));
+        drop(store);
+        assert_eq!(
+            StateFile::open::<Strategy>(&root, identity()).unwrap().1,
+            state(1)
+        );
+        return;
+    }
+    for root in [".", "relative/data"] {
+        let dir = TestDir::new("relative-root");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "initialization_uses_the_child_process_working_directory_for_relative_paths",
+            ])
+            .current_dir(dir.path())
+            .env(CHILD_ROOT, root)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "root {root}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            dir.path()
+                .join(root)
+                .join("mock/account/state.json")
+                .is_file()
+        );
+    }
+}
+
 #[test]
 fn missing_state_is_never_implicitly_initialized() {
     let dir = TestDir::new("missing");
