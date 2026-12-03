@@ -31,6 +31,26 @@
 
 聚焦回归覆盖 REST-only 配置、`permissionSets` 现货权限、不同交易对与人工挂单、`PENDING_CANCEL` 活动占位、未知/缺字段拒绝、价格界限和 HTTP 端点对非法步长/名义额的真实拒单；运行时测试同时覆盖挂单列表和单独查单的原数量/方向/价格冲突。实现提交为 `d4712a3`；父任务在提交后再次执行聚焦命令，35 passed / 0 failed。其余结果读取本次完整验证日志，并核对实现者命令与退出码。规格和质量两次独立审查均未发现范围内问题；两位审查者分别重跑上述 35 项 Adapter 测试、7 项核心网格测试及 16 项轮询测试，均无失败，提交差异空白检查通过。Task 2 的提交未知结果、费用完整性和分页尚不作为本任务完成证据。
 
+### Task 2：提交三态、费用事实与完整分页（2026-12-03）
+
+实现提交 `9d53f9b`。交易请求的超时、断线、截断或坏成功体保留为未知；只读坏响应报告不可用，原 ID 的 NotFound 与查询失败分开。下单回执核对请求事实，撤单按 `origClientOrderId` 核对原单，不把新的撤单 ID 当作原订单身份。
+
+`myTrades` 首次显式使用 `fromId=0`，后续游标严格递增；1005 笔样例覆盖两页，检查累计数量与全部原币费用。缺少费用数量或资产保留 `None`，异常成交、错归属和游标溢出拒绝；超精度数值不静默舍入。盘口同样核对交易对及精确价格；静态规则无法精确表达时保持不支持。未修改核心全局数字解析和旧估费接口。
+
+| 命令 | 实际结果 |
+| --- | --- |
+| `cargo test -p adapter-binance --test mapping --test rest --test rules --locked --offline` | 退出码 0；57 passed / 0 failed |
+| `cargo test --workspace --locked --offline` | 退出码 0；527 passed / 0 failed |
+| `cargo fmt --all -- --check` | 退出码 0 |
+| `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` | 退出码 0 |
+| `cargo build --workspace --locked --offline` | 退出码 0 |
+| `cargo +1.89.0 check --workspace --all-targets --locked --offline` | 退出码 0 |
+| `git diff --check` | 退出码 0 |
+
+已读取最终聚焦和全仓日志，并核对验证汇总中的命令、退出码及格式/lint/构建/MSRV 日志；父任务在提交后再次执行聚焦命令，57 passed / 0 failed。先失败证据包括提交/取消坏响应、身份冲突、完整分页、缺费用、精度和盘口身份；修正后上述聚焦回归通过。429/418 退避保留完整毫秒数，SDK 自动重试关闭；业务错误与 Debug 输出检查不包含虚构凭证及签名。
+
+A13 仅验证未知请求沿原 ID 反复查询、NotFound 不重发、后续 Found 认领；**自动同 ID 重试仍未启用，不标为全项通过**。应用状态文件中的费用闭环、停止中坏响应及实际主循环重启证据由 Task 3 补齐。规格和质量两次独立审查均未发现范围内问题，两位审查者分别执行上述聚焦命令，均为 57 passed / 0 failed；质量审查者另核对本任务提交差异的空白检查，退出码 0。
+
 ---
 
 ## 旧版历史记录（2026-12-02）

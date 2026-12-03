@@ -10,7 +10,7 @@
 | --- | --- | --- | --- |
 | 阶段 1：简化网格核心与 REST 契约 | 已完成本地验收 | [阶段 1 实施计划](superpowers/plans/2026-11-30-phase1-core-and-adapter.md) | [阶段 1 验证记录](phase1-validation.md) |
 | 阶段 2：单状态文件与 REST 轮询运行时 | 已完成本地验收及二次复核修复 | [阶段 2 实施计划](superpowers/plans/2026-12-01-phase2-reliable-runtime.md) | [阶段 2 验证记录](phase2-validation.md) |
-| 阶段 3：Binance REST、运行入口与整体验收 | 实施中：Task 2 | [阶段 3 实施计划](superpowers/plans/2026-12-02-phase3-binance-adapter.md) | [阶段 3 验证记录](phase3-validation.md)，旧版证据不作为新版完成证据 |
+| 阶段 3：Binance REST、运行入口与整体验收 | 实施中：Task 3 | [阶段 3 实施计划](superpowers/plans/2026-12-02-phase3-binance-adapter.md) | [阶段 3 验证记录](phase3-validation.md)，旧版证据不作为新版完成证据 |
 
 阶段 1–2 的已完成代码包含在 `3ffe242` 和 `487ce7d`；阶段 2 整体验收记录提交为 `c5d0ed4`。本地验收不等同于真实账户、实盘、部署或全部 A01–A23 验收。
 
@@ -44,14 +44,14 @@
 | 任务 | 内容 | 状态 |
 | --- | --- | --- |
 | Task 1 | REST 配置与 Binance 规则、挂单接口 | 已完成本地验证与独立审查 |
-| Task 2 | 提交三态、费用事实与完整分页 | 实施中 |
-| Task 3 | 真实 SDK 与新主循环的本地闭环 | 待实施 |
+| Task 2 | 提交三态、费用事实与完整分页 | 已完成本地验证与独立审查 |
+| Task 3 | 真实 SDK 与新主循环的本地闭环 | 实施中 |
 | Task 4 | 运行入口与启动配置 | 待实施 |
 | Task 5 | 只读状态、停止命令与日志 | 待实施 |
 | Task 6 | 删除旧运行路径与文档对齐 | 待实施 |
 | Task 7 | A01–A23 整体验收与记录 | 待实施 |
 
-**当前：阶段 3 Task 2。** 独立分支基于已合并的 `main`（`be8a68c`）；Task 1 实现提交为 `d4712a3`，已完成规格和质量两次独立审查。继续按阶段 3 计划顺序实施；验证、自审后创建本地提交。
+**当前：阶段 3 Task 3。** 独立分支基于已合并的 `main`（`be8a68c`）；Task 1、Task 2 实现提交分别为 `d4712a3`、`9d53f9b`，均已完成规格和质量两次独立审查。继续按阶段 3 计划顺序实施；验证、自审后创建本地提交。
 
 ## 未决事项与交接
 
