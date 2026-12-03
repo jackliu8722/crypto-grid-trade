@@ -85,6 +85,28 @@ A13 仅验证未知请求沿原 ID 反复查询、NotFound 不重发、后续 Fo
 
 ---
 
+### Task 4 配置子集：严格本地检查与业务指纹（2026-12-03）
+
+新增实际可用的 `grid config check --config <file>` 和 `grid-app` crate。该命令只解析一次 TOML、检查本地配置与凭证环境变量存在性，不构造 Adapter、不打开状态或锁、不创建数据目录，也不发起网络请求。输出仅包含检查类别和计数，不宣称已核验交易所步长或名义额规则。
+
+严格校验必填字段、未知/重复字段、账户引用、身份及同账户交易对/前缀冲突，包含 disabled 策略；只默认需求明确的两个业务计时。资产数值限定字符串且精确解析，超精度不舍入。业务指纹采用 v1 固定字段顺序、长度前缀与 SHA-256，归一化 Decimal；包括身份、网格/策略参数和 poll/reprice 业务时序，排除启用标记、数据路径、端点、凭证引用与值、传输超时和盘口有效期。未修改核心全局数字解析。
+
+| 命令 | 实际结果 |
+| --- | --- |
+| `cargo test -p grid-app --test config --test cli --locked --offline` | 退出码 0；19 passed / 0 failed |
+| `cargo test --workspace --locked --offline` | 退出码 0；563 passed / 0 failed |
+| `cargo fmt --all -- --check` | 退出码 0 |
+| `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` | 退出码 0 |
+| `cargo build --workspace --locked --offline` | 退出码 0 |
+| `cargo +1.89.0 check --workspace --all-targets --locked --offline` | 退出码 0 |
+| `git diff --check`、新增文件逐项空白检查 | 无空白诊断 |
+
+父任务独立重跑 19 项聚焦测试，并核读本次最终全仓日志。规格审查发现身份长度未对齐存储的 64 字节边界、空 userinfo 被 URL 解析器规范化两项问题；补充测试观察失败后修复，规格复核通过。质量审查无范围内问题，独立重跑 19 项测试、应用 crate MSRV 和格式检查，并用 Python 独立核对固定指纹向量。新增文件空白检查的首个 wrapper 曾将 `git diff --no-index` 的正常差异码 1 误判为失败；已修正并重跑，所有新文件均无空白诊断。
+
+仅新增 TOML 解析所需的三个锁包，未升级已有锁包；SHA-256、URL 解析复用已有锁定版本。CLI 子进程测试核对检查后目录仍只有输入文件；敏感哨兵不进入错误、Debug 或输出。运行组合、交易所规则初始化、已有固定表复用、根锁共享、限频、控制/信号、只读状态和日志不作为本子集完成证据。Task 4 尚未整体验收。
+
+---
+
 ## 旧版历史记录（2026-12-02）
 
 > 以下保留 `feat/phase3-binance-adapter` 分支旧版实施时的实际命令与结果。[第三阶段设计补遗](superpowers/specs/2026-12-02-phase3-binance-adapter-design.md)为当时依据；新版以文首需求 1.0 文档为准。旧条款编号、阶段编号、WS、费用结算和公共接口说明只描述当时基线，不代表当前契约。本记录不表示已连接真实账户、已使用 Testnet、已实盘下单或已部署。
