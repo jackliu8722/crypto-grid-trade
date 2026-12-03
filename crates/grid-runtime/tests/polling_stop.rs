@@ -657,3 +657,72 @@ fn stop_request_is_idempotent_and_unknown_strategy_does_not_block_valid_stop() {
         );
     });
 }
+
+#[test]
+fn changed_exchange_rules_do_not_block_stop_cancels_or_terminal_fact_saves() {
+    run(async {
+        for case in 0..3 {
+            let dir = disk::TestDir::new("stop-changed-rules");
+            let s = active(domain::initial().state);
+            let file =
+                StateFile::initialize(dir.path(), disk::identity(), &account(s.clone())).unwrap();
+            let mut runtime = PollingRuntime::from_store(file).await.unwrap();
+            runtime
+                .request_stop("BTC-USDT", TimestampMillis(100000))
+                .await
+                .unwrap();
+            let a = adapter(&s);
+            let mut rules = domain::rules();
+            match case {
+                0 => rules.min_qty = "0.2".parse().unwrap(),
+                1 => rules.min_quote_amount = "101".parse().unwrap(),
+                _ => rules.price_tick = "0.03".parse().unwrap(),
+            }
+            a.set_rules(rules);
+            opens(&a, &s);
+            for o in &s.orders {
+                a.push_cancel(Ok(CancelObservation::Canceled {
+                    key: o.key.clone(),
+                    final_filled_qty: "0.02".parse().unwrap(),
+                }));
+            }
+            let report = runtime
+                .run_once(&a, || TimestampMillis(100000), &configs())
+                .await
+                .unwrap();
+            assert!(
+                matches!(report["BTC-USDT"], PairExecution::Executed { .. }),
+                "{report:?}"
+            );
+            assert_eq!(
+                a.calls()
+                    .iter()
+                    .filter(|c| matches!(c, Call::Cancel))
+                    .count(),
+                2
+            );
+            a.push_open(Ok(vec![]));
+            for o in &s.orders {
+                terminal(&a, o, "0.02", "18.8", true);
+            }
+            runtime
+                .run_once(&a, || TimestampMillis(103000), &configs())
+                .await
+                .unwrap();
+            assert_eq!(
+                runtime.strategy_status("BTC-USDT"),
+                Some(StrategyStatus::Stopped)
+            );
+            assert_eq!(runtime.state().strategies["BTC-USDT"].batches.len(), 2);
+            no_places(&a);
+            drop(runtime);
+            let restored = PollingRuntime::open(dir.path().into(), disk::identity())
+                .await
+                .unwrap();
+            assert_eq!(
+                restored.strategy_status("BTC-USDT"),
+                Some(StrategyStatus::Stopped)
+            );
+        }
+    });
+}

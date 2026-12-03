@@ -599,3 +599,105 @@ fn all_buys_manually_canceled_continue_lower_and_stop_at_grid_bottom() {
     assert!(places(&exhausted, OrderSide::Buy).is_empty());
     assert_eq!(exhausted.state.lowest_buy_index, Some(0));
 }
+
+#[test]
+fn inconsistent_persisted_cell_ownership_is_rejected_before_new_orders() {
+    for case in 0..6 {
+        let mut s = initial().state;
+        match case {
+            0 => s.cells[3].phase = GridPhase::Idle,
+            1 => s.cells[3].phase = GridPhase::AwaitingRebuy,
+            2 => s.cells[2] = s.cells[3].clone(),
+            3 => s.orders[1].side = OrderSide::Sell,
+            4 => s.orders[1].target_price = s.prices[2],
+            _ => s.cells[3].phase = GridPhase::AwaitingSell,
+        }
+        assert!(
+            plan_cycle(&s, &config(), &rules(), &observe(&s)).is_err(),
+            "case {case}"
+        );
+    }
+    for case in 0..3 {
+        let mut s = buy_filled().state;
+        match case {
+            0 => s.cells[4].phase = GridPhase::Idle,
+            1 => s.cells[4].batch_index = None,
+            _ => s.batches[0].complete = true,
+        }
+        assert!(
+            plan_cycle(&s, &config(), &rules(), &observe(&s)).is_err(),
+            "batch case {case}"
+        );
+    }
+}
+
+#[test]
+fn changed_rules_keep_known_facts_and_wait_for_legal_new_actions() {
+    let first = initial();
+    let mut changed = rules();
+    changed.min_quote_amount = "101".parse().unwrap();
+    let mut obs = observe(&first.state);
+    let buy = &first.state.orders[0];
+    replace_observation(
+        &mut obs,
+        terminal(
+            buy,
+            PollingStatus::Filled,
+            &buy.qty.to_string(),
+            &notional(buy.price, buy.qty).unwrap().to_string(),
+            "BTC",
+            "0",
+        ),
+    );
+    let plan = plan_cycle(&first.state, &config(), &changed, &obs).unwrap();
+    assert_eq!(plan.state.batches.len(), 1);
+    assert_eq!(plan.state.cells[4].phase, GridPhase::AwaitingSell);
+    assert!(plan.actions.is_empty());
+    assert_eq!(plan.state.orders[0].status, PollingStatus::Filled);
+    assert!(budget_used(&plan.state).unwrap().get() > rust_decimal::Decimal::ZERO);
+    // The same rules must still reject a fresh configuration before any order exists.
+    let fresh = state();
+    assert!(plan_cycle(&fresh, &config(), &changed, &observe(&fresh)).is_err());
+}
+
+#[test]
+fn awaiting_sell_cannot_hide_an_active_sell_or_a_false_completed_batch() {
+    for case in 0..3 {
+        let mut s = buy_filled().state;
+        match case {
+            0 => s.cells[4].phase = GridPhase::AwaitingSell,
+            1 => {
+                s.cells[4].phase = GridPhase::AwaitingRebuy;
+                s.batches[0].complete = true;
+            }
+            _ => {
+                s.batches[0].actual_received = "1".parse().unwrap();
+            }
+        }
+        assert!(
+            plan_cycle(&s, &config(), &rules(), &observe(&s)).is_err(),
+            "case {case}"
+        );
+    }
+}
+
+#[test]
+fn persisted_sold_quantity_must_cover_terminal_sell_facts_before_replacement() {
+    let bought = buy_filled();
+    let sell = places(&bought, OrderSide::Sell)[0];
+    let mut obs = observe(&bought.state);
+    replace_observation(
+        &mut obs,
+        terminal(sell, PollingStatus::Canceled, "0.03", "29.1", "USDT", "0"),
+    );
+    let mut cfg = config();
+    cfg.strategy_budget = "1".parse().unwrap();
+    let mut constrained = rules();
+    constrained.min_qty = "0.1".parse().unwrap();
+    let waiting = plan_cycle(&bought.state, &cfg, &constrained, &obs).unwrap();
+    assert_eq!(waiting.state.cells[4].phase, GridPhase::AwaitingSell);
+    assert_eq!(waiting.state.batches[0].sold_qty, "0.03".parse().unwrap());
+    let mut corrupt = waiting.state;
+    corrupt.batches[0].sold_qty = "0".parse().unwrap();
+    assert!(plan_cycle(&corrupt, &cfg, &rules(), &observe(&corrupt)).is_err());
+}

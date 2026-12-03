@@ -73,14 +73,9 @@ pub fn validate_polling_grid(
     config: &PollingConfig,
     rules: &InstrumentRules,
 ) -> Result<(), CoreError> {
-    if prices.len() < 2
-        || config.grid_quote_amount.get() <= Decimal::ZERO
-        || config.strategy_budget.get() <= Decimal::ZERO
-        || config.initial_buy_levels == 0
-    {
-        return Err(CoreError::RuleViolation(
-            "invalid polling grid configuration".into(),
-        ));
+    validate_polling_config(config)?;
+    if prices.len() < 2 {
+        return Err(CoreError::RuleViolation("invalid polling grid".into()));
     }
     for pair in prices.windows(2) {
         let qty = buy_qty(pair[0], config.grid_quote_amount, rules.qty_step)?;
@@ -93,6 +88,17 @@ pub fn validate_polling_grid(
                 "grid price, buy quantity or planned sell violates rules".into(),
             ));
         }
+    }
+    Ok(())
+}
+pub(super) fn validate_polling_config(config: &PollingConfig) -> Result<(), CoreError> {
+    if config.grid_quote_amount.get() <= Decimal::ZERO
+        || config.strategy_budget.get() <= Decimal::ZERO
+        || config.initial_buy_levels == 0
+    {
+        return Err(CoreError::RuleViolation(
+            "invalid polling grid configuration".into(),
+        ));
     }
     Ok(())
 }

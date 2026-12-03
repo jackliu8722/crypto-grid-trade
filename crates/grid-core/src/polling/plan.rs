@@ -47,7 +47,11 @@ pub fn plan_cycle(
     rules: &InstrumentRules,
     observation: &CycleObservation,
 ) -> Result<CyclePlan, CoreError> {
-    validate_polling_grid(&state.prices, config, rules)?;
+    validate_polling_config(config)?;
+    // 启动静态校验只适用于首次铺单，当前新单限制不能阻断旧单事实和停止撤单。
+    if state.orders.is_empty() && !state.stopped {
+        validate_polling_grid(&state.prices, config, rules)?;
+    }
     if state.cells.len() + 1 != state.prices.len()
         || observation.book.instrument != state.instrument
         || observation.book.best_bid >= observation.book.best_ask
@@ -57,7 +61,7 @@ pub fn plan_cycle(
             "invalid state or cycle book".into(),
         ));
     }
-    validate_state(state)?;
+    validate_polling_state(state)?;
     let mut state = state.clone();
     for seen in observation
         .open_orders
@@ -82,15 +86,18 @@ pub fn plan_cycle(
         if order.status.is_terminal() || order.request_pending || order.cancel_pending {
             continue;
         }
-        let candidate = align_price_up(
-            order.target_price.max(observation.book.best_ask),
-            rules.price_tick,
-        )?;
+        let reprice = if !state.stopped && order.side == OrderSide::Sell {
+            let candidate = align_price_up(
+                order.target_price.max(observation.book.best_ask),
+                rules.price_tick,
+            )?;
+            candidate < order.price
+        } else {
+            false
+        };
         let elapsed = observation.now.0.saturating_sub(order.listed_at.0);
         if state.stopped
-            || (order.side == OrderSide::Sell
-                && elapsed >= config.reprice_wait_ms
-                && candidate < order.price)
+            || (order.side == OrderSide::Sell && elapsed >= config.reprice_wait_ms && reprice)
         {
             order.cancel_pending = true;
             actions.push(PollingAction::Cancel {
@@ -355,8 +362,10 @@ fn try_buy(
     }
     let price = state.prices[i];
     let qty = buy_qty(price, config.grid_quote_amount, rules.qty_step)?;
+    let sell = size_sell(qty, config.sell_ratio, rules.qty_step)?;
     if price >= obs.book.best_ask
         || !legal_order(price, qty, rules)?
+        || !legal_order(state.prices[i + 1], sell.planned_sell, rules)?
         || !can_reserve_buy(state, notional(price, qty)?, config.strategy_budget)?
     {
         return Ok(false);
@@ -384,7 +393,15 @@ fn active_buy(state: &PollingState, cell: &PollingCell) -> bool {
         })
 }
 
-fn validate_state(state: &PollingState) -> Result<(), CoreError> {
+/// 校验持久化占用关系，不依赖当前交易规则或行情。
+pub fn validate_polling_state(state: &PollingState) -> Result<(), CoreError> {
+    if state.prices.len() < 2
+        || state.cells.len() + 1 != state.prices.len()
+        || state.prices.windows(2).any(|p| p[0] >= p[1])
+    {
+        return Err(CoreError::StateConflict("invalid persisted grid".into()));
+    }
+    state.sequence.clone().allocate()?;
     use std::collections::BTreeSet;
     let mut ids = BTreeSet::new();
     for order in &state.orders {
@@ -410,7 +427,8 @@ fn validate_state(state: &PollingState) -> Result<(), CoreError> {
         ));
     }
     let mut held_batches = BTreeSet::new();
-    for cell in &state.cells {
+    let mut held_buys = BTreeSet::new();
+    for (i, cell) in state.cells.iter().enumerate() {
         if let Some(batch) = cell.batch_index
             && !held_batches.insert(batch)
         {
@@ -428,10 +446,56 @@ fn validate_state(state: &PollingState) -> Result<(), CoreError> {
                 "invalid persisted cell reference".into(),
             ));
         }
+        let buy = cell
+            .buy_order_id
+            .as_ref()
+            .and_then(|id| state.orders.iter().find(|o| &o.key.client_order_id == id));
+        let batch = cell.batch_index.map(|bi| &state.batches[bi]);
+        if let Some(buy) = buy
+            && (buy.side != OrderSide::Buy
+                || buy.target_price != state.prices[i]
+                || !held_buys.insert(&buy.key.client_order_id))
+        {
+            return Err(CoreError::StateConflict(
+                "invalid cell buy ownership".into(),
+            ));
+        }
+        if let Some(batch) = batch
+            && (buy.is_none_or(|b| b.key.client_order_id != batch.buy_order_id)
+                || batch.target_price != state.prices[i + 1])
+        {
+            return Err(CoreError::StateConflict(
+                "invalid cell batch ownership".into(),
+            ));
+        }
+        let zero_buy_complete = if let Some(buy) = buy {
+            buy.facts_complete()? && buy.successor_prepared && buy.gross_qty()?.get().is_zero()
+        } else {
+            false
+        };
+        let valid = match cell.phase {
+            GridPhase::Idle => batch.is_none() && (buy.is_none() || zero_buy_complete),
+            GridPhase::BuyOpen => batch.is_none() && buy.is_some_and(|b| !b.successor_prepared),
+            GridPhase::AwaitingSell | GridPhase::SellOpen => {
+                buy.is_some_and(|b| b.successor_prepared)
+                    && batch.is_some_and(|b| !b.complete)
+                    && (cell.phase != GridPhase::SellOpen
+                        || batch.is_some_and(|b| !b.sell_order_ids.is_empty()))
+            }
+            GridPhase::AwaitingRebuy => batch.map_or(zero_buy_complete, |b| b.complete),
+        };
+        if !valid {
+            return Err(CoreError::StateConflict(
+                "cell phase conflicts with persisted ownership".into(),
+            ));
+        }
     }
     let mut sell_ids = BTreeSet::new();
     let mut buy_ids = BTreeSet::new();
-    for batch in &state.batches {
+    for (bi, batch) in state.batches.iter().enumerate() {
+        if !batch.complete && !held_batches.contains(&bi) {
+            return Err(CoreError::StateConflict("unheld incomplete batch".into()));
+        }
         if !buy_ids.insert(&batch.buy_order_id)
             || batch.sell_order_ids.iter().any(|id| !sell_ids.insert(id))
         {
@@ -451,6 +515,72 @@ fn validate_state(state: &PollingState) -> Result<(), CoreError> {
             return Err(CoreError::StateConflict(
                 "invalid persisted batch source".into(),
             ));
+        }
+        let buy = state
+            .orders
+            .iter()
+            .find(|o| o.key.client_order_id == batch.buy_order_id)
+            .ok_or_else(|| CoreError::StateConflict("missing batch buy".into()))?;
+        if buy.side != OrderSide::Buy
+            || !buy.successor_prepared
+            || !buy.facts_complete()?
+            || buy.gross_qty()? != batch.gross_qty
+            || buy.actual_received()? != Some(batch.actual_received)
+            || buy.actual_quote()? != batch.actual_buy_quote
+            || batch
+                .planned_sell
+                .checked_add(batch.retained)?
+                .checked_add(batch.dust)?
+                != batch.actual_received
+        {
+            return Err(CoreError::StateConflict(
+                "batch conflicts with buy facts".into(),
+            ));
+        }
+        let mut sold = BaseQty::new(Decimal::ZERO)?;
+        let mut all_terminal = true;
+        for id in &batch.sell_order_ids {
+            let sell = state
+                .orders
+                .iter()
+                .find(|o| &o.key.client_order_id == id)
+                .ok_or_else(|| CoreError::StateConflict("missing batch sell".into()))?;
+            if sell.side != OrderSide::Sell || sell.target_price != batch.target_price {
+                return Err(CoreError::StateConflict(
+                    "invalid batch sell ownership".into(),
+                ));
+            }
+            sold = sold.checked_add(sell.final_qty.unwrap_or(sell.gross_qty()?))?;
+            all_terminal &= sell.facts_complete()?;
+        }
+        let awaiting_sell = state
+            .cells
+            .iter()
+            .any(|c| c.batch_index == Some(bi) && c.phase == GridPhase::AwaitingSell);
+        if sold != batch.sold_qty
+            || sold > batch.planned_sell
+            || (awaiting_sell && !all_terminal)
+            || (batch.complete && (!all_terminal || sold != batch.planned_sell))
+        {
+            return Err(CoreError::StateConflict(
+                "batch phase conflicts with sell facts".into(),
+            ));
+        }
+    }
+    for order in &state.orders {
+        let owned = match order.side {
+            OrderSide::Buy => {
+                held_buys.contains(&order.key.client_order_id)
+                    || buy_ids.contains(&order.key.client_order_id)
+                    || (order.successor_prepared
+                        && order.facts_complete()?
+                        && order.gross_qty()?.get().is_zero()
+                        && state.prices[..state.cells.len()].contains(&order.target_price))
+            }
+            OrderSide::Sell => sell_ids.contains(&order.key.client_order_id),
+        };
+        if !owned {
+            return Err(CoreError::StateConflict("unowned persisted order".into()));
         }
     }
     Ok(())

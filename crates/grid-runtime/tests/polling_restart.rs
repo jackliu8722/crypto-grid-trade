@@ -653,18 +653,19 @@ fn corrupted_batch_source_is_not_allowed_to_fund_a_sell() {
             }
             let file =
                 StateFile::initialize(dir.path(), disk::identity(), &account(s.clone())).unwrap();
-            let a = adapter(&s);
-            for o in s.orders.iter().filter(|o| !o.status.is_terminal()) {
-                let _ = o;
-                a.push_query(Ok(QueryObservation::NotFound));
+            match PollingRuntime::from_store(file).await {
+                Err(ExecutionError::InvalidState(_)) => {}
+                Ok(mut runtime) => {
+                    // Ratio allocation needs the actual config, so it is checked at account preflight.
+                    let a = adapter(&s);
+                    let result = runtime
+                        .run_once(&a, || TimestampMillis(100000), &configs())
+                        .await;
+                    assert!(matches!(result, Err(ExecutionError::InvalidState(_))));
+                    assert!(a.calls().is_empty(), "case {case}");
+                }
+                Err(other) => panic!("unexpected error: {other:?}"),
             }
-            a.push_submit(Err(AdapterError::OutcomeUnknown));
-            let mut runtime = PollingRuntime::from_store(file).await.unwrap();
-            runtime
-                .run_once(&a, || TimestampMillis(100000), &configs())
-                .await
-                .unwrap();
-            assert_eq!(post_count(&a), 0, "case {case}");
         }
     });
 }
@@ -1201,5 +1202,60 @@ fn downtime_terminal_orders_prepare_only_missing_successors_once_across_restarts
             assert_eq!(post_count(&a), 0);
             assert_eq!(runtime.state().strategies["BTC-USDT"], after);
         }
+    });
+}
+
+#[test]
+fn restart_rejects_semantically_corrupt_state_and_releases_its_locks() {
+    run(async {
+        for case in 0..2 {
+            let dir = disk::TestDir::new("restart-semantic-corrupt");
+            let mut s = domain::initial().state;
+            if case == 0 {
+                s.cells[3].phase = grid_core::polling::GridPhase::Idle;
+            } else {
+                s.account.account_id = "foreign-account".into();
+            }
+            let file = StateFile::initialize(dir.path(), disk::identity(), &account(s)).unwrap();
+            assert!(
+                PollingRuntime::from_store(file).await.is_err(),
+                "case {case}"
+            );
+            assert!(
+                PollingRuntime::open(dir.path().into(), disk::identity())
+                    .await
+                    .is_err()
+            );
+            // A failed runtime open must not leave a hidden lock holder.
+            assert!(StateFile::open::<PollingState>(dir.path(), disk::identity()).is_ok());
+        }
+    });
+}
+
+#[test]
+fn account_preflight_checks_later_strategy_before_any_earlier_pair_request() {
+    run(async {
+        let dir = disk::TestDir::new("account-preflight");
+        let s = domain::state();
+        let mut other = s.clone();
+        other.instrument.base_asset = "ETH".into();
+        other.sequence.prefix = "eth-".into();
+        let mut state = account(s.clone());
+        state.strategies.insert("ZZ-ETH".into(), other.clone());
+        let file = StateFile::initialize(dir.path(), disk::identity(), &state).unwrap();
+        let mut runtime = PollingRuntime::from_store(file).await.unwrap();
+        let mut cfg = configs();
+        let mut eth = cfg["BTC-USDT"].clone();
+        eth.instrument = other.instrument;
+        eth.config_fingerprint = "wrong-fingerprint".into();
+        cfg.insert("ZZ-ETH".into(), eth);
+        let a = adapter(&s);
+        let result = runtime.run_once(&a, || TimestampMillis(100000), &cfg).await;
+        assert!(result.is_err(), "{result:?}");
+        assert!(a.calls().is_empty());
+        assert!(matches!(
+            runtime.run_once(&a, || TimestampMillis(103000), &cfg).await,
+            Err(ExecutionError::ReopenRequired)
+        ));
     });
 }

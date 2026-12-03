@@ -1,3 +1,40 @@
+# 阶段 2 整体审查修复验证（2026-12-03）
+
+基线 `6a55247`，分支 `feat/phase1-simplified`，开始时工作区干净。用户在整体只读审查后要求修复五项问题；本记录只描述本轮实际观察，下面原验收及旧版记录保留历史事实。实施依据为阶段 2 计划 §5，开发进度只维护在开发规划，未修改 `AGENTS.md`。
+
+## 修复与回归证据
+
+| 问题 | 修复与可复现证据 |
+| --- | --- |
+| 状态语义损坏造成同格重复买入 | `validate_polling_state` 在恢复前核对固定网格、阶段、方向、目标格、唯一占用、批次原始买入与历史卖出事实；禁止待卖阶段隐藏活动卖单、伪造批次完成及降低累计已卖缓存。`polling_plan` 中 `inconsistent_persisted_cell_ownership_is_rejected_before_new_orders`、`awaiting_sell_cannot_hide_an_active_sell_or_a_false_completed_batch`、`persisted_sold_quantity_must_cover_terminal_sell_facts_before_replacement` 均先见预期断言失败，修复后通过 |
+| 内部归属损坏未阻断账户 | `PollingRuntime::open/from_store` 先校验整个账户，`run_once` 在首个请求前检查全部策略配置和来源，失败返回结构化 `ExecutionError::InvalidState` 并保留屏障。`restart_rejects_semantically_corrupt_state_and_releases_its_locks`、`account_preflight_checks_later_strategy_before_any_earlier_pair_request` 先失败后通过；分别验证坏状态拒绝、锁释放和零请求。原来源损坏测试改为断言更早拒绝，未放宽资产断言 |
+| 规则收紧阻断停止 | 仅首次无订单启动做全网格静态校验；运行期当前规则检查对应新动作，不阻断旧订单事实与停止撤单。`changed_rules_keep_known_facts_and_wait_for_legal_new_actions`、`changed_exchange_rules_do_not_block_stop_cancels_or_terminal_fact_saves` 先因 RuleViolation 失败后通过，覆盖最小数量、最小名义金额及价格步长变化，确认有 DELETE、成交落盘、重开仍 Stopped、新单零提交 |
+| 多级数据根目录刷盘遗漏 | `create_state_root` 逐级创建并同步目录与父目录；既有祖先也同步，补齐失败或中断留下的路径。状态根单元回归先失败后通过，覆盖逐级顺序、每个同步点失败立即返回、失败后重试和完整既有路径；集成验证多级初始化/重开及已有内容权限保留 |
+| 卖单追价提前计时 | 接受回执保存确认时间；Prepared/Unknown 首次查到活动订单时保守计时，后续不重置。`polling_listing_time` 两项先失败后通过，验证规划到确认延迟 4 秒、实际挂单 56 秒不撤/满 60 秒才撤、落盘重开及原 ID/价格/数量不变 |
+
+## 本轮实际执行结果
+
+新增回归分别观察到预期失败后再实现修复。最终全量命令在所有代码修复后重新执行，全部退出 0：
+
+| 命令 | 观察结果 |
+| --- | --- |
+| `cargo fmt --all -- --check` | 无格式差异 |
+| `cargo test --workspace --locked --offline` | **480 passed / 0 failed / 0 ignored / 0 filtered**，含所有测试目标及 doc-tests |
+| `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` | 无 warning/error |
+| `cargo build --workspace --locked --offline` | 构建完成 |
+| `cargo +1.89.0 check --workspace --all-targets --locked --offline` | MSRV 检查完成 |
+| `git diff --check`、新增测试文件独立空白检查 | 无空白错误 |
+
+最终新增 15 项回归；核心规划 24 项，新版运行时 54 项（查询 15、计时 2、执行/重启 25、停止 12），新版存储状态/原子保存 19 项及根目录单元测试 4 项。全量 480 项同时包含兼容保留的旧路径，不把全部测试称为新版运行时测试。
+
+独立规格与代码质量审查重新核对当前差异，确认正常拒单历史、终态待费用、卖单替换、原格返买、停止、普通重启和请求失败隔离回归兼容；复核发现的累计已卖缓存、目录同步失败后重试缺口均加入失败回归并修复。最终审查范围内未发现剩余高置信高/中问题。
+
+JSON 字段、schema 版本、已有订单 ID/参数、固定网格和未知请求保守保留语义未变。公共 Rust API 新增 `validate_polling_state` 和 `ExecutionError::InvalidState`；仓库内调用方已检查并通过全目标编译。配置/持久化语义不一致现在阻断账户；普通 Adapter 请求错误仍按交易对隔离。
+
+目录同步为本机真实文件 IO 配合确定性故障注入，未做真实断电、跨平台文件系统实验。未接入真实账户、Testnet、生产 CLI 或部署；无推送、PR、合并和远端 CI 结论。阶段 3 仍待实施。
+
+---
+
 # 新版阶段 2 整体验收（Task 6）
 
 日期：2026-12-03。依据[新版阶段 2 计划](superpowers/plans/2026-12-01-phase2-reliable-runtime.md) Task 6 及完成判据。代码基线 `487ce7d`（已包含 Task 1–5），分支 `feat/phase1-simplified`，沿用指定 worktree；开始时工作区干净。本轮只更新本记录、计划和 AGENTS 索引，无生产代码、测试、依赖或存储格式变更；验证与差异审查完成后按用户要求创建本地提交。

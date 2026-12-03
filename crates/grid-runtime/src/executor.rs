@@ -20,12 +20,16 @@ use grid_store::{
     state_file::{AccountIdentity, AccountState, StateFile},
 };
 
-use crate::poller::{PairCycle, PairPollingConfig, PollError, Poller, ReadOnlyCycle};
+use crate::poller::{
+    PairCycle, PairPollingConfig, PollError, Poller, ReadOnlyCycle, validate_account_config,
+    validate_account_state,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExecutionError {
     Store(StoreError),
     Core(grid_core::model::CoreError),
+    InvalidState(PollError),
     WorkerFailed,
     ReopenRequired,
 }
@@ -61,6 +65,7 @@ impl PollingRuntime {
             .await
             .map_err(|_| ExecutionError::WorkerFailed)?
             .map_err(ExecutionError::Store)?;
+        validate_account_state(&state).map_err(ExecutionError::InvalidState)?;
         Ok(Self {
             store: Some(store),
             state,
@@ -75,9 +80,11 @@ impl PollingRuntime {
         })
         .await
         .map_err(|_| ExecutionError::WorkerFailed)?;
+        let state = state.map_err(ExecutionError::Store)?;
+        validate_account_state(&state).map_err(ExecutionError::InvalidState)?;
         Ok(Self {
             store: Some(store),
-            state: state.map_err(ExecutionError::Store)?,
+            state,
             poller: Poller::default(),
             blocked: false,
         })
@@ -158,6 +165,7 @@ impl PollingRuntime {
         clock: &impl Fn() -> TimestampMillis,
         configs: &BTreeMap<String, PairPollingConfig>,
     ) -> Result<BTreeMap<String, PairExecution>, ExecutionError> {
+        validate_account_config(&self.state, configs).map_err(ExecutionError::InvalidState)?;
         let ids: BTreeSet<_> = self
             .state
             .strategies
@@ -262,6 +270,7 @@ impl PollingRuntime {
                                     })
                                 {
                                     local.key = key;
+                                    local.listed_at = clock();
                                 }
                                 PollingReceipt::PlaceAccepted
                             }

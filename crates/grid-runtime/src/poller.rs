@@ -13,7 +13,7 @@ use grid_core::model::order::OrderSide;
 use grid_core::model::state::OrderStatus;
 use grid_core::polling::{
     CycleObservation, CyclePlan, ObservedOrder, PollingConfig, PollingOrder, PollingState,
-    plan_cycle,
+    plan_cycle, validate_polling_state,
 };
 use grid_store::state_file::{AccountState, STATE_SCHEMA_VERSION};
 
@@ -136,6 +136,42 @@ impl Poller {
     }
 }
 
+/// 在任何交易对请求前核对全部持久化状态，防止后一对损坏时前一对已经提交。
+pub(crate) fn validate_account_state(
+    account: &AccountState<PollingState>,
+) -> Result<(), PollError> {
+    let mut instruments = BTreeSet::new();
+    for state in account.strategies.values() {
+        if account.schema_version != STATE_SCHEMA_VERSION
+            || account.identity.exchange_id != state.account.exchange_id
+            || account.identity.account_id != state.account.account_id
+            || state.account.market != state.instrument.market
+            || !instruments.insert(&state.instrument)
+        {
+            return Err(PollError::Ownership);
+        }
+        validate_polling_state(state).map_err(PollError::Core)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_account_config(
+    account: &AccountState<PollingState>,
+    configs: &BTreeMap<String, PairPollingConfig>,
+) -> Result<(), PollError> {
+    validate_account_state(account)?;
+    if account.strategies.len() != configs.len() {
+        return Err(PollError::Config("missing strategy state or config"));
+    }
+    for (id, state) in &account.strategies {
+        let config = configs
+            .get(id)
+            .ok_or(PollError::Config("missing strategy config"))?;
+        validate_pair(account, state, config)?;
+    }
+    Ok(())
+}
+
 fn validate_pair(
     account: &AccountState<PollingState>,
     state: &PollingState,
@@ -156,8 +192,7 @@ fn validate_pair(
             "account, instrument, fingerprint or timing mismatch",
         ));
     }
-    // 检查前缀合法性，不消耗实际序号。
-    state.sequence.clone().allocate().map_err(PollError::Core)?;
+    validate_polling_state(state).map_err(PollError::Core)?;
     let mut ids = BTreeSet::new();
     for order in &state.orders {
         let id = &order.key.client_order_id;
@@ -347,6 +382,14 @@ async fn collect_cycle(
             .iter_mut()
             .find(|o| o.key.matches(&seen.key))
         {
+            if matches!(
+                order.status,
+                grid_core::polling::PollingStatus::Prepared
+                    | grid_core::polling::PollingStatus::Unknown
+            ) {
+                // 无可信挂出时间时，从首次确认活动开始保守计时；后续查询不重置。
+                order.listed_at = observation.now;
+            }
             // 上轮撤单未核实、这轮明确仍活动：允许再次撤原单，绝不先建替换。
             order.cancel_pending = false;
         }
