@@ -1,6 +1,6 @@
 # 第二阶段：单状态文件与 REST 轮询运行时实施计划
 
-> **For agentic workers:** 使用 `superpowers:executing-plans` 按任务执行；复选框只登记本版实施进度。用户已授权依次完成 Task 1–4；提交与推送以会话授权为准。
+> **For agentic workers:** 使用 `superpowers:executing-plans` 按任务执行；复选框只登记本版实施进度。用户已先后授权 Task 1–6；验证与审查完成后按会话偏好创建本地提交，推送另按授权执行。
 
 **Goal:** 用一个账户 JSON 状态文件和一个两段式主循环完成策略运行、重启续跑及停止，不依赖事件账本、私有流和独立恢复。
 
@@ -119,16 +119,18 @@
 
 **Files:** `docs/phase2-validation.md`、实施涉及的代码和测试。
 
-- [ ] 记录同一入口下的正常循环、重启、停止、失败隔离和原子存储证据，旧日志格式验证另列历史，不写成新状态文件已验证。
-- [ ] 检查无私有流、事件回放或单独恢复入口参与新运行路径；旧入口待阶段 3 清理时明确列出。
-- [ ] 运行 `cargo fmt --all -- --check`、`cargo test --workspace --locked`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo build --workspace --locked`、`cargo +1.89.0 check --workspace --all-targets --locked`、`git diff --check`。
+- [x] 记录同一入口下的正常循环、重启、停止、失败隔离和原子存储证据，旧日志格式验证另列历史，不写成新状态文件已验证。
+- [x] 检查无私有流、事件回放或单独恢复入口参与新运行路径；旧入口待阶段 3 清理时明确列出。
+- [x] 运行 `cargo fmt --all -- --check`、`cargo test --workspace --locked`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo build --workspace --locked`、`cargo +1.89.0 check --workspace --all-targets --locked`、`git diff --check`。
+
+**2026-12-03 实际结果：** Task 6 与新版阶段 2 本地验收完成，代码基线 `487ce7d`。全 workspace **465 passed / 0 failed / 0 ignored / 0 filtered**，其中新版 runtime 49 项、JSON 存储 17 项；fmt、Clippy、构建、MSRV 1.89 和差异检查通过。正常运行、重启、停止、失败隔离、来源/预算和原子保存证据，以及旧入口清单见[阶段验收记录](../../phase2-validation.md)。A13 自动重试保持关闭；不将本地验收等同于 Binance 新路径接入、CLI、全部 A01–A23 或实盘验收。
 
 ## 4. 完成判据与交接
 
-- [ ] 状态文件完整性和持久化先于请求成立。
-- [ ] 运行/重启/停止使用同一个主循环，A13 未决契约有明确处置。
-- [ ] 多交易对请求失败隔离、预算和净来源不变量成立。
-- [ ] 新旧存储隔离，不自动删除或猜测迁移。
-- [ ] 本地验证按实际命令登记；无真实账户操作。
+- [x] 状态文件完整性和持久化先于请求成立。
+- [x] 运行/重启/停止使用同一个主循环，A13 未决契约有明确处置。
+- [x] 多交易对请求失败隔离、预算和净来源不变量成立。
+- [x] 新旧存储隔离，不自动删除或猜测迁移。
+- [x] 本地验证按实际命令登记；无真实账户操作。
 
 完成后进入[阶段 3](2026-12-02-phase3-binance-adapter.md)：补全并验证 Binance REST，接运行入口，清理旧代码并覆盖全部 A01–A23。

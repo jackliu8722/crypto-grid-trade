@@ -1,3 +1,68 @@
+# 新版阶段 2 整体验收（Task 6）
+
+日期：2026-12-03。依据[新版阶段 2 计划](superpowers/plans/2026-12-01-phase2-reliable-runtime.md) Task 6 及完成判据。代码基线 `487ce7d`（已包含 Task 1–5），分支 `feat/phase1-simplified`，沿用指定 worktree；开始时工作区干净。本轮只更新本记录、计划和 AGENTS 索引，无生产代码、测试、依赖或存储格式变更；验证与差异审查完成后按用户要求创建本地提交。
+
+**Confirmed：新版阶段 2 Task 1–6 本地验收完成。** 验收对象是账户单 JSON、REST 事实收集、先持久化再执行、未知订单保留及同一轮询入口的运行/重启/停止。下方 Task 1–5 分项和旧事件账本记录保留为各自历史证据；旧账本测试通过不作为新版 JSON 已验证的依据。
+
+## 完成判据与可复现证据
+
+以下路径均为当前仓库实际测试，全部在本轮 workspace 命令中执行。新版运行时聚焦 **49 项**（15 查询 + 23 执行/重启 + 11 停止），新版 JSON 存储 **17 项**（14 状态文件 + 3 原子保存）。它们属于全 workspace 465 项的一部分，不能把全部 465 项都称为新版运行时测试。
+
+| 完成判据 / 范围 | 当前证据与结果 |
+| --- | --- |
+| 正常循环，先保存再请求 | `crates/grid-runtime/tests/polling_restart.rs::saves_all_intents_before_first_post_and_each_receipt_before_next_post` 在真实 JSON 上检查首笔 POST 前全部意图及第二笔 POST 前第一笔回执；`intent_save_failure_sends_no_post_or_delete_and_blocks_reuse`、`cancellation_intent_save_failure_sends_no_delete` 验证保存失败零交易请求 |
+| 唯一盘口与统一缺口 A22/A23 | 同文件 `multiple_terminal_buys_submit_only_one_total_deficit_after_all_queries` 验证全部查询先于提交、多买终结只算一次缺口、卖单先于买单且仅一次盘口；`polling_cycle.rs::collects_before_planning_uses_one_book_and_never_submits_or_installs_intents` 验证查询段只读 |
+| 同一入口正常重启 A14 | `polling_restart.rs::ordinary_restart_retains_valid_old_buys_sells_batches_and_fixed_grid`、`downtime_terminal_orders_prepare_only_missing_successors_once_across_restarts` 验证固定网格、旧单和批次保留，停机成交只补缺失动作，再次重启不重复；保存、发送及回执窗口由同文件相应用例覆盖 |
+| 停止与重启 A15 | `polling_stop.rs::stop_is_durable_before_cancel_and_only_verified_terminal_facts_complete_it`、`restart_immediately_after_stop_marker_continues_cancelling_original_orders`、`cancelled_stop_cycle_has_durable_marker_and_cancel_intents_before_first_delete` 验证停止先落盘、重启续停和取消屏障；`buy_fill_during_stop_is_saved_without_sell_or_replenishment`、`sell_cancel_race_saves_final_fill_without_replacement_or_rebuy` 验证成交记账且不新增订单 |
+| 未知身份 A13 的安全部分 | `polling_restart.rs::repeated_not_found_keeps_original_unknown_until_a_later_found_fact` 验证两轮 NotFound 后第三轮 Found + 完整成交认领，期间无重发；`polling_stop.rs::unknown_submit_not_found_keeps_stop_pending_until_claimed_and_cancelled` 验证停止仍保留身份、查到活动单继续撤。自动同 ID 重试保持关闭，完整协议边界沿用 Task 4 |
+| 多交易对失败隔离 A16 | `polling_cycle.rs::timeout_isolated_and_not_due_pair_does_not_sleep_before_other_pair` 验证 A 超时/未到期不阻塞 B；`polling_stop.rs::query_error_keeps_stopping_and_other_pair_still_places_orders` 验证另一对实际执行。持久化错误按账户屏障停止后续交易，不与单对查询失败混同 |
+| 预算与净来源 A17 | `polling_restart.rs::budget_exhaustion_still_executes_sell_from_actual_batch_and_only_one_reserved_buy`、`corrupted_batch_source_is_not_allowed_to_fund_a_sell` 验证预算不足不阻断来源合法卖单、未知占用只计一次、来源损坏拒绝；`crates/grid-core/tests/polling_grid.rs::budget_counts_full_order_or_whole_batch_once_and_never_net_cost` 和 `sell_ratio_and_exact_retained_dust_split` 验证整批成本与卖量/留币/尾差守恒；缺费用、乱序/重复成交和卖单替换余量由现有 polling 测试覆盖 |
+| 文件完整性与原子保存 | `crates/grid-store/tests/atomic_save.rs::every_interruption_keeps_one_complete_state_and_blocks_further_saves_until_reopen` 逐一注入临时写、刷盘、rename 前后和目录同步失败，重开只得完整旧/新状态；其余用例验证连续替换与真实临时写失败。`state_file.rs` 验证身份/版本/字段/损坏/缺失、锁、权限和临时文件不提升 |
+| 新旧存储隔离 | `state_file.rs::legacy_nonempty_account_directory_and_unconfirmed_tmp_are_not_initialized` 验证旧 snapshot 和 `spot/journal` 保留并拒绝初始化；`rejected_legacy_initialization_preserves_existing_directory_permissions` 验证拒绝前不改旧目录权限；代码核查 `StateFile::open` 的目录检查先于加载，不调用旧账本读取/迁移 |
+| 本地验证与授权边界 | 下表全部命令退出 0；无真实凭证、账户数据、Testnet、生产访问、推送、PR、合并或部署。当前仓库未发现 `.github/workflows`，没有远端 CI 结果 |
+
+## 新运行路径核查与阶段 3 清理清单
+
+**Confirmed：** 重新读取 `grid-runtime::{executor,poller}`、`grid-core::polling::{model,plan,sizing}`、`exchange-api::polling`、`grid-store::state_file` 及其导出和调用方。调用链为 `PollingRuntime::run_once` → `Poller::poll_pair` → 完整 REST 查询 / `plan_cycle` → `StateFile::save` → 顺序撤单/卖单/买单 → 逐笔保存；普通重启只重新打开 `StateFile` 后调用同一入口，停止先 `request_stop` 保存意图再继续 `run_once`。
+
+新运行时实际调用 Adapter 的 `open_orders`、`query_order`、`order_fills`、`instrument_rules`、`best_book`、`capabilities`、`place_maker`、`cancel_order`；没有调用 `subscribe`、`estimate_fees`、旧动态 `validate_order`、`Coordinator`、`TaskRunner` 或 `recover_known_orders`。没有事件回放或恢复线程参与。结论来自调用链和导出核查，非仅依据全仓术语搜索。
+
+`state_file` 仍复用 `layout` 的锁/权限工具，以及 `snapshot::sync_dir` 的目录刷盘函数；该函数只执行目录 `File::open(...).sync_all()`，并未读取/写入旧快照或回放事件。阶段 3 删除旧文件时需保留或迁移这些有效工具，不能直接整文件删除造成悬空调用。
+
+以下旧实现目前仍编译、导出并受旧测试覆盖，**尚未删除**；清理属于[阶段 3 Task 6](superpowers/plans/2026-12-02-phase3-binance-adapter.md)，本次不提前实施：
+
+| 旧入口 / 模块 | 切换后的处理边界 |
+| --- | --- |
+| `grid-runtime/src/{coordinator,tasks,recovery,persist}.rs` 及 `lib.rs` 中 `Coordinator` / `TaskRunner` / `recover_known_orders` / 事件持久化导出 | 切换全部调用方后删除旧协调、事件和独立恢复；保留有效安全断言并迁入新版测试 |
+| `grid-store/src/{journal,record,segments,checksum,ledger,snapshot}.rs` 及旧导出 | 删除旧日志/快照实现前迁移 `sync_dir`、锁与权限等仍被新状态文件依赖的工具；不删除用户磁盘数据，不隐式迁移 |
+| `adapter-binance/src/streams.rs`、流测试与 `exchange-api` 中订阅/共享事件流/估费接口 | 接通新版 REST 并切换消费者后清理；当前 trait 和测试 Mock 仍包含旧方法不等同于新版运行时调用它们 |
+| `grid-core` 的旧事件策略、资金/风险/费用/结算路径及相关导出/测试 | 检查实际调用方，保留新版使用的金额、规则及原始费用转换所需类型；按阶段 3 计划逐项清理，不能机械删除同名模块 |
+
+## 本轮实际执行
+
+全部 Cargo 命令使用 `--locked --offline`，依赖已缓存；MSRV 使用独立临时构建目录，复用已有缓存。
+
+| 命令 | 观察结果 |
+| --- | --- |
+| `cargo fmt --all -- --check` | 退出 0，无格式差异 |
+| `cargo test --workspace --locked --offline` | 退出 0，**465 passed / 0 failed / 0 ignored / 0 filtered**，全部测试目标及 doc-tests 完成 |
+| `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` | 退出 0，无 warning/error |
+| `cargo build --workspace --locked --offline` | 退出 0，构建完成 |
+| `cargo +1.89.0 check --workspace --all-targets --locked --offline --target-dir <临时构建目录>` | 退出 0，MSRV 检查完成 |
+| `git diff --check`、本次文档相对链接核查、最终暂存差异检查 | 无空白诊断，链接目标存在，范围仅阶段验收文档和索引 |
+
+## 验收结论与交接边界
+
+独立只读审查重新核对本轮三个文档、关键源码和测试断言，并汇总本轮 workspace 日志；结论：`No issues found in the inspected scope.` 审查者执行 `git diff --check` 退出 0，没有独立重跑 Cargo；上表 Cargo 结果来自本轮主代理实际执行。
+
+新版阶段 2 完成判据均有当前代码和本轮测试证据，可进入阶段 3。**A13 自动同 ID 重试未启用**：当前 Adapter 不能证明未知请求未提交且无成交，NotFound 或空成交页不充当证明。未知结果保守保留可能需要后续事实或人工处理，不能将安全保留称为自动重试验收通过。
+
+预算为每策略上限，不是账户共享余额预占；账户可用余额和真实交易所行为未由本轮内存 Adapter 证明。原子保存和崩溃窗口为真实临时文件 IO 配合确定性故障/取消模拟，未做真实断电、强杀或跨平台文件系统实验。
+
+本轮本地验收不代表新版 Binance SDK/HTTP 接入、生产 CLI、状态/日志/控制协议、旧代码清理或全部 A01–A23 整体验收已完成；这些仍在阶段 3。workspace 中旧 Binance 本地模拟测试继续通过，不能替代新版 SDK→轮询→JSON 的闭环证据。没有真实账户操作或远端检查结论。
+
+---
+
 # 新版阶段 2 Task 5 验证记录
 
 日期：2026-12-03。依据新版阶段 2 计划 Task 5、需求 §9 / A14–A16、技术设计 §6 / §10。基线 `3ffe242`，分支 `feat/phase1-simplified`，沿用指定 worktree；开始时工作区干净。实施与验证期间未暂存或提交，后续按用户要求创建本地提交；无推送、PR、合并、部署、Testnet 或真实账户操作。下方 Task 1–4 与旧事件账本记录均为历史证据。
