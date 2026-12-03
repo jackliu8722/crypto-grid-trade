@@ -2,8 +2,6 @@
 
 mod support;
 
-use std::sync::Arc;
-
 use adapter_binance::BinanceAdapter;
 use adapter_binance::config::{BinanceConfig, Clock, Credentials, Endpoints};
 use exchange_api::{
@@ -91,6 +89,7 @@ fn place_maker_uses_native_limit_maker_and_decimal_strings() {
         "parameters are signed in the query string"
     );
     assert!(request.target.starts_with("/api/v3/order?"));
+    assert!(!request.target.contains("timeInForce"));
     for expected in [
         "symbol=BTCUSDT",
         "side=BUY",
@@ -206,7 +205,7 @@ fn query_order_found_not_found_and_unknown_status() {
     let adapter = BinanceAdapter::new(config(&server)).unwrap();
     assert!(matches!(
         runtime().block_on(adapter.query_order(&key("buy-920", None))),
-        Err(AdapterError::Unsupported)
+        Err(AdapterError::Unavailable(_))
     ));
 }
 
@@ -246,7 +245,14 @@ fn sdk_auto_retry_is_disabled_for_get_and_delete() {
             new_order_response("CANCELED", "0"),
         ]);
         let adapter = BinanceAdapter::new(config(&server)).unwrap();
-        let _ = runtime().block_on(adapter.cancel_order(&key("buy-920", Some("42"))));
+        let rt = runtime();
+        if method == "GET" {
+            let result = rt.block_on(adapter.query_order(&key("buy-920", Some("42"))));
+            assert!(matches!(result, Err(AdapterError::Unavailable(_))));
+        } else {
+            let result = rt.block_on(adapter.cancel_order(&key("buy-920", Some("42"))));
+            assert!(matches!(result, Ok(CancelObservation::OutcomeUnknown)));
+        }
         assert_eq!(
             server.requests().len(),
             1,
@@ -256,12 +262,11 @@ fn sdk_auto_retry_is_disabled_for_get_and_delete() {
 }
 
 #[test]
-fn my_trades_records_all_fee_assets_and_filters_other_orders() {
+fn my_trades_records_all_fee_assets() {
     let body = r#"[
         {"id":1,"orderId":42,"symbol":"BTCUSDT","price":"920","qty":"0.1","quoteQty":"92","commission":"0.092","commissionAsset":"USDT","time":1700000000000,"isBuyer":true,"isMaker":true},
         {"id":2,"orderId":42,"symbol":"BTCUSDT","price":"920","qty":"0.1","quoteQty":"92","commission":"0.0001","commissionAsset":"BTC","time":1700000000001,"isBuyer":true,"isMaker":true},
-        {"id":3,"orderId":42,"symbol":"BTCUSDT","price":"920","qty":"0.1","quoteQty":"92","commission":"0.0005","commissionAsset":"BNB","time":1700000000002,"isBuyer":true,"isMaker":true},
-        {"id":4,"orderId":999,"symbol":"BTCUSDT","price":"920","qty":"0.1","quoteQty":"92","commission":"0.1","commissionAsset":"USDT","time":1700000000003,"isBuyer":true,"isMaker":true}
+        {"id":3,"orderId":42,"symbol":"BTCUSDT","price":"920","qty":"0.1","quoteQty":"92","commission":"0.0005","commissionAsset":"BNB","time":1700000000002,"isBuyer":true,"isMaker":true}
     ]"#;
     let server = MockExchange::start(vec![MockResponse::json(200, body)]);
     let adapter = BinanceAdapter::new(config(&server)).unwrap();
@@ -270,11 +275,7 @@ fn my_trades_records_all_fee_assets_and_filters_other_orders() {
         cursor: Some("1".to_owned()),
     };
     let page: FillPage = runtime().block_on(adapter.order_fills(&query)).unwrap();
-    assert_eq!(
-        page.fills.len(),
-        3,
-        "only the requested order's trades are kept"
-    );
+    assert_eq!(page.fills.len(), 3, "all requested order trades are kept");
     assert!(page.complete);
     assert_eq!(page.next_cursor, None);
     assert_eq!(page.fills[0].fee.as_ref().unwrap().asset, FeeAsset::Quote);
@@ -347,7 +348,6 @@ fn error_text_never_leaks_credentials() {
     );
     assert!(!rendered.contains("fake-key"));
     assert!(!rendered.contains("fake-secret"));
-    let _ = Arc::new(());
 }
 
 #[test]
@@ -392,7 +392,10 @@ fn terminal_query_or_cancel_missing_execution_fields_cannot_claim_zero() {
         if method == "query" {
             assert!(runtime().block_on(adapter.query_order(&key)).is_err());
         } else {
-            assert!(runtime().block_on(adapter.cancel_order(&key)).is_err());
+            assert!(matches!(
+                runtime().block_on(adapter.cancel_order(&key)),
+                Ok(CancelObservation::OutcomeUnknown)
+            ));
         }
     }
 }
@@ -505,5 +508,561 @@ fn open_orders_retains_manual_orders_and_precise_symbol_specific_facts() {
                 .target
                 .contains(&format!("symbol={base}{quote}"))
         );
+    }
+}
+
+#[test]
+fn mutation_transport_failures_preserve_unknown_and_read_failures_are_unavailable() {
+    for fault in [
+        MockResponse::disconnect(),
+        MockResponse::truncated(),
+        MockResponse::json(200, "not-json"),
+    ] {
+        for method in ["POST", "DELETE", "GET"] {
+            let server = MockExchange::start(vec![fault.clone()]);
+            let adapter = BinanceAdapter::new(config(&server)).unwrap();
+            let rt = runtime();
+            match method {
+                "POST" => assert!(
+                    matches!(rt.block_on(adapter.place_maker(&prepared("buy-920"))), Ok(SubmitObservation::OutcomeUnknown { attempt_id }) if attempt_id == AttemptId::new("att-1"))
+                ),
+                "DELETE" => assert!(matches!(
+                    rt.block_on(adapter.cancel_order(&key("buy-920", Some("42")))),
+                    Ok(CancelObservation::OutcomeUnknown)
+                )),
+                _ => assert!(matches!(
+                    rt.block_on(adapter.query_order(&key("buy-920", Some("42")))),
+                    Err(AdapterError::Unavailable(_))
+                )),
+            }
+            assert_eq!(server.requests().len(), 1, "{method} must reach venue once");
+        }
+    }
+}
+
+#[test]
+fn mutation_timeouts_are_unknown_without_sdk_retry() {
+    for method in ["POST", "DELETE"] {
+        // 服务在 Drop 时通过条件变量释放，不用 sleep 猜测请求时间。
+        let server = MockExchange::start(vec![MockResponse::timeout()]);
+        let adapter = BinanceAdapter::new(config(&server)).unwrap();
+        let rt = runtime();
+        if method == "POST" {
+            assert!(matches!(
+                rt.block_on(adapter.place_maker(&prepared("buy-920"))),
+                Ok(SubmitObservation::OutcomeUnknown { .. })
+            ));
+        } else {
+            assert!(matches!(
+                rt.block_on(adapter.cancel_order(&key("buy-920", Some("42")))),
+                Ok(CancelObservation::OutcomeUnknown)
+            ));
+        }
+        assert_eq!(server.requests().len(), 1);
+    }
+}
+
+#[test]
+fn successful_submit_requires_complete_matching_order_facts() {
+    let full: serde_json::Value =
+        serde_json::from_str(&new_order_response("NEW", "0").body).unwrap();
+    for (field, value) in [
+        ("clientOrderId", serde_json::json!("other")),
+        ("symbol", serde_json::json!("ETHUSDT")),
+        ("orderId", serde_json::json!(-1)),
+        ("origQty", serde_json::json!("0.2")),
+        ("executedQty", serde_json::json!("0.2")),
+        ("side", serde_json::json!("SELL")),
+        ("price", serde_json::json!("921")),
+        ("status", serde_json::json!("UNKNOWN")),
+    ] {
+        let mut raw = full.clone();
+        raw[field] = value;
+        let server = MockExchange::start(vec![MockResponse::json(200, &raw.to_string())]);
+        let adapter = BinanceAdapter::new(config(&server)).unwrap();
+        assert!(
+            matches!(
+                runtime().block_on(adapter.place_maker(&prepared("buy-920"))),
+                Ok(SubmitObservation::OutcomeUnknown { .. })
+            ),
+            "mismatched {field}"
+        );
+    }
+    for field in [
+        "clientOrderId",
+        "origQty",
+        "executedQty",
+        "cummulativeQuoteQty",
+        "price",
+        "side",
+        "status",
+    ] {
+        let mut raw = full.clone();
+        raw.as_object_mut().unwrap().remove(field);
+        let server = MockExchange::start(vec![MockResponse::json(200, &raw.to_string())]);
+        let adapter = BinanceAdapter::new(config(&server)).unwrap();
+        assert!(
+            matches!(
+                runtime().block_on(adapter.place_maker(&prepared("buy-920"))),
+                Ok(SubmitObservation::OutcomeUnknown { .. })
+            ),
+            "missing {field}"
+        );
+    }
+}
+
+#[test]
+fn original_identity_survives_unknown_not_found_and_later_found_without_resubmit() {
+    let server = MockExchange::start(vec![
+        MockResponse::json(200, "{broken"),
+        MockResponse::binance_error(400, -2013, "Order does not exist."),
+        new_order_response("NEW", "0"),
+    ]);
+    let adapter = BinanceAdapter::new(config(&server)).unwrap();
+    let rt = runtime();
+    let request = prepared("buy-920");
+    assert!(
+        matches!(rt.block_on(adapter.place_maker(&request)), Ok(SubmitObservation::OutcomeUnknown { attempt_id }) if attempt_id == request.attempt_id)
+    );
+    let original = key(&request.client_order_id, None);
+    assert!(matches!(
+        rt.block_on(adapter.query_order(&original)),
+        Ok(QueryObservation::NotFound)
+    ));
+    let QueryObservation::Found(found) = rt.block_on(adapter.query_order(&original)).unwrap()
+    else {
+        panic!("expected later found");
+    };
+    assert_eq!(found.key.client_order_id, original.client_order_id);
+    let requests = server.requests();
+    assert_eq!(requests.iter().filter(|r| r.method == "POST").count(), 1);
+    assert_eq!(requests.len(), 3);
+    assert!(
+        requests[1..]
+            .iter()
+            .all(|r| r.method == "GET" && r.target.contains("origClientOrderId=buy-920"))
+    );
+}
+
+#[test]
+fn queries_reject_other_order_identity_and_invalid_execution_facts() {
+    let full: serde_json::Value =
+        serde_json::from_str(&new_order_response("NEW", "0").body).unwrap();
+    for (field, value) in [
+        ("clientOrderId", serde_json::json!("other")),
+        ("orderId", serde_json::json!(99)),
+        ("executedQty", serde_json::json!("-1")),
+        ("origQty", serde_json::json!("0")),
+        ("price", serde_json::json!("79228162514264337593543950336")),
+    ] {
+        let mut raw = full.clone();
+        raw[field] = value;
+        let server = MockExchange::start(vec![MockResponse::json(200, &raw.to_string())]);
+        let adapter = BinanceAdapter::new(config(&server)).unwrap();
+        assert!(
+            matches!(
+                runtime().block_on(adapter.query_order(&key("buy-920", Some("42")))),
+                Err(AdapterError::Unavailable(_))
+            ),
+            "{field}"
+        );
+    }
+}
+
+#[test]
+fn cancellation_validates_original_identity_quantity_and_terminal_state() {
+    let full: serde_json::Value =
+        serde_json::from_str(&new_order_response("CANCELED", "0.01").body).unwrap();
+    let mut official = full.clone();
+    official["origClientOrderId"] = serde_json::json!("buy-920");
+    official["clientOrderId"] = serde_json::json!("cancel-1");
+    let server = MockExchange::start(vec![MockResponse::json(200, &official.to_string())]);
+    let adapter = BinanceAdapter::new(config(&server)).unwrap();
+    let CancelObservation::Canceled {
+        key: observed,
+        final_filled_qty,
+    } = runtime()
+        .block_on(adapter.cancel_order(&key("buy-920", Some("42"))))
+        .unwrap()
+    else {
+        panic!("expected cancellation");
+    };
+    assert_eq!(observed, key("buy-920", Some("42")));
+    assert_eq!(final_filled_qty, "0.01".parse().unwrap());
+    for (field, value) in [
+        ("clientOrderId", serde_json::json!("other")),
+        ("orderId", serde_json::json!(99)),
+        ("symbol", serde_json::json!("ETHUSDT")),
+        ("origQty", serde_json::json!("0.001")),
+        ("executedQty", serde_json::json!("-1")),
+        ("status", serde_json::json!("FUTURE_STATUS")),
+        ("status", serde_json::json!("FILLED")),
+    ] {
+        let mut raw = full.clone();
+        raw[field] = value;
+        let server = MockExchange::start(vec![MockResponse::json(200, &raw.to_string())]);
+        let adapter = BinanceAdapter::new(config(&server)).unwrap();
+        assert!(
+            matches!(
+                runtime().block_on(adapter.cancel_order(&key("buy-920", Some("42")))),
+                Ok(CancelObservation::OutcomeUnknown)
+            ),
+            "{field}"
+        );
+    }
+}
+
+fn raw_trade(id: i64) -> serde_json::Value {
+    serde_json::json!({"id":id,"orderId":42,"symbol":"BTCUSDT","price":"920.00000001","qty":"0.00000001","quoteQty":"0.0000092000000001","commission":"0.0000000001","commissionAsset":"BNB","time":1700000000000_i64,"isBuyer":true,"isMaker":true})
+}
+
+#[test]
+fn my_trades_starts_at_zero_and_paginates_all_raw_quantity_and_fees() {
+    let first: Vec<_> = (0..1000).map(raw_trade).collect();
+    let second: Vec<_> = (1000..1005).map(raw_trade).collect();
+    let server = MockExchange::start(vec![
+        MockResponse::json(200, &serde_json::json!(first).to_string()),
+        MockResponse::json(200, &serde_json::json!(second).to_string()),
+    ]);
+    let adapter = BinanceAdapter::new(config(&server)).unwrap();
+    let rt = runtime();
+    let mut query = OrderFillQuery {
+        key: key("buy-920", Some("42")),
+        cursor: None,
+    };
+    let first = rt.block_on(adapter.order_fills(&query)).unwrap();
+    assert!(!first.complete);
+    assert_eq!(first.next_cursor.as_deref(), Some("1000"));
+    query.cursor = first.next_cursor.clone();
+    let second = rt.block_on(adapter.order_fills(&query)).unwrap();
+    assert!(second.complete);
+    assert!(second.next_cursor.is_none());
+    let fills: Vec<_> = first.fills.into_iter().chain(second.fills).collect();
+    assert_eq!(fills.len(), 1005);
+    assert_eq!(
+        fills
+            .iter()
+            .map(|f| f.qty.get())
+            .sum::<rust_decimal::Decimal>(),
+        "0.00001005".parse().unwrap()
+    );
+    assert_eq!(
+        fills
+            .iter()
+            .map(|f| f.fee.as_ref().unwrap().amount)
+            .sum::<rust_decimal::Decimal>(),
+        "0.0000001005".parse().unwrap()
+    );
+    assert!(fills.iter().all(
+        |f| f.fee.as_ref().unwrap().asset == FeeAsset::Third("BNB".into())
+            && f.fee.as_ref().unwrap().valuation.is_none()
+    ));
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].target.contains("fromId=0"));
+    assert!(requests[1].target.contains("fromId=1000"));
+    assert!(requests.iter().all(|r| r.target.contains("symbol=BTCUSDT")
+        && r.target.contains("orderId=42")
+        && r.target.contains("limit=1000")));
+}
+
+#[test]
+fn missing_commission_or_asset_preserves_trade_as_missing_fee() {
+    for field in ["commission", "commissionAsset"] {
+        let mut raw = raw_trade(1);
+        raw.as_object_mut().unwrap().remove(field);
+        let server = MockExchange::start(vec![MockResponse::json(
+            200,
+            &serde_json::json!([raw]).to_string(),
+        )]);
+        let adapter = BinanceAdapter::new(config(&server)).unwrap();
+        let page = runtime()
+            .block_on(adapter.order_fills(&OrderFillQuery {
+                key: key("buy-920", Some("42")),
+                cursor: None,
+            }))
+            .unwrap();
+        assert_eq!(page.fills.len(), 1);
+        assert!(page.fills[0].fee.is_none());
+    }
+}
+
+#[test]
+fn trade_pages_reject_invalid_or_mismatched_facts_without_filtering() {
+    for (field, value) in [
+        ("orderId", serde_json::json!(999)),
+        ("symbol", serde_json::json!("ETHUSDT")),
+        ("id", serde_json::json!(-1)),
+        ("time", serde_json::json!(-1)),
+        ("qty", serde_json::json!("-1")),
+        ("quoteQty", serde_json::json!("-1")),
+        ("price", serde_json::json!("-1")),
+        ("commission", serde_json::json!("-0.1")),
+        (
+            "commission",
+            serde_json::json!("79228162514264337593543950336"),
+        ),
+        ("qty", serde_json::json!("79228162514264337593543950336")),
+    ] {
+        let mut raw = raw_trade(1);
+        raw[field] = value;
+        let server = MockExchange::start(vec![MockResponse::json(
+            200,
+            &serde_json::json!([raw]).to_string(),
+        )]);
+        let adapter = BinanceAdapter::new(config(&server)).unwrap();
+        assert!(
+            matches!(
+                runtime().block_on(adapter.order_fills(&OrderFillQuery {
+                    key: key("buy-920", Some("42")),
+                    cursor: None
+                })),
+                Err(AdapterError::Unavailable(_))
+            ),
+            "{field}"
+        );
+    }
+    for trades in [
+        vec![raw_trade(1), raw_trade(1)],
+        vec![raw_trade(2), raw_trade(1)],
+        vec![raw_trade(0)],
+    ] {
+        let server = MockExchange::start(vec![MockResponse::json(
+            200,
+            &serde_json::json!(trades).to_string(),
+        )]);
+        let adapter = BinanceAdapter::new(config(&server)).unwrap();
+        assert!(
+            runtime()
+                .block_on(adapter.order_fills(&OrderFillQuery {
+                    key: key("buy-920", Some("42")),
+                    cursor: Some("1".into())
+                }))
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn invalid_trade_cursor_or_exchange_order_id_is_not_sent_or_rewritten() {
+    for (order, cursor) in [
+        (Some("-1"), None),
+        (Some("garbage"), None),
+        (Some("42"), Some("-1")),
+        (Some("42"), Some("garbage")),
+        (Some("42"), Some("9223372036854775808")),
+    ] {
+        let server = MockExchange::start(vec![]);
+        let adapter = BinanceAdapter::new(config(&server)).unwrap();
+        assert!(
+            runtime()
+                .block_on(adapter.order_fills(&OrderFillQuery {
+                    key: key("buy-920", order),
+                    cursor: cursor.map(str::to_owned)
+                }))
+                .is_err()
+        );
+        assert!(server.requests().is_empty());
+    }
+}
+
+#[test]
+fn resolving_fill_order_requires_matching_original_identity() {
+    let server = MockExchange::start(vec![
+        new_order_response("FILLED", "0.1"),
+        MockResponse::json(200, "[]"),
+    ]);
+    let adapter = BinanceAdapter::new(config(&server)).unwrap();
+    let page = runtime()
+        .block_on(adapter.order_fills(&OrderFillQuery {
+            key: key("buy-920", None),
+            cursor: None,
+        }))
+        .unwrap();
+    assert!(page.complete);
+    assert!(
+        server.requests()[0]
+            .target
+            .contains("origClientOrderId=buy-920")
+    );
+    assert!(server.requests()[1].target.contains("fromId=0"));
+
+    let mut raw: serde_json::Value =
+        serde_json::from_str(&new_order_response("FILLED", "0.1").body).unwrap();
+    raw["clientOrderId"] = serde_json::json!("other");
+    let server = MockExchange::start(vec![MockResponse::json(200, &raw.to_string())]);
+    let adapter = BinanceAdapter::new(config(&server)).unwrap();
+    assert!(
+        runtime()
+            .block_on(adapter.order_fills(&OrderFillQuery {
+                key: key("buy-920", None),
+                cursor: None
+            }))
+            .is_err()
+    );
+    assert_eq!(server.requests().len(), 1);
+}
+
+#[test]
+fn large_retry_after_and_untrusted_error_text_remain_structured_and_redacted() {
+    for status in [429, 418] {
+        let mut response = MockResponse::binance_error(
+            status,
+            -1003,
+            "fake-key fake-secret signature=untrusted-signature",
+        );
+        response
+            .headers
+            .push(("Retry-After".into(), u32::MAX.to_string()));
+        let server = MockExchange::start(vec![response]);
+        let cfg = config(&server);
+        let rendered_config = format!("{cfg:?}");
+        let adapter = BinanceAdapter::new(cfg).unwrap();
+        let result = runtime().block_on(adapter.place_maker(&prepared("buy-920")));
+        assert_eq!(
+            result,
+            Err(AdapterError::RateLimited {
+                retry_after_ms: u64::from(u32::MAX) * 1000
+            })
+        );
+        let rendered = format!("{rendered_config} {result:?}");
+        for secret in [
+            "fake-key",
+            "fake-secret",
+            "untrusted-signature",
+            "signature=",
+        ] {
+            assert!(!rendered.contains(secret));
+        }
+        assert_eq!(server.requests().len(), 1);
+    }
+}
+
+#[test]
+fn invalid_balance_facts_are_read_unavailable() {
+    let server = MockExchange::start(vec![MockResponse::json(
+        200,
+        r#"{"balances":[{"asset":"BTC","free":"-1","locked":"0"}]}"#,
+    )]);
+    let adapter = BinanceAdapter::new(config(&server)).unwrap();
+    assert!(matches!(
+        runtime().block_on(adapter.balances()),
+        Err(AdapterError::Unavailable(_))
+    ));
+}
+
+#[test]
+fn native_maker_submission_preserves_decimal_precision_beyond_f64() {
+    let mut request = prepared("precise-original:1");
+    request.draft.price = "9007199254740993.00000001".parse().unwrap();
+    request.draft.qty = "0.00000001".parse().unwrap();
+    let mut raw: serde_json::Value =
+        serde_json::from_str(&new_order_response("NEW", "0").body).unwrap();
+    raw["clientOrderId"] = serde_json::json!(request.client_order_id);
+    raw["price"] = serde_json::json!("9007199254740993.00000001");
+    raw["origQty"] = serde_json::json!("0.00000001");
+    let server = MockExchange::start(vec![MockResponse::json(200, &raw.to_string())]);
+    let adapter = BinanceAdapter::new(config(&server)).unwrap();
+    let SubmitObservation::Accepted { key } =
+        runtime().block_on(adapter.place_maker(&request)).unwrap()
+    else {
+        panic!("expected exact decimal acceptance");
+    };
+    assert_eq!(key.client_order_id, request.client_order_id);
+    let requests = server.requests();
+    assert!(
+        requests[0]
+            .target
+            .contains("price=9007199254740993.00000001")
+    );
+    assert!(requests[0].target.contains("quantity=0.00000001"));
+    assert!(!requests[0].target.contains("timeInForce"));
+}
+
+#[test]
+fn full_trade_page_cannot_wrap_or_stall_the_cursor() {
+    let page: Vec<_> = (i64::MAX - 999..=i64::MAX).map(raw_trade).collect();
+    let server = MockExchange::start(vec![MockResponse::json(
+        200,
+        &serde_json::json!(page).to_string(),
+    )]);
+    let adapter = BinanceAdapter::new(config(&server)).unwrap();
+    assert!(matches!(
+        runtime().block_on(adapter.order_fills(&OrderFillQuery {
+            key: key("buy-920", Some("42")),
+            cursor: None
+        })),
+        Err(AdapterError::Unavailable(_))
+    ));
+}
+
+#[test]
+fn raw_trade_numbers_must_not_silently_round_excess_precision() {
+    for field in ["qty", "quoteQty", "price", "commission"] {
+        let mut raw = raw_trade(1);
+        raw[field] = serde_json::json!("0.12345678901234567890123456789");
+        let server = MockExchange::start(vec![MockResponse::json(
+            200,
+            &serde_json::json!([raw]).to_string(),
+        )]);
+        let adapter = BinanceAdapter::new(config(&server)).unwrap();
+        assert!(
+            matches!(
+                runtime().block_on(adapter.order_fills(&OrderFillQuery {
+                    key: key("buy-920", Some("42")),
+                    cursor: None
+                })),
+                Err(AdapterError::Unavailable(_))
+            ),
+            "{field}"
+        );
+    }
+}
+
+#[test]
+fn zero_quantity_is_rejected_before_sending() {
+    let server = MockExchange::start(vec![]);
+    let adapter = BinanceAdapter::new(config(&server)).unwrap();
+    let mut request = prepared("buy-920");
+    request.draft.qty = "0".parse().unwrap();
+    assert!(matches!(
+        runtime().block_on(adapter.place_maker(&request)),
+        Ok(SubmitObservation::DefinitivelyRejected {
+            reason: RejectReason::InvalidOrder
+        })
+    ));
+    assert!(server.requests().is_empty());
+}
+
+#[test]
+fn read_only_exchange_failures_do_not_become_submission_rejections() {
+    let server = MockExchange::start(vec![MockResponse::binance_error(
+        400,
+        -1111,
+        "fake-key fake-secret signature=untrusted",
+    )]);
+    let adapter = BinanceAdapter::new(config(&server)).unwrap();
+    let result = runtime().block_on(adapter.query_order(&key("buy-920", Some("42"))));
+    assert!(matches!(result, Err(AdapterError::Unavailable(_))));
+    let rendered = format!("{result:?}");
+    assert!(!rendered.contains("fake-key"));
+    assert!(!rendered.contains("fake-secret"));
+    assert!(!rendered.contains("signature="));
+}
+
+#[test]
+fn book_ticker_identity_and_exact_prices_are_required_read_facts() {
+    for raw in [
+        serde_json::json!({"symbol":"ETHUSDT","bidPrice":"919","askPrice":"921"}),
+        serde_json::json!({"symbol":"BTCUSDT","bidPrice":"0.12345678901234567890123456789","askPrice":"921"}),
+        serde_json::json!({"symbol":"BTCUSDT","bidPrice":"919","askPrice":"921.00000000000000000000000000001"}),
+        serde_json::json!({"symbol":"BTCUSDT","bidPrice":"-1","askPrice":"921"}),
+    ] {
+        let server = MockExchange::start(vec![MockResponse::json(200, &raw.to_string())]);
+        let adapter = BinanceAdapter::new(config(&server)).unwrap();
+        assert!(matches!(
+            runtime().block_on(adapter.best_book(&instrument())),
+            Err(AdapterError::Unavailable(_))
+        ));
     }
 }

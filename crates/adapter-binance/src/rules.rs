@@ -1,7 +1,5 @@
 //! 契约 G11/G12：静态交易规则映射与本地动态校验。
 
-use std::str::FromStr;
-
 use binance_sdk::spot::rest_api::RestApi;
 use exchange_api::{AdapterError, ValidationReason, ValidationResult};
 use grid_core::model::amount::{BaseQty, Price, QuoteAmount};
@@ -41,15 +39,15 @@ pub async fn instrument_rules(
 }
 
 fn parse_price(raw: Option<String>) -> Option<Price> {
-    Price::from_str(&raw?).ok()
+    Price::new(Decimal::from_str_exact(&raw?).ok()?).ok()
 }
 
 fn parse_qty(raw: Option<String>) -> Option<BaseQty> {
-    BaseQty::from_str(&raw?).ok()
+    BaseQty::new(Decimal::from_str_exact(&raw?).ok()?).ok()
 }
 
 fn parse_quote(raw: Option<String>) -> Option<QuoteAmount> {
-    QuoteAmount::from_str(&raw?).ok()
+    QuoteAmount::new(Decimal::from_str_exact(&raw?).ok()?).ok()
 }
 
 /// 过滤器为 0 表示规则禁用，无法安全映射到领域模型的字段时返回 Unsupported。
@@ -108,7 +106,7 @@ pub fn rules_from_symbol(
         let positive = |key: &str| {
             filter
                 .str_field(key)
-                .and_then(|v| Decimal::from_str(&v).ok())
+                .and_then(|v| Decimal::from_str_exact(&v).ok())
                 .is_some_and(|v| v > Decimal::ZERO)
         };
         let valid = match filter.filter_type.as_str() {
@@ -158,7 +156,7 @@ pub fn rules_from_symbol(
     let lot = filter("LOT_SIZE").ok_or(AdapterError::Unsupported)?;
     let price_bound = |key| -> Result<Option<Price>, AdapterError> {
         let raw = price.str_field(key).ok_or(AdapterError::Unsupported)?;
-        let value = Decimal::from_str(&raw).map_err(|_| AdapterError::Unsupported)?;
+        let value = Decimal::from_str_exact(&raw).map_err(|_| AdapterError::Unsupported)?;
         if value == Decimal::ZERO {
             Ok(None)
         } else {
@@ -285,8 +283,12 @@ pub async fn fetch_book(
     )
     .await
     .map_err(|e| e.into_adapter_error())?;
-    let best_bid = Price::from_str(&ticker.bid_price).map_err(|_| AdapterError::Unsupported)?;
-    let best_ask = Price::from_str(&ticker.ask_price).map_err(|_| AdapterError::Unsupported)?;
+    let invalid_book = || AdapterError::Unavailable("invalid REST book facts".to_owned());
+    if ticker.symbol != symbol(instrument) {
+        return Err(invalid_book());
+    }
+    let best_bid = parse_price(Some(ticker.bid_price)).ok_or_else(invalid_book)?;
+    let best_ask = parse_price(Some(ticker.ask_price)).ok_or_else(invalid_book)?;
     Ok(BookSnapshot {
         instrument: instrument.clone(),
         best_bid,

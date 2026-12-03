@@ -23,6 +23,7 @@ pub async fn call<T: DeserializeOwned + Send + 'static>(
     params: BTreeMap<String, Value>,
     signed: bool,
 ) -> Result<T, ErrorClass> {
+    let mutation = matches!(method, Method::POST | Method::DELETE);
     let mut query = params;
     if signed {
         query.insert("recvWindow".to_owned(), json!(RECV_WINDOW_MS));
@@ -34,13 +35,34 @@ pub async fn call<T: DeserializeOwned + Send + 'static>(
         rest.send_request::<T>(path, method, query, BTreeMap::new())
             .await
     };
-    match response {
-        Ok(response) => response.data().await.map_err(|e| error_class(&e)),
+    let result = match response {
+        // HTTP 成功但无法读取业务事实，不等于交易所明确拒绝。
+        Ok(response) => response
+            .data()
+            .await
+            .map_err(|_| ErrorClass::OutcomeUnknown),
         Err(e) => Err(e
             .downcast_ref::<binance_sdk::errors::ConnectorError>()
             .map(error_class)
             .unwrap_or_else(|| classify_anyhow(e.root_cause()))),
-    }
+    };
+    result.map_err(|class| match class {
+        ErrorClass::MakerWouldTake
+        | ErrorClass::InsufficientFunds
+        | ErrorClass::DefinitivelyRejected
+            if !mutation =>
+        {
+            ErrorClass::Unavailable("REST request rejected".to_owned())
+        }
+        ErrorClass::OutcomeUnknown | ErrorClass::Unavailable(_) => {
+            if mutation {
+                ErrorClass::OutcomeUnknown
+            } else {
+                ErrorClass::Unavailable("REST response unavailable".to_owned())
+            }
+        }
+        other => other,
+    })
 }
 
 pub fn params(entries: impl IntoIterator<Item = (&'static str, Value)>) -> BTreeMap<String, Value> {

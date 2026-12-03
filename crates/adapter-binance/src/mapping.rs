@@ -73,7 +73,7 @@ pub fn error_class(error: &ConnectorError) -> ErrorClass {
     match error {
         TooManyRequestsError { retry_after, .. } | RateLimitBanError { retry_after, .. } => {
             ErrorClass::RateLimited {
-                retry_after_ms: retry_after.unwrap_or(0).saturating_mul(1000) as u64,
+                retry_after_ms: u64::from(retry_after.unwrap_or(0)) * 1000,
             }
         }
         UnauthorizedError { .. } | ForbiddenError { .. } => {
@@ -129,13 +129,8 @@ pub fn classify_code_msg(code: Option<i64>, msg: &str) -> ErrorClass {
         Some(-2014 | -2015 | -1002 | -1022) => ErrorClass::Unauthorized,
         Some(-2011) => ErrorClass::NotFound,
         Some(_) => ErrorClass::DefinitivelyRejected,
-        None => {
-            if msg.contains("timed out") || msg.contains("error sending request") {
-                ErrorClass::OutcomeUnknown
-            } else {
-                ErrorClass::Unavailable("connector error without structured code".to_owned())
-            }
-        }
+        // SDK 读体、解码与传输失败都可能没有数值码，不能据展示文本确认拒单。
+        None => ErrorClass::OutcomeUnknown,
     }
 }
 
@@ -148,12 +143,7 @@ pub fn classify_anyhow(error: &(dyn std::error::Error + 'static)) -> ErrorClass 
         }
         source = current.source();
     }
-    let text = error.to_string();
-    if text.contains("timed out") || text.contains("error sending request") {
-        ErrorClass::OutcomeUnknown
-    } else {
-        ErrorClass::Unavailable("network or transport error".to_owned())
-    }
+    ErrorClass::OutcomeUnknown
 }
 
 /// 私有流 `executionReport.r` 是机器可读拒单原因，优先于文本。

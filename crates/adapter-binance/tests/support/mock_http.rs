@@ -1,14 +1,23 @@
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
+
+#[derive(Clone, Debug)]
+enum Fault {
+    None,
+    Disconnect,
+    Truncate,
+    Timeout,
+}
 
 #[derive(Clone, Debug)]
 pub struct MockResponse {
     pub status: u16,
     pub body: String,
     pub headers: Vec<(String, String)>,
+    fault: Fault,
 }
 
 impl MockResponse {
@@ -17,6 +26,28 @@ impl MockResponse {
             status,
             body: body.to_owned(),
             headers: vec![("Content-Type".to_owned(), "application/json".to_owned())],
+            fault: Fault::None,
+        }
+    }
+
+    pub fn disconnect() -> Self {
+        Self {
+            fault: Fault::Disconnect,
+            ..Self::json(200, "")
+        }
+    }
+
+    pub fn truncated() -> Self {
+        Self {
+            fault: Fault::Truncate,
+            ..Self::json(200, "{\"symbol\":")
+        }
+    }
+
+    pub fn timeout() -> Self {
+        Self {
+            fault: Fault::Timeout,
+            ..Self::json(200, "")
         }
     }
 
@@ -44,6 +75,7 @@ pub struct MockExchange {
     pub base_url: String,
     state: Arc<Mutex<State>>,
     handle: Option<JoinHandle<()>>,
+    release: Arc<(Mutex<bool>, Condvar)>,
 }
 
 impl MockExchange {
@@ -66,6 +98,8 @@ impl MockExchange {
             enforce_spot_filters,
         }));
         let shared = state.clone();
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let release_server = release.clone();
         let handle = std::thread::spawn(move || {
             loop {
                 if shared.lock().unwrap().stop {
@@ -74,13 +108,14 @@ impl MockExchange {
                 let Ok((stream, _)) = listener.accept() else {
                     break;
                 };
-                handle_connection(stream, &shared);
+                handle_connection(stream, &shared, &release_server);
             }
         });
         Self {
             base_url: format!("http://{addr}"),
             state,
             handle: Some(handle),
+            release,
         }
     }
 
@@ -97,6 +132,8 @@ impl MockExchange {
 impl Drop for MockExchange {
     fn drop(&mut self) {
         self.state.lock().unwrap().stop = true;
+        *self.release.0.lock().unwrap() = true;
+        self.release.1.notify_all();
         // 触发一次连接让 accept 退出。
         let _ = TcpStream::connect(self.base_url.trim_start_matches("http://"));
         if let Some(handle) = self.handle.take() {
@@ -105,7 +142,11 @@ impl Drop for MockExchange {
     }
 }
 
-fn handle_connection(mut stream: TcpStream, state: &Arc<Mutex<State>>) {
+fn handle_connection(
+    mut stream: TcpStream,
+    state: &Arc<Mutex<State>>,
+    release: &Arc<(Mutex<bool>, Condvar)>,
+) {
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut request_line = String::new();
     if reader.read_line(&mut request_line).is_err() {
@@ -152,10 +193,22 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<Mutex<State>>) {
                 .unwrap_or_else(|| MockResponse::json(200, "{}"))
         })
     };
+    match response.fault {
+        Fault::Disconnect => return,
+        Fault::Timeout => {
+            let _guard = release
+                .1
+                .wait_while(release.0.lock().unwrap(), |released| !*released)
+                .unwrap();
+            return;
+        }
+        _ => {}
+    }
+    let content_length =
+        response.body.len() + usize::from(matches!(response.fault, Fault::Truncate));
     let mut header = format!(
         "HTTP/1.1 {} Mock\r\nConnection: close\r\nContent-Length: {}\r\n",
-        response.status,
-        response.body.len()
+        response.status, content_length
     );
     for (name, value) in response.headers {
         header.push_str(&format!("{name}: {value}\r\n"));

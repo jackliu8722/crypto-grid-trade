@@ -266,3 +266,40 @@ fn disabled_price_bounds_are_explicit_and_notional_maximum_must_be_present() {
         .remove("maxNotional");
     assert!(rules_from_symbol(&info, &btc()).is_err());
 }
+
+#[test]
+fn exchange_filter_numbers_cannot_be_silently_rounded() {
+    for (filter_type, key) in [
+        ("PRICE_FILTER", "minPrice"),
+        ("PRICE_FILTER", "maxPrice"),
+        ("PRICE_FILTER", "tickSize"),
+        ("LOT_SIZE", "minQty"),
+        ("LOT_SIZE", "maxQty"),
+        ("LOT_SIZE", "stepSize"),
+        ("NOTIONAL", "minNotional"),
+        ("NOTIONAL", "maxNotional"),
+    ] {
+        let mut info = exchange_info();
+        let filter = info
+            .filters
+            .iter_mut()
+            .find(|filter| filter.filter_type == filter_type)
+            .unwrap();
+        let original = filter.values[key].as_str().unwrap();
+        let excessive = format!("{original}00000000000000000000000000001");
+        filter.values.insert(key.into(), json!(excessive));
+        assert!(
+            matches!(
+                rules_from_symbol(&info, &btc()),
+                Err(exchange_api::AdapterError::Unsupported)
+            ),
+            "{filter_type}.{key}"
+        );
+    }
+    let mut info = exchange_info();
+    info.filters.push(serde_json::from_value(json!({"filterType":"PERCENT_PRICE","multiplierUp":"1.00000000000000000000000000001","multiplierDown":"0.8","avgPriceMins":5})).unwrap());
+    assert!(matches!(
+        rules_from_symbol(&info, &btc()),
+        Err(exchange_api::AdapterError::Unsupported)
+    ));
+}

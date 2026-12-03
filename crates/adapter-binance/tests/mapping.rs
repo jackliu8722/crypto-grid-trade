@@ -131,3 +131,18 @@ fn matching_engine_rejects_use_only_documented_fixed_text() {
         ErrorClass::OutcomeUnknown
     );
 }
+
+#[test]
+fn unstructured_connector_failures_are_unknown_and_do_not_echo_raw_details() {
+    let class = classify_code_msg(
+        None,
+        "Failed to get response bytes: fake-key fake-secret signature=secret",
+    );
+    assert_eq!(class, ErrorClass::OutcomeUnknown);
+    assert!(!format!("{class:?}").contains("fake-key"));
+    let io_error = std::io::Error::other("connection closed: signature=secret");
+    assert_eq!(
+        adapter_binance::mapping::classify_anyhow(&io_error),
+        ErrorClass::OutcomeUnknown
+    );
+}

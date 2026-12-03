@@ -13,6 +13,8 @@ pub struct OrderResponse {
     pub order_id: i64,
     #[serde(rename = "clientOrderId")]
     pub client_order_id: Option<String>,
+    #[serde(rename = "origClientOrderId")]
+    pub orig_client_order_id: Option<String>,
     #[serde(rename = "transactTime")]
     pub transact_time: Option<i64>,
     pub price: Option<String>,
@@ -36,7 +38,7 @@ pub struct TradeResponse {
     pub qty: String,
     #[serde(rename = "quoteQty")]
     pub quote_qty: String,
-    pub commission: String,
+    pub commission: Option<String>,
     #[serde(rename = "commissionAsset")]
     pub commission_asset: Option<String>,
     pub time: i64,
