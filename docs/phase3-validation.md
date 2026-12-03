@@ -51,6 +51,38 @@
 
 A13 仅验证未知请求沿原 ID 反复查询、NotFound 不重发、后续 Found 认领；**自动同 ID 重试仍未启用，不标为全项通过**。应用状态文件中的费用闭环、停止中坏响应及实际主循环重启证据由 Task 3 补齐。规格和质量两次独立审查均未发现范围内问题，两位审查者分别执行上述聚焦命令，均为 57 passed / 0 failed；质量审查者另核对本任务提交差异的空白检查，退出码 0。
 
+### Task 3：真实 SDK、HTTP 与持久化轮询闭环（2026-12-03）
+
+实现提交 `85424da`。旧事件驱动端到端测试替换为 19 项新版测试：本地 HTTP 服务维护订单与逐笔成交，自行校验 maker、步长和名义额；真实 Binance SDK、`PollingRuntime::run_once` 和 `state.json` 共同驱动闭环。不调用旧 Coordinator、事件注入或独立恢复入口。仅新增现有 `grid-store` 的开发依赖，生产代码及外部依赖版本未改变。
+
+| 测试（`crates/adapter-binance/tests/e2e.rs`） | 实际证据 |
+| --- | --- |
+| `polling_http_buy_fee_partial_reprices_and_single_original_grid_rebuy` | 毛量 0.100、基础币费 0.0001、到账 0.0999、计划卖量 0.098；比例留币和精度残余分别记录；多次部分卖出及两次跨轮撤改；整批释放 94 预算后唯一原格返买 |
+| `quote_and_bnb_buy_fees_keep_full_base_and_persist_original_asset_amount` | 买入 BNB/计价币费用保留原币金额，重读 JSON，基础币到账不扣该费用 |
+| `all_1005_trades_reach_runtime_and_disk_and_missing_fee_blocks_successor_until_requery` | 1005 笔完整分页进入运行时和文件；末笔缺费用时不建卖单，重开后补齐费用再生成唯一后继 |
+| `multiple_terminal_buys_fill_the_shared_deficit_once_per_cycle` | 多买单终结只统一补一次缺口；HTTP POST 回调读取文件，确认全部意图先保存、前笔回执在下一笔提交前保存 |
+| `sell_book_move_after_query_rejects_frozen_price_then_next_cycle_reprices_same_batch_target` | 本轮盘口查询后市场变化，由原生 maker 拒单；下一轮按新卖一重算实际价，批次、目标价与计划量保持 |
+| `unknown_request_not_found_preserves_id_parameters_budget_until_later_found_while_stopping`、`truncated_or_malformed_success_response_stays_unknown_then_stop_queries_original_before_cancel` | 超时、200 截断、坏 JSON、503 保留未知；停止重开沿原 ID 核实；NotFound 保留参数和预算，Found 后撤原单，不重发 |
+| `stopping_cancel_fill_race_waits_for_next_http_trade_query_and_never_places_successor` | 停止撤单期间新增部分/全部成交；回执不代替明细，下一轮查清保存后才报告 Stopped，不新增卖单或买单 |
+| `cancellation_at_query_prepared_and_accepted_http_boundaries_reopens_same_file_without_recovery_api`、`cancellation_after_intent_save_before_sdk_post_preserves_original_prepared_request` | 查询中、意图保存后、请求已接受但回执未保存时取消 future，再重开同一文件运行相同入口；SDK POST 前精确窗口使用测试委托门闩，确认当时 HTTP POST 数为零 |
+| `atomic_intent_save_failure_sends_nothing_and_reopen_uses_previous_file`、`receipt_save_failure_blocks_later_pair_requests_and_reopen_claims_original_sdk_order`、`failure_before_successor_save_requeries_complete_facts_then_creates_exactly_one_sell` | 真实临时路径写入失败阻断后续交易；回执保存失败同时阻断后续订单和下一交易对；修复测试故障、重开后从文件与交易所事实继续 |
+| 其余场景及每轮共享断言 | 人工单不接管不撤销；单交易对超时/429/余额不足隔离；越界暂停买入并继续合法卖出；非法小残余保留批次和全额预算；回执保存后重启不重复提交；每交易对每轮一次盘口且该交易对全部查询先于提交 |
+
+| 命令 | 实际结果 |
+| --- | --- |
+| `cargo test -p adapter-binance --test e2e --locked --offline` | 退出码 0；19 passed / 0 failed |
+| `cargo test -p grid-runtime --locked --offline` | 退出码 0；137 passed / 0 failed |
+| `cargo test --workspace --locked --offline` | 退出码 0；544 passed / 0 failed |
+| `cargo fmt --all -- --check` | 退出码 0 |
+| `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` | 退出码 0 |
+| `cargo build --workspace --locked --offline` | 退出码 0 |
+| `cargo +1.89.0 check --workspace --all-targets --locked --offline` | 退出码 0 |
+| `git diff --check`、`git diff --cached --check` | 均退出码 0；暂存检查覆盖全部新增文件 |
+
+已核对本任务命令/退出码索引及日志；父任务在提交后独立重跑 19 项 e2e，全部通过。规格和质量两次独立审查均未发现范围内问题：规格审查者重跑 19 项 e2e；质量审查者重跑 19 项 e2e 与 37 项 REST 测试，均通过；两位审查者的提交差异空白检查均通过。质量审查者首次未指定共享缓存的编译主动中断，没有测试结果，不计作通过。
+
+新增集成测试直接验证既有生产行为，未暴露须修改生产代码的缺陷，未人为制造先失败记录。崩溃窗口证据是确定性 future 取消、实际保存故障及重新打开文件，不等同于 OS 杀进程、断电或物理磁盘故障实验。A13 自动同 ID 重试仍未启用，不能以本组保守认领证据标为全项通过。
+
 ---
 
 ## 旧版历史记录（2026-12-02）
