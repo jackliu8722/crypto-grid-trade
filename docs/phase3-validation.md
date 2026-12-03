@@ -1,6 +1,41 @@
 # 第三阶段「Binance 接入」验收与实际验证记录
 
-> 仅登记 2026-12-02 在 `feat/phase3-binance-adapter` 分支实际执行的命令与结果。本记录不表示已连接真实账户、已使用 Testnet、已实盘下单或已部署；契约与业务规则以 [第三阶段设计补遗](superpowers/specs/2026-12-02-phase3-binance-adapter-design.md)（已批准）和 [需求 §3.5.1](superpowers/specs/2026-11-30-spot-grid-requirements.md) 为准。
+## 需求 1.0：新版 REST 轮询实施记录
+
+新版依据[需求](superpowers/specs/2026-11-30-spot-grid-requirements.md)、[技术设计](superpowers/specs/2026-11-30-spot-grid-technical-design.md)和[阶段 3 实施计划](superpowers/plans/2026-12-02-phase3-binance-adapter.md)实施，进度只维护在[开发规划](development-plan.md)。以下旧版 HTTP/WS 和结算测试不作为新版阶段 3 的完成证据。
+
+### 实施基线（2026-12-03）
+
+分支 `feat/phase3-rest`，基线为 PR #13 合并提交 `be8a68c`，工作区从干净的 `main` 创建。只使用本地模拟端点与虚构凭证，不访问真实账户或 Testnet，不执行实盘或部署。
+
+| 命令 | 实际结果 |
+| --- | --- |
+| `cargo test --workspace --locked --offline` | 退出码 0；490 passed / 0 failed |
+
+该命令通过 `CARGO_TARGET_DIR` 复用本地构建缓存，不改变编译选项或测试范围。
+
+### Task 1：REST 配置、规则与活动订单（2026-12-03）
+
+本任务补齐活动订单快照的原数量、方向和实际价格，运行时对已有本地订单核对这些请求事实；人工订单仍由运行时识别归属。MARKET 人工单报告的零价格可以保留，不用于生成本策略订单。
+
+规则增加可选价格上下界，缺失字段的旧序列化保持兼容；`None` 不新增 JSON 字段。已知动态过滤器由交易所最终执行，本地校验不声称覆盖动态限额。SDK 固定版本与 TLS 选择不变，REST 配置显式超时、关闭自动重试，REST 构造不再要求 WS URL。
+
+| 命令 | 实际结果 |
+| --- | --- |
+| `cargo fmt --all -- --check` | 退出码 0 |
+| `cargo test -p adapter-binance --test skeleton --test rules --test rest --locked --offline` | 退出码 0；35 passed / 0 failed |
+| `cargo test --workspace --locked --offline` | 退出码 0；506 passed / 0 failed |
+| `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` | 退出码 0 |
+| `cargo build --workspace --locked --offline` | 退出码 0 |
+| `cargo +1.89.0 check --workspace --all-targets --locked --offline` | 退出码 0 |
+
+聚焦回归覆盖 REST-only 配置、`permissionSets` 现货权限、不同交易对与人工挂单、`PENDING_CANCEL` 活动占位、未知/缺字段拒绝、价格界限和 HTTP 端点对非法步长/名义额的真实拒单；运行时测试同时覆盖挂单列表和单独查单的原数量/方向/价格冲突。实现提交为 `d4712a3`；父任务在提交后再次执行聚焦命令，35 passed / 0 failed。其余结果读取本次完整验证日志，并核对实现者命令与退出码。规格和质量两次独立审查均未发现范围内问题；两位审查者分别重跑上述 35 项 Adapter 测试、7 项核心网格测试及 16 项轮询测试，均无失败，提交差异空白检查通过。Task 2 的提交未知结果、费用完整性和分页尚不作为本任务完成证据。
+
+---
+
+## 旧版历史记录（2026-12-02）
+
+> 以下保留 `feat/phase3-binance-adapter` 分支旧版实施时的实际命令与结果。[第三阶段设计补遗](superpowers/specs/2026-12-02-phase3-binance-adapter-design.md)为当时依据；新版以文首需求 1.0 文档为准。旧条款编号、阶段编号、WS、费用结算和公共接口说明只描述当时基线，不代表当前契约。本记录不表示已连接真实账户、已使用 Testnet、已实盘下单或已部署。
 
 ## 1. 本轮对象
 
