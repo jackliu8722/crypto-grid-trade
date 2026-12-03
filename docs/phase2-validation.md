@@ -1,3 +1,39 @@
+# 阶段 2 二次复核修复验证（2026-12-03）
+
+基线 `2564d87`，分支 `feat/phase1-simplified`，开始时工作区干净。用户要求修复二次复核发现的五项问题；本轮完成其中四项，祖先目录权限兼容涉及持久化边界契约，已提出选择、尚未收到答复。不得把下方历史审查结论当作当前五项全部完成。
+
+## 本轮修复与回归
+
+| 问题 | 实现与实际证据 |
+| --- | --- |
+| 持久化成交来源绕过入站验证 | 核心在状态关系检查前复验每笔订单：原委托量、最终累计上界、Filled 数量一致性，以及复用 `merge_fill` 检查身份、费用、成交数量并拒绝持久化重复成交。`persisted_order_facts_must_be_valid_before_they_can_fund_new_actions` 覆盖正常待卖状态单字段损坏、外来成交、重复成交及最终数量越界；`restart_rejects_buy_fills_exceeding_original_order_before_trading` 覆盖保存、重开拒绝和锁释放。两项先失败后通过 |
+| 后排序策略基础配置未被账户预检阻断 | 核心导出已有 `validate_polling_config`，运行时在任何请求前复用。`account_preflight_rejects_each_invalid_static_config_before_any_request` 对零初始买单数、零单格金额、零预算逐一验证 `InvalidState`、零 Adapter 调用及重开屏障；先失败后通过 |
+| 固定目标不合法误挡实际卖价合法的返买 | `try_buy` 使用与实际卖单一致的 `ceil(max(target, best_ask))`。`changed_tick_rebuy_checks_the_aligned_actual_sell_price` 验证 930 返买、940.02 卖价、940 固定目标和网格不变；`rebuy_sell_notional_uses_the_current_ask_instead_of_raw_target` 覆盖卖一抬高使名义金额合法。两项先失败后通过 |
+| 账户目录失败残留重试漏刷父目录 | 初始化落盘标记后同时确认账户、交易所与根目录；私有同步回调贯通目录创建，生产调用仍为真实 `sync_dir`。既有空账户目录测试先因未确认交易所目录失败，修复后通过；另对创建账户目录时同步自身和父目录失败逐一注入，确认残留为空、重试成功且全部必要目录已同步 |
+
+## 实际验证
+
+最终代码修改后执行以下命令，全部退出 0：
+
+| 命令 | 观察结果 |
+| --- | --- |
+| `cargo fmt --all -- --check` | 无格式差异 |
+| `cargo test --workspace --locked --offline` | **487 passed / 0 failed / 0 ignored / 0 filtered**，含全部测试目标和 doc-tests |
+| `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` | 无 warning/error |
+| `cargo build --workspace --locked --offline` | 构建完成 |
+| `cargo +1.89.0 check --workspace --all-targets --locked --offline` | MSRV 全目标检查完成 |
+| `git diff --check` | 无空白诊断 |
+
+新增七项测试（核心三项、执行/重启两项、目录单元两项）。核心和运行时 54 项聚焦测试通过，相关修复获独立只读审查；目录重试修复已由主代理检查差异和故障回归，独立存储审查任务因工具后端错误未执行，不能称其已独立复核。
+
+## 未完成项与边界
+
+祖先权限回归仍存在。当前 `initialize(root, …)` 不携带“哪些祖先由部署持久化”的信息；遇到仅可遍历祖先就停止同步，会漏掉上次失败留下的目录，不能以此修复。待用户确认引入明确持久化边界的初始化接口，或保留严格同步并明确权限约束；未增加该接口、未改目录权限、未忽略任何同步错误。
+
+JSON、schema、依赖及锁文件未改；仅增加纯配置校验导出和私有同步回调，旧目录创建工具的生产行为不变。无真实断电、跨平台文件系统验证，无真实账户、Testnet、推送、PR、合并、部署或远端 CI 结论。进度仅在开发规划维护，`AGENTS.md` 未修改。
+
+---
+
 # 阶段 2 整体审查修复验证（2026-12-03）
 
 基线 `6a55247`，分支 `feat/phase1-simplified`，开始时工作区干净。用户在整体只读审查后要求修复五项问题；本记录只描述本轮实际观察，下面原验收及旧版记录保留历史事实。实施依据为阶段 2 计划 §5，开发进度只维护在开发规划，未修改 `AGENTS.md`。
