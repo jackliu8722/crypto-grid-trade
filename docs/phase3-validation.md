@@ -150,6 +150,27 @@ A13 仅验证未知请求沿原 ID 反复查询、NotFound 不重发、后续 Fo
 
 此子集仅提供单账户组合库，不提供全应用所有者、跨账户启动预检、运行 CLI、限频或控制/信号行为，Task 4 尚未完成。所有验证使用本地模拟端点与虚构凭证。
 
+### Task 4 传输子集：配置超时接入 SDK（2026-12-03）
+
+新增 `BinanceAdapter::with_request_timeout`，毫秒超时必须为正，传入锁定 SDK 的 HTTP 客户端；旧 `new` 保持 5000ms，SDK 自动重试仍关闭。应用通过 `PreparedAccount::binance_adapter` 组合账户、显式端点、配置超时及注入的凭证/时钟，不在 factory 内读取环境或墙上时钟。仅将已有内部 Adapter 依赖改为应用生产依赖，`Cargo.lock` 无变化。
+
+本地 HTTP 收到请求后保持不响应，以 100ms SDK 超时和 2s 测试护栏验证：GET 返回 `Unavailable`，POST/DELETE 保留 `OutcomeUnknown`，各只发送一次，原 client ID 和 attempt 不改写，错误/Debug 不包含虚构敏感哨兵。Factory 测试同时核对实际端点、账户与签名时间戳接线。旧固定超时、接受零超时及遗漏 factory 超时接线均有退出码 101 的先失败记录，修正后通过；不依赖 `sleep` 或精确耗时断言。
+
+| 命令 | 实际结果 |
+| --- | --- |
+| `cargo test -p adapter-binance --test rest --test skeleton -p grid-app --test adapter_factory --test local_run --test config --test cli --locked --offline` | 退出码 0；82 passed / 0 failed |
+| `cargo test -p adapter-binance --locked --offline` | 退出码 0；90 passed / 0 failed |
+| `cargo test --workspace --locked --offline` | 退出码 0；591 passed / 0 failed / 0 ignored |
+| `cargo fmt --all -- --check` | 退出码 0 |
+| `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` | 退出码 0 |
+| `cargo build --workspace --locked --offline` | 退出码 0 |
+| `cargo +1.89.0 check --workspace --all-targets --locked --offline` | 退出码 0 |
+| `git diff --check`、新增文件空白检查 | 无空白诊断 |
+
+父任务已核读聚焦、全 Adapter、全仓及各检查日志与退出码，独立重跑 2 项 factory 测试和 1 项 GET/POST/DELETE 超时测试，均通过。规格审查独立重跑 2 项显式超时测试；其后的独立质量审查重跑零超时测试，两轮均未发现范围内问题。三方均核读锁定 SDK 的配置到 HTTP 客户端调用链。
+
+本子集不改变运行时外层超时，不实现请求权重调度、全应用所有者、运行 CLI 或控制/信号。Task 4 仍未完成；全部网络验证仅使用本地模拟端点与虚构凭证。
+
 ## 旧版历史记录（2026-12-02）
 
 > 以下保留 `feat/phase3-binance-adapter` 分支旧版实施时的实际命令与结果。[第三阶段设计补遗](superpowers/specs/2026-12-02-phase3-binance-adapter-design.md)为当时依据；新版以文首需求 1.0 文档为准。旧条款编号、阶段编号、WS、费用结算和公共接口说明只描述当时基线，不代表当前契约。本记录不表示已连接真实账户、已使用 Testnet、已实盘下单或已部署。

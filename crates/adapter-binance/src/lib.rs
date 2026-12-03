@@ -38,13 +38,26 @@ pub struct BinanceAdapter {
 
 impl BinanceAdapter {
     pub fn new(config: BinanceConfig) -> Result<Self, ConfigError> {
+        Self::with_request_timeout(config, 5_000)
+    }
+
+    /// 使用显式毫秒超时构造 REST 客户端；SDK 自动重试保持关闭。
+    pub fn with_request_timeout(
+        config: BinanceConfig,
+        request_timeout_ms: u64,
+    ) -> Result<Self, ConfigError> {
+        if request_timeout_ms == 0 {
+            return Err(ConfigError::Invalid(
+                "request timeout must be positive".into(),
+            ));
+        }
         config.validate()?;
         let clock = config.clock.clone();
         let rest_config = ConfigurationRestApi::builder()
             .api_key(config.credentials.api_key.clone())
             .api_secret(config.credentials.api_secret.clone())
             .base_path(config.endpoints.rest.clone())
-            .timeout(5_000)
+            .timeout(request_timeout_ms)
             // 契约 F3：SDK 对 GET/DELETE 的自动重试也关闭，撤单不交给 SDK 重发。
             .retries(0)
             .timestamp_provider(clock.provider())

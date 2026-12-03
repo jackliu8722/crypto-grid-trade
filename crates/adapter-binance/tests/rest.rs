@@ -541,6 +541,68 @@ fn mutation_transport_failures_preserve_unknown_and_read_failures_are_unavailabl
 }
 
 #[test]
+fn explicit_request_timeout_preserves_read_and_mutation_semantics_without_retry() {
+    for method in ["GET", "POST", "DELETE"] {
+        let server = MockExchange::start(vec![MockResponse::timeout()]);
+        let mut cfg = config(&server);
+        cfg.credentials.api_key = "FICTIONAL_TIMEOUT_KEY_SENTINEL".into();
+        cfg.credentials.api_secret = "FICTIONAL_TIMEOUT_SECRET_SENTINEL".into();
+        let adapter = BinanceAdapter::with_request_timeout(cfg, 100).unwrap();
+        let request = prepared("timeout-client");
+        let order_key = key("timeout-client", Some("42"));
+        runtime().block_on(async {
+            let guard = std::time::Duration::from_secs(2);
+            let rendered = match method {
+                "POST" => {
+                    let result = tokio::time::timeout(guard, adapter.place_maker(&request))
+                        .await
+                        .expect("configured SDK timeout must finish before the guard");
+                    let rendered = format!("{result:?}");
+                    assert!(
+                        matches!(result, Ok(SubmitObservation::OutcomeUnknown { attempt_id }) if attempt_id == request.attempt_id)
+                    );
+                    rendered
+                }
+                "DELETE" => {
+                    let result = tokio::time::timeout(guard, adapter.cancel_order(&order_key))
+                        .await
+                        .expect("configured SDK timeout must finish before the guard");
+                    let rendered = format!("{result:?}");
+                    assert!(matches!(result, Ok(CancelObservation::OutcomeUnknown)));
+                    rendered
+                }
+                _ => {
+                    let result = tokio::time::timeout(guard, adapter.query_order(&order_key))
+                        .await
+                        .expect("configured SDK timeout must finish before the guard");
+                    let rendered = format!("{result:?}");
+                    assert!(matches!(result, Err(AdapterError::Unavailable(_))));
+                    rendered
+                }
+            };
+            assert!(!rendered.contains("FICTIONAL_TIMEOUT_KEY_SENTINEL"));
+            assert!(!rendered.contains("FICTIONAL_TIMEOUT_SECRET_SENTINEL"));
+        });
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1, "SDK must send each request exactly once");
+        assert_eq!(requests[0].method, method);
+        if method == "POST" {
+            assert!(
+                requests[0]
+                    .target
+                    .contains("newClientOrderId=timeout-client")
+            );
+        } else {
+            assert!(
+                requests[0]
+                    .target
+                    .contains("origClientOrderId=timeout-client")
+            );
+        }
+    }
+}
+
+#[test]
 fn mutation_timeouts_are_unknown_without_sdk_retry() {
     for method in ["POST", "DELETE"] {
         // 服务在 Drop 时通过条件变量释放，不用 sleep 猜测请求时间。

@@ -90,3 +90,24 @@ fn rest_endpoint_must_use_http_and_account_must_be_explicit() {
     cfg.account.account_id.clear();
     assert!(cfg.validate().is_err());
 }
+
+#[test]
+fn explicit_request_timeout_must_be_positive_without_disclosing_configuration() {
+    let mut cfg = config("http://127.0.0.1:9000", "", "");
+    cfg.credentials.api_key = "FICTIONAL_TIMEOUT_KEY_SENTINEL".into();
+    cfg.credentials.api_secret = "FICTIONAL_TIMEOUT_SECRET_SENTINEL".into();
+    let Err(error) = BinanceAdapter::with_request_timeout(cfg, 0) else {
+        panic!("zero request timeout must be rejected");
+    };
+    assert_eq!(
+        error,
+        adapter_binance::error::ConfigError::Invalid("request timeout must be positive".into())
+    );
+    for rendered in [error.to_string(), format!("{error:?}")] {
+        assert!(!rendered.contains("FICTIONAL_TIMEOUT_KEY_SENTINEL"));
+        assert!(!rendered.contains("FICTIONAL_TIMEOUT_SECRET_SENTINEL"));
+    }
+    assert!(
+        BinanceAdapter::with_request_timeout(config("http://127.0.0.1:9000", "", ""), 1).is_ok()
+    );
+}

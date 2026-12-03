@@ -4,6 +4,8 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::path::PathBuf;
 
+use adapter_binance::BinanceAdapter;
+use adapter_binance::config::{BinanceConfig, Clock, Credentials, Endpoints};
 use grid_core::grid::{GridMode, GridParams};
 use grid_core::model::amount::{Price, QuoteAmount, SellRatio};
 use grid_core::model::ids::{AccountKey, InstrumentId};
@@ -28,6 +30,30 @@ pub struct PreparedAccount {
     pub api_secret_env: String,
     pub request_timeout_ms: u64,
     pub book_max_age_ms: u64,
+}
+
+impl PreparedAccount {
+    /// Bind the prepared REST settings to explicitly supplied credentials and clock.
+    pub fn binance_adapter(
+        &self,
+        credentials: Credentials,
+        clock: Clock,
+    ) -> Result<BinanceAdapter, ConfigError> {
+        BinanceAdapter::with_request_timeout(
+            BinanceConfig {
+                account: self.key.clone(),
+                endpoints: Endpoints {
+                    rest: self.rest_endpoint.clone(),
+                    ws_streams: String::new(),
+                    ws_api: String::new(),
+                },
+                credentials,
+                clock,
+            },
+            self.request_timeout_ms,
+        )
+        .map_err(|_| ConfigError::Invalid("binance adapter"))
+    }
 }
 
 pub struct PreparedStrategy {
