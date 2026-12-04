@@ -128,7 +128,19 @@ pub struct SymbolInfo {
     pub filters: Vec<Filter>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct RateLimitEntry {
+    #[serde(rename = "rateLimitType")]
+    pub rate_limit_type: String,
+    pub interval: String,
+    #[serde(rename = "intervalNum")]
+    pub interval_num: u32,
+    pub limit: u64,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct ExchangeInfoResponse {
+    #[serde(rename = "rateLimits", default)]
+    pub rate_limits: Vec<RateLimitEntry>,
     pub symbols: Vec<SymbolInfo>,
 }

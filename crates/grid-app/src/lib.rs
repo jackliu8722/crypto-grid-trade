@@ -6,9 +6,11 @@ pub mod view;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use adapter_binance::BinanceAdapter;
 use adapter_binance::config::{BinanceConfig, Clock, Credentials, Endpoints};
+use adapter_binance::rate_limit::SharedRateLimiter;
 use grid_core::grid::{GridMode, GridParams};
 use grid_core::model::amount::{Price, QuoteAmount, SellRatio};
 use grid_core::model::ids::{AccountKey, InstrumentId};
@@ -54,6 +56,30 @@ impl PreparedAccount {
                 clock,
             },
             self.request_timeout_ms,
+        )
+        .map_err(|_| ConfigError::Invalid("binance adapter"))
+    }
+
+    /// Bind the prepared REST settings to explicitly supplied credentials, clock and shared limiter.
+    pub fn binance_adapter_with_limiter(
+        &self,
+        credentials: Credentials,
+        clock: Clock,
+        limiter: Arc<SharedRateLimiter>,
+    ) -> Result<BinanceAdapter, ConfigError> {
+        BinanceAdapter::with_rate_limiter(
+            BinanceConfig {
+                account: self.key.clone(),
+                endpoints: Endpoints {
+                    rest: self.rest_endpoint.clone(),
+                    ws_streams: String::new(),
+                    ws_api: String::new(),
+                },
+                credentials,
+                clock,
+            },
+            self.request_timeout_ms,
+            limiter,
         )
         .map_err(|_| ConfigError::Invalid("binance adapter"))
     }

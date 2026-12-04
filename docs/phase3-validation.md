@@ -313,6 +313,27 @@ A13 仅验证未知请求沿原 ID 反复查询、NotFound 不重发、后续 Fo
 
 规格审查发现首次活动证据被后续查询失败丢弃的问题；修正后独立复核 38 项相关测试通过。独立质量审查未发现范围内问题，复跑运行时重启、计时和停止相关 50 项以及核心规划 27 项，共 77 项测试通过。父任务核读最终日志并复跑运行时、应用及 Adapter 测试，分别为 146 项和 157 项通过；差异空白和 5 份文档本地链接检查无问题。新增未跟踪测试逐文件空白检查无诊断（`git diff --no-index` 的正常差异退出码为 1）。所有网络验证仅用本地模拟端点与虚构凭证；未访问真实账户、Testnet 或执行部署。此切片不代表 Task 4、阶段 3 或 A01–A23 整体完成；内存限频、定时循环及 `grid run` 尚待接线。
 
+## Task 4 纯内存限频准入与执行器延后队列（2026-12-04）
+
+基于 `6ae4cda`，按两个连续切片完成纯内存限频最小实现，不新增任何磁盘字段、恢复协议或持久化发送阶段：
+
+1. **切片 1（`exchange-api` + `grid-runtime`）**：`AdapterError` 新增仅发送前产生的 `LocalDeferred { retry_after_ms }`；`PollingRuntime` 以纯内存 `deferred` 队列保存本轮剩余动作、原盘口与规则，`PairExecution` 新增 `Deferred { retry_at, receipts }`。到期后优先继续该策略剩余动作且不重查、不重复已执行动作；继续前重做 `place_guard`（旧盘口过期记 `StaleBook`、显式停止拦截新单记 `InvalidOrder` 均 0 HTTP）；真实发送后未知及 429/418 `RateLimited` 绝不入队列，继续保留原 ID 查询；保存失败或 future 取消的重开屏障照常阻断队列；另一策略不受阻塞。只读查询遇 `LocalDeferred` 终止当前轮并保留 `next_due = max(poll_due, retry_at)`，不实现跨轮查询续传。
+2. **切片 2（`adapter-binance` + `grid-app` 工厂）**：新增 `rate_limit::SharedRateLimiter` 并在 `transport::call_with_meta` 集中 HTTP 边界执行同步原子准入（绝不 sleep）。IP 维度（`REQUEST_WEIGHT` / `RAW_REQUESTS` / 共享 `Retry-After`）跨账户共享，账户维度（`ORDERS`）按 `AccountKey` 隔离；未就绪仅允许串行 `/api/v3/exchangeInfo` 引导（RAII 守卫释放），不猜测普通请求限额；路由成本按官方 Binance Spot REST 核验（`exchangeInfo=20`、`bookTicker(symbol)=2`、`openOrders(symbol)=6`、`GET order=4`、`POST order=1+1 order`、`DELETE order=1`、`myTrades(orderId)=5`、`account=20`、`account/commission=20`，含每页 `myTrades` 及缺 `orderId` 时的前置查单）；成功响应头 `X-MBX-USED-WEIGHT-*` / `X-MBX-ORDER-COUNT-*` 只向上校准，不向下覆盖；429/418 更新共享 `Retry-After` 并保留发送后错误；`exchangeInfo.rateLimits` 动态更新原地修改限额、保留同窗口已有用量。`PreparedAccount` 新增 `binance_adapter_with_limiter`。
+
+| 实际命令 | 结果 |
+| --- | --- |
+| `cargo test -p grid-runtime --test polling_defer --locked`（实现前） | 退出码 101（缺 `PairExecution::Deferred`） |
+| `cargo test -p grid-runtime --test polling_defer --locked`（实现后） | 退出码 0；8 passed / 0 failed |
+| `cargo test -p adapter-binance --test rate_limit --locked` | 退出码 0；7 passed / 0 failed |
+| `cargo test --workspace --locked` | 退出码 0；658 passed / 0 failed / 0 ignored |
+| `cargo fmt --all -- --check` | 退出码 0 |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | 退出码 0 |
+| `cargo build --workspace --locked` | 退出码 0 |
+| `cargo +1.89.0 check --workspace --all-targets --locked` | 退出码 0 |
+| `git diff --check` 与 3 个新增文件 `git diff --no-index --check /dev/null <file>` | 无空白诊断 |
+
+限制与未验证边界：此最小切片不实现跨轮只读查询续传，若单轮只读查询总成本持续超过窗口可用量将无法完成该轮；SDK 在响应体截断时可能丢失 `Retry-After` 的既有边界未改变；全部网络验证仅使用本地模拟 HTTP 与虚构凭证，未连接真实账户/Testnet、未接线定时循环或 `grid run` CLI，不代表 Task 4 或 A01–A23 整体完成。
+
 ---
 
 ## 旧版历史记录（2026-12-02）

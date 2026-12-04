@@ -1,6 +1,5 @@
 //! 契约 G11/G12：静态交易规则映射与本地动态校验。
 
-use binance_sdk::spot::rest_api::RestApi;
 use exchange_api::{AdapterError, ValidationReason, ValidationResult};
 use grid_core::model::amount::{BaseQty, Price, QuoteAmount};
 use grid_core::model::ids::InstrumentId;
@@ -10,19 +9,19 @@ use http::Method;
 use rust_decimal::Decimal;
 use serde_json::json;
 
-use crate::config::Clock;
 use crate::mapping::symbol;
 use crate::models::{BookTickerResponse, ExchangeInfoResponse, SymbolInfo};
-use crate::transport::{call, params};
+use crate::rate_limit::AcquirePermit;
+use crate::transport::{TransportCtx, call, call_with_meta, params};
 
 /// 读取并转换指定交易对的静态规则；能力缺失时明确拒绝对应策略（A42）。
 pub async fn instrument_rules(
-    rest: &RestApi,
+    ctx: &TransportCtx<'_>,
     instrument: &InstrumentId,
 ) -> Result<InstrumentRules, AdapterError> {
     let sym = symbol(instrument);
-    let info: ExchangeInfoResponse = call(
-        rest,
+    let (info, meta): (ExchangeInfoResponse, _) = call_with_meta(
+        ctx,
         "/api/v3/exchangeInfo",
         Method::GET,
         params([("symbol", json!(sym))]),
@@ -30,6 +29,24 @@ pub async fn instrument_rules(
     )
     .await
     .map_err(|e| e.into_adapter_error())?;
+    if let Some(limiter) = ctx.limiter {
+        let was_bootstrap = meta
+            .permit
+            .as_ref()
+            .is_some_and(AcquirePermit::is_bootstrap);
+        let cost = meta.cost.ok_or(AdapterError::Unsupported)?;
+        limiter
+            .apply_exchange_info(
+                ctx.account,
+                &info.rate_limits,
+                &meta.reported_limits,
+                was_bootstrap,
+                cost,
+                ctx.clock.now_ms(),
+            )
+            .map_err(|e| e.into_adapter_error())?;
+    }
+    drop(meta.permit);
     let entry = info
         .symbols
         .iter()
@@ -270,12 +287,11 @@ pub fn validate_with_rules(
 
 /// REST 重新确认盘口；`received_at` 取本地接收时间（bookTicker 无事件时间）。
 pub async fn fetch_book(
-    rest: &RestApi,
+    ctx: &TransportCtx<'_>,
     instrument: &InstrumentId,
-    clock: &Clock,
 ) -> Result<BookSnapshot, AdapterError> {
     let ticker: BookTickerResponse = call(
-        rest,
+        ctx,
         "/api/v3/ticker/bookTicker",
         Method::GET,
         params([("symbol", json!(symbol(instrument)))]),
@@ -293,18 +309,17 @@ pub async fn fetch_book(
         instrument: instrument.clone(),
         best_bid,
         best_ask,
-        received_at: grid_core::model::ids::TimestampMillis(clock.now_ms()),
+        received_at: grid_core::model::ids::TimestampMillis(ctx.clock.now_ms()),
     })
 }
 
 /// 契约 G12：静态规则 + 最近盘口的提示性预判；不替代交易所原生 maker-only。
 pub async fn validate_order(
-    rest: &RestApi,
+    ctx: &TransportCtx<'_>,
     draft: &exchange_api::OrderDraft,
-    clock: &Clock,
 ) -> Result<ValidationResult, AdapterError> {
-    let rules = instrument_rules(rest, &draft.instrument).await?;
+    let rules = instrument_rules(ctx, &draft.instrument).await?;
     // 盘口不可用不伪造新鲜时间，只做静态校验。
-    let book = fetch_book(rest, &draft.instrument, clock).await.ok();
+    let book = fetch_book(ctx, &draft.instrument).await.ok();
     Ok(validate_with_rules(&rules, draft, book.as_ref()))
 }

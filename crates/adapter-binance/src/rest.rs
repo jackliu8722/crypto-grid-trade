@@ -2,7 +2,6 @@
 
 use std::str::FromStr;
 
-use binance_sdk::spot::rest_api::RestApi;
 use exchange_api::{
     AdapterError, BalanceSnapshot, CancelObservation, FillPage, FillRecord, OrderFillQuery,
     OrderSnapshot, PreparedOrder, QueryObservation, RejectReason, SubmitObservation,
@@ -17,34 +16,28 @@ use http::Method;
 use rust_decimal::Decimal;
 use serde_json::json;
 
-use crate::config::Clock;
 use crate::error::ErrorClass;
 use crate::mapping::{client_order_id_valid, fee_asset, order_status, symbol};
 use crate::models::{AccountResponse, CommissionResponse, OrderResponse, TradeResponse};
 use crate::rules::fetch_book;
-use crate::transport::{call, decimal_string, params};
+use crate::transport::{TransportCtx, call, decimal_string, params};
 
 const NEW_ORDER_LIMIT_MAKER: &str = "LIMIT_MAKER";
 const MY_TRADES_LIMIT: usize = 1_000;
 
 /// 契约 G15：REST 重新确认盘口，`received_at` 为本地接收时间。
 pub async fn best_book(
-    rest: &RestApi,
+    ctx: &TransportCtx<'_>,
     instrument: &InstrumentId,
-    clock: &Clock,
 ) -> Result<BookSnapshot, AdapterError> {
-    fetch_book(rest, instrument, clock).await
+    fetch_book(ctx, instrument).await
 }
 
 /// 契约 G13：账户余额。
-pub async fn balances(
-    rest: &RestApi,
-    account: &AccountKey,
-) -> Result<Vec<BalanceSnapshot>, AdapterError> {
-    let response: AccountResponse = call(rest, "/api/v3/account", Method::GET, params([]), true)
+pub async fn balances(ctx: &TransportCtx<'_>) -> Result<Vec<BalanceSnapshot>, AdapterError> {
+    let response: AccountResponse = call(ctx, "/api/v3/account", Method::GET, params([]), true)
         .await
         .map_err(|e| e.into_adapter_error())?;
-    let _ = account;
     let mut balances = Vec::with_capacity(response.balances.len());
     for raw in response.balances {
         let free = parse_quote(&raw.free)?;
@@ -61,12 +54,11 @@ pub async fn balances(
 /// 契约 G14：账户费率 → 保守 maker 费率（standard + tax）。
 /// 扣费资产按账户折扣与方向推断；仅用于估算，实际费用以成交明细为准。
 pub async fn estimate_fees(
-    rest: &RestApi,
+    ctx: &TransportCtx<'_>,
     draft: &exchange_api::OrderDraft,
-    clock: &Clock,
 ) -> Result<FeeEstimate, AdapterError> {
     let response: CommissionResponse = call(
-        rest,
+        ctx,
         "/api/v3/account/commission",
         Method::GET,
         params([("symbol", json!(symbol(&draft.instrument)))]),
@@ -99,19 +91,18 @@ pub async fn estimate_fees(
         side: draft.side,
         asset,
         conservative_rate: standard.saturating_add(tax),
-        valid_until: TimestampMillis(clock.now_ms().saturating_add(60_000)),
+        valid_until: TimestampMillis(ctx.clock.now_ms().saturating_add(60_000)),
     })
 }
 
 /// 契约 G2、G3、G4–G6：原生 maker-only 下单。
 pub async fn place_maker(
-    rest: &RestApi,
-    account: &AccountKey,
+    ctx: &TransportCtx<'_>,
     request: &PreparedOrder,
 ) -> Result<SubmitObservation, AdapterError> {
     if !client_order_id_valid(&request.client_order_id) || request.draft.qty.get() <= Decimal::ZERO
     {
-        // 已知不合法的 ID 或零数量在发送前明确拒绝。
+        // 已知不合法的 ID 或零数量在发送前明确拒绝，不消耗限频额度。
         return Ok(SubmitObservation::DefinitivelyRejected {
             reason: RejectReason::InvalidOrder,
         });
@@ -130,12 +121,12 @@ pub async fn place_maker(
         ("newClientOrderId", json!(request.client_order_id.clone())),
         ("newOrderRespType", json!("RESULT")),
     ]);
-    let response: OrderResponse = match call(rest, "/api/v3/order", Method::POST, query, true).await
+    let response: OrderResponse = match call(ctx, "/api/v3/order", Method::POST, query, true).await
     {
         Ok(response) => response,
         Err(class) => return submit_from_error(class, request),
     };
-    let snapshot = match snapshot_from_response(response, account, &draft.instrument) {
+    let snapshot = match snapshot_from_response(response, ctx.account, &draft.instrument) {
         Ok(snapshot)
             if snapshot.key.client_order_id == request.client_order_id
                 && snapshot.original_qty == draft.qty
@@ -180,12 +171,11 @@ fn submit_from_error(
 
 /// 官方 REST `GET /api/v3/openOrders`，显式限定标的，不扫描全账户。
 pub async fn open_orders(
-    rest: &RestApi,
-    account: &AccountKey,
+    ctx: &TransportCtx<'_>,
     instrument: &InstrumentId,
 ) -> Result<Vec<OrderSnapshot>, AdapterError> {
     let response: Vec<OrderResponse> = call(
-        rest,
+        ctx,
         "/api/v3/openOrders",
         Method::GET,
         params([("symbol", json!(symbol(instrument)))]),
@@ -196,7 +186,7 @@ pub async fn open_orders(
     response
         .into_iter()
         .map(|raw| {
-            let snapshot = snapshot_from_response(raw, account, instrument)?;
+            let snapshot = snapshot_from_response(raw, ctx.account, instrument)?;
             if snapshot.status.is_terminal() {
                 return Err(unavailable_facts());
             }
@@ -206,13 +196,15 @@ pub async fn open_orders(
 }
 
 /// 契约 G7、G8：按客户端 ID 查单。
-pub async fn query_order(rest: &RestApi, key: &OrderKey) -> Result<QueryObservation, AdapterError> {
+pub async fn query_order(
+    ctx: &TransportCtx<'_>,
+    key: &OrderKey,
+) -> Result<QueryObservation, AdapterError> {
     let query = params([
         ("symbol", json!(symbol(&key.instrument))),
         ("origClientOrderId", json!(key.client_order_id.clone())),
     ]);
-    let response: OrderResponse = match call(rest, "/api/v3/order", Method::GET, query, true).await
-    {
+    let response: OrderResponse = match call(ctx, "/api/v3/order", Method::GET, query, true).await {
         Ok(response) => response,
         Err(ErrorClass::NotFound) => return Ok(QueryObservation::NotFound),
         Err(class) => return Err(class.into_adapter_error()),
@@ -224,7 +216,7 @@ pub async fn query_order(rest: &RestApi, key: &OrderKey) -> Result<QueryObservat
 
 /// 契约 G9：撤单，确认终结后才报 `Canceled`。
 pub async fn cancel_order(
-    rest: &RestApi,
+    ctx: &TransportCtx<'_>,
     key: &OrderKey,
 ) -> Result<CancelObservation, AdapterError> {
     let query = params([
@@ -232,7 +224,7 @@ pub async fn cancel_order(
         ("origClientOrderId", json!(key.client_order_id.clone())),
     ]);
     let mut response: OrderResponse =
-        match call(rest, "/api/v3/order", Method::DELETE, query, true).await {
+        match call(ctx, "/api/v3/order", Method::DELETE, query, true).await {
             Ok(response) => response,
             Err(ErrorClass::NotFound) => return Ok(CancelObservation::NotFound),
             Err(ErrorClass::OutcomeUnknown) => return Ok(CancelObservation::OutcomeUnknown),
@@ -257,14 +249,17 @@ pub async fn cancel_order(
 }
 
 /// 契约 G10、H1：已知订单成交明细与实际费用。
-pub async fn order_fills(rest: &RestApi, query: &OrderFillQuery) -> Result<FillPage, AdapterError> {
+pub async fn order_fills(
+    ctx: &TransportCtx<'_>,
+    query: &OrderFillQuery,
+) -> Result<FillPage, AdapterError> {
     // 未给游标必须从最早成交开始；省略 fromId 会只得到最近的一页。
     let from_id = parse_id(query.cursor.as_deref().unwrap_or("0"))?;
     let order_id = match query.key.exchange_order_id.as_deref() {
         Some(raw) => parse_id(raw)?,
         None => {
             // 只有原 client ID 时先查单；查不到或事实不匹配均不猜订单 ID。
-            let QueryObservation::Found(snapshot) = query_order(rest, &query.key).await? else {
+            let QueryObservation::Found(snapshot) = query_order(ctx, &query.key).await? else {
                 return Err(unavailable_facts());
             };
             parse_id(
@@ -282,10 +277,9 @@ pub async fn order_fills(rest: &RestApi, query: &OrderFillQuery) -> Result<FillP
         ("fromId", json!(from_id)),
         ("limit", json!(MY_TRADES_LIMIT)),
     ]);
-    let trades: Vec<TradeResponse> =
-        call(rest, "/api/v3/myTrades", Method::GET, query_params, true)
-            .await
-            .map_err(|class| class.into_adapter_error())?;
+    let trades: Vec<TradeResponse> = call(ctx, "/api/v3/myTrades", Method::GET, query_params, true)
+        .await
+        .map_err(|class| class.into_adapter_error())?;
     let page_len = trades.len();
     if page_len > MY_TRADES_LIMIT {
         return Err(unavailable_facts());
