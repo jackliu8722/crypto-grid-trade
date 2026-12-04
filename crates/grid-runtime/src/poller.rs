@@ -92,11 +92,15 @@ impl RestartBoundary {
     }
 }
 
-/// 只保存调度时间和本次启动边界；不持久化订单事实或候选意图。
+/// 同交易对规则内存缓存有效期（毫秒）：避免每 3 秒重复消耗 20 权重，同时按分钟刷新动态规则与限额。
+const RULES_CACHE_TTL_MS: u64 = 60_000;
+
+/// 只保存调度时间、短期规则缓存和本次启动边界；不持久化订单事实或候选意图。
 #[derive(Default)]
 pub struct Poller {
     next_due: BTreeMap<(String, String, String), TimestampMillis>,
     restart: BTreeMap<String, RestartBoundary>,
+    rules_cache: BTreeMap<InstrumentId, (InstrumentRules, TimestampMillis)>,
 }
 impl Poller {
     pub(crate) fn for_restart(account: &AccountState<PollingState>) -> Self {
@@ -190,7 +194,16 @@ impl Poller {
         }
         self.next_due.insert(key.clone(), next);
         let boundary = self.restart.entry(id.to_string()).or_default();
-        match collect_cycle(state, adapter, clock, config, boundary).await {
+        match collect_cycle(
+            state,
+            adapter,
+            clock,
+            config,
+            boundary,
+            &mut self.rules_cache,
+        )
+        .await
+        {
             Ok(cycle) => PairCycle::Planned(Box::new(cycle)),
             Err(error) => {
                 if let PollError::Adapter {
@@ -371,6 +384,7 @@ async fn collect_cycle(
     clock: &impl Fn() -> TimestampMillis,
     config: &PairPollingConfig,
     boundary: &mut RestartBoundary,
+    rules_cache: &mut BTreeMap<InstrumentId, (InstrumentRules, TimestampMillis)>,
 ) -> Result<ReadOnlyCycle, PollError> {
     let timeout = config.request_timeout_ms;
     let opens = request(
@@ -425,12 +439,22 @@ async fn collect_cycle(
             }
         }
     }
-    let rules = request(
-        QueryKind::Rules,
-        timeout,
-        adapter.instrument_rules(&state.instrument),
-    )
-    .await?;
+    let rules_now = clock();
+    let rules = if let Some((cached, fetched_at)) = rules_cache.get(&state.instrument)
+        && rules_now >= *fetched_at
+        && rules_now.0.saturating_sub(fetched_at.0) < RULES_CACHE_TTL_MS
+    {
+        cached.clone()
+    } else {
+        let fresh = request(
+            QueryKind::Rules,
+            timeout,
+            adapter.instrument_rules(&state.instrument),
+        )
+        .await?;
+        rules_cache.insert(state.instrument.clone(), (fresh.clone(), clock()));
+        fresh
+    };
     let book = request(
         QueryKind::Book,
         timeout,

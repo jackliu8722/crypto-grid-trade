@@ -989,3 +989,307 @@ fn readonly_query_local_deferred_aborts_cycle_and_retries_next_due() {
         assert_eq!(calls[0], Event::OpenOrders(s.instrument.clone()));
     });
 }
+
+#[test]
+fn explicit_stop_bypasses_long_place_retry_wait_and_proceeds_to_cancel_open_orders() {
+    run(async {
+        let dir = disk::TestDir::new("defer-stop-bypass-24h");
+        let s = domain::state();
+        let acc_key = s.account.clone();
+        let account = AccountState::new(
+            disk::identity(),
+            BTreeMap::from([("BTC-USDT".into(), s.clone())]),
+            100_000,
+        );
+        let file = StateFile::initialize(dir.path(), disk::identity(), &account).unwrap();
+        let mut rt = PollingRuntime::from_store(file).await.unwrap();
+        let configs = single_config(&s);
+
+        let adapter = ScriptAdapter::new();
+        adapter.set_rules(s.instrument.clone(), domain::rules());
+        adapter.push_open(Ok(vec![]));
+        adapter.push_book(s.instrument.clone(), Ok(book_at(&s, "945", "946", 100_000)));
+        // grid-1 被接受挂出，grid-2 因 ORDERS DAY 窗口延后 24 小时
+        let acc1 = acc_key.clone();
+        adapter.push_place(move |req| Ok(accept(acc1, req, "ex-1")));
+        adapter.push_place(|_| {
+            Err(AdapterError::LocalDeferred {
+                retry_after_ms: 86_400_000,
+            })
+        });
+
+        let r1 = rt
+            .run_once(&adapter, || TimestampMillis(100_000), &configs)
+            .await
+            .unwrap();
+        assert_eq!(
+            r1["BTC-USDT"],
+            PairExecution::Deferred {
+                retry_at: TimestampMillis(86_500_000),
+                receipts: vec![("grid-1".into(), PollingReceipt::PlaceAccepted)],
+            }
+        );
+        let _ = adapter.take_calls();
+
+        // 1 秒后显式停止；远早于 24 小时 retry_at，立即清理队列中的新单（0 HTTP）
+        rt.request_stop("BTC-USDT", TimestampMillis(101_000))
+            .await
+            .unwrap();
+        let r2 = rt
+            .run_once(&adapter, || TimestampMillis(101_000), &configs)
+            .await
+            .unwrap();
+        assert_eq!(
+            r2["BTC-USDT"],
+            PairExecution::Executed {
+                receipts: vec![(
+                    "grid-2".into(),
+                    PollingReceipt::PlaceRejected {
+                        reason: PlaceRejection::InvalidOrder,
+                    }
+                )],
+            }
+        );
+        assert!(adapter.take_calls().is_empty());
+        assert_eq!(
+            rt.strategy_status("BTC-USDT"),
+            Some(StrategyStatus::Stopping)
+        );
+
+        // 下一个普通轮询周期（103_000，仅 3 秒后而非 24 小时后）即可撤掉已挂出的 grid-1！
+        let open_g1 = rt.state().strategies["BTC-USDT"].orders[0].clone();
+        adapter.push_open(Ok(vec![OrderSnapshot {
+            original_qty: open_g1.qty,
+            side: open_g1.side,
+            price: open_g1.price.get(),
+            key: open_g1.key.clone(),
+            status: OrderStatus::Open,
+            filled_qty: "0".parse().unwrap(),
+            cumulative_quote: "0".parse().unwrap(),
+        }]));
+        adapter.push_book(s.instrument.clone(), Ok(book_at(&s, "945", "946", 103_000)));
+        let g1_key = open_g1.key.clone();
+        adapter.push_cancel(move |_| {
+            Ok(CancelObservation::Canceled {
+                key: g1_key,
+                final_filled_qty: "0".parse().unwrap(),
+            })
+        });
+        let r3 = rt
+            .run_once(&adapter, || TimestampMillis(103_000), &configs)
+            .await
+            .unwrap();
+        assert_eq!(
+            r3["BTC-USDT"],
+            PairExecution::Executed {
+                receipts: vec![(
+                    "grid-1".into(),
+                    PollingReceipt::CancelConfirmed {
+                        filled_qty: "0".parse().unwrap(),
+                    }
+                )],
+            }
+        );
+        assert!(
+            adapter
+                .take_calls()
+                .contains(&Event::Cancel("grid-1".into()))
+        );
+    });
+}
+
+#[test]
+fn stale_book_bypasses_long_place_retry_wait_without_blocking_until_retry_at() {
+    run(async {
+        let dir = disk::TestDir::new("defer-stale-bypass");
+        let s = domain::state();
+        let account = AccountState::new(
+            disk::identity(),
+            BTreeMap::from([("BTC-USDT".into(), s.clone())]),
+            100_000,
+        );
+        let file = StateFile::initialize(dir.path(), disk::identity(), &account).unwrap();
+        let mut rt = PollingRuntime::from_store(file).await.unwrap();
+        let configs = single_config(&s);
+
+        let adapter = ScriptAdapter::new();
+        adapter.set_rules(s.instrument.clone(), domain::rules());
+        adapter.push_open(Ok(vec![]));
+        adapter.push_book(s.instrument.clone(), Ok(book_at(&s, "945", "946", 100_000)));
+        // 被延后 60 秒（远大于 book_max_age_ms = 5_000）
+        adapter.push_place(|_| {
+            Err(AdapterError::LocalDeferred {
+                retry_after_ms: 60_000,
+            })
+        });
+
+        let r1 = rt
+            .run_once(&adapter, || TimestampMillis(100_000), &configs)
+            .await
+            .unwrap();
+        assert!(matches!(r1["BTC-USDT"], PairExecution::Deferred { .. }));
+        let _ = adapter.take_calls();
+
+        // 在 104_000（未过期）时，NotDue 提示的唤醒时间应是 stale_at (105_001) 而非 160_000
+        let r_mid = rt
+            .run_once(&adapter, || TimestampMillis(104_000), &configs)
+            .await
+            .unwrap();
+        assert_eq!(
+            r_mid["BTC-USDT"],
+            PairExecution::NotDue {
+                next_due: TimestampMillis(105_001),
+            }
+        );
+        assert!(adapter.take_calls().is_empty());
+
+        // 在 105_001 盘口刚过期（远早于 160_000）：立即绕过 retry_at 记 StaleBook（0 HTTP）并清空队列
+        let r2 = rt
+            .run_once(&adapter, || TimestampMillis(105_001), &configs)
+            .await
+            .unwrap();
+        assert_eq!(
+            r2["BTC-USDT"],
+            PairExecution::Executed {
+                receipts: vec![
+                    (
+                        "grid-1".into(),
+                        PollingReceipt::PlaceRejected {
+                            reason: PlaceRejection::StaleBook,
+                        }
+                    ),
+                    (
+                        "grid-2".into(),
+                        PollingReceipt::PlaceRejected {
+                            reason: PlaceRejection::StaleBook,
+                        }
+                    ),
+                ],
+            }
+        );
+        assert!(adapter.take_calls().is_empty());
+    });
+}
+
+#[test]
+fn stopped_strategy_skips_polling_queries_and_disk_writes() {
+    run(async {
+        let dir = disk::TestDir::new("stopped-skip-io");
+        let s = domain::state();
+        let account = AccountState::new(
+            disk::identity(),
+            BTreeMap::from([("BTC-USDT".into(), s.clone())]),
+            100_000,
+        );
+        let file = StateFile::initialize(dir.path(), disk::identity(), &account).unwrap();
+        let state_path = file.layout().state_path.clone();
+        let mut rt = PollingRuntime::from_store(file).await.unwrap();
+        let configs = single_config(&s);
+
+        rt.request_stop("BTC-USDT", TimestampMillis(100_500))
+            .await
+            .unwrap();
+        assert_eq!(
+            rt.strategy_status("BTC-USDT"),
+            Some(StrategyStatus::Stopped)
+        );
+        let bytes_before = std::fs::read(&state_path).unwrap();
+
+        // Adapter 队列全空；如果仍发请求或写盘会立刻失败或改变文件字节
+        let adapter = ScriptAdapter::new();
+        for t in [100_500, 105_000, 200_000] {
+            let r = rt
+                .run_once(&adapter, || TimestampMillis(t), &configs)
+                .await
+                .unwrap();
+            assert_eq!(r["BTC-USDT"], PairExecution::Executed { receipts: vec![] });
+        }
+        assert!(adapter.calls().is_empty());
+        assert_eq!(std::fs::read(&state_path).unwrap(), bytes_before);
+        assert_eq!(rt.state().last_saved_at, 100_500);
+    });
+}
+
+#[test]
+fn poller_caches_instrument_rules_within_ttl_and_refreshes_after_ttl() {
+    run(async {
+        let dir = disk::TestDir::new("rules-cache-ttl");
+        let s = domain::state();
+        let acc_key = s.account.clone();
+        let account = AccountState::new(
+            disk::identity(),
+            BTreeMap::from([("BTC-USDT".into(), s.clone())]),
+            100_000,
+        );
+        let file = StateFile::initialize(dir.path(), disk::identity(), &account).unwrap();
+        let mut rt = PollingRuntime::from_store(file).await.unwrap();
+        let configs = single_config(&s);
+
+        let adapter = ScriptAdapter::new();
+        adapter.set_rules(s.instrument.clone(), domain::rules());
+        // 第 1 轮（t=100_000）：首次必查 Rules
+        adapter.push_open(Ok(vec![]));
+        adapter.push_book(s.instrument.clone(), Ok(book_at(&s, "945", "946", 100_000)));
+        let a1 = acc_key.clone();
+        let a2 = acc_key.clone();
+        adapter.push_place(move |req| Ok(accept(a1, req, "ex-1")));
+        adapter.push_place(move |req| Ok(accept(a2, req, "ex-2")));
+        rt.run_once(&adapter, || TimestampMillis(100_000), &configs)
+            .await
+            .unwrap();
+        assert_eq!(
+            adapter
+                .take_calls()
+                .iter()
+                .filter(|e| matches!(e, Event::Rules(_)))
+                .count(),
+            1
+        );
+
+        let open_snapshots = |rt: &PollingRuntime| {
+            rt.state().strategies["BTC-USDT"]
+                .orders
+                .iter()
+                .map(|o| OrderSnapshot {
+                    original_qty: o.qty,
+                    side: o.side,
+                    price: o.price.get(),
+                    key: o.key.clone(),
+                    status: OrderStatus::Open,
+                    filled_qty: "0".parse().unwrap(),
+                    cumulative_quote: "0".parse().unwrap(),
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // 第 2 轮（t=103_000，在 60s TTL 内）：命中规则缓存，不查 Rules！
+        adapter.push_open(Ok(open_snapshots(&rt)));
+        adapter.push_book(s.instrument.clone(), Ok(book_at(&s, "945", "946", 103_000)));
+        rt.run_once(&adapter, || TimestampMillis(103_000), &configs)
+            .await
+            .unwrap();
+        assert_eq!(
+            adapter
+                .take_calls()
+                .iter()
+                .filter(|e| matches!(e, Event::Rules(_)))
+                .count(),
+            0
+        );
+
+        // 第 3 轮（t=160_000，已满 60s TTL）：自动刷新 Rules！
+        adapter.push_open(Ok(open_snapshots(&rt)));
+        adapter.push_book(s.instrument.clone(), Ok(book_at(&s, "945", "946", 160_000)));
+        rt.run_once(&adapter, || TimestampMillis(160_000), &configs)
+            .await
+            .unwrap();
+        assert_eq!(
+            adapter
+                .take_calls()
+                .iter()
+                .filter(|e| matches!(e, Event::Rules(_)))
+                .count(),
+            1
+        );
+    });
+}

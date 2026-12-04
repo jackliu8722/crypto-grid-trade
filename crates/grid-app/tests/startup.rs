@@ -146,13 +146,19 @@ fn missing_or_empty_credentials_are_static_errors_before_network_or_file_writes(
 
 #[tokio::test]
 async fn owned_adapters_use_each_account_endpoint_and_the_same_injected_clock() {
+    let exchange_info = || {
+        MockResponse::json(
+            200,
+            r#"{"rateLimits":[{"rateLimitType":"REQUEST_WEIGHT","interval":"MINUTE","intervalNum":1,"limit":6000},{"rateLimitType":"ORDERS","interval":"SECOND","intervalNum":10,"limit":100}],"symbols":[{"symbol":"BTCUSDT","status":"TRADING","baseAsset":"BTC","quoteAsset":"USDT","isSpotTradingAllowed":true,"permissions":[],"permissionSets":[["SPOT"]],"orderTypes":["LIMIT_MAKER"],"filters":[{"filterType":"PRICE_FILTER","minPrice":"0","maxPrice":"0","tickSize":"0.01"},{"filterType":"LOT_SIZE","minQty":"0.001","maxQty":"1000","stepSize":"0.001"},{"filterType":"NOTIONAL","minNotional":"1","maxNotional":"1000000"}]}]}"#,
+        )
+    };
     let response = || {
         MockResponse::json(
             200,
             r#"[{"symbol":"BTCUSDT","orderId":42,"clientOrderId":"startup-client","side":"BUY","price":"920","origQty":"0.1","executedQty":"0","cummulativeQuoteQty":"0","status":"NEW"}]"#,
         )
     };
-    let first = MockExchange::start(vec![response(), response()]);
+    let first = MockExchange::start(vec![exchange_info(), response(), response()]);
     let second = MockExchange::start(vec![response(), response()]);
     let input = two_accounts()
         .replacen("http://127.0.0.1:1", &first.base_url, 1)
@@ -169,7 +175,25 @@ async fn owned_adapters_use_each_account_endpoint_and_the_same_injected_clock() 
     assert!(first.requests().is_empty());
     assert!(second.requests().is_empty());
     assert_eq!(startup.adapters.len(), 2);
+    assert!(!startup.rate_limiter.is_initialized());
     let instrument = InstrumentId::new("BTC", "USDT", MarketKind::Spot);
+    // Shared rate limiter blocks ordinary calls before exchangeInfo bootstrap.
+    for account in &startup.config.accounts {
+        assert!(matches!(
+            startup.adapters[&account.key]
+                .open_orders(&instrument)
+                .await,
+            Err(exchange_api::AdapterError::LocalDeferred { .. })
+        ));
+    }
+    assert!(first.requests().is_empty());
+    assert!(second.requests().is_empty());
+    // One bootstrap on account 1 initializes the shared limiter for both accounts.
+    startup.adapters[&startup.config.accounts[0].key]
+        .instrument_rules(&instrument)
+        .await
+        .unwrap();
+    assert!(startup.rate_limiter.is_initialized());
     for timestamp in [123_456, 234_567] {
         now.store(timestamp, Ordering::Relaxed);
         for account in &startup.config.accounts {
@@ -181,8 +205,13 @@ async fn owned_adapters_use_each_account_endpoint_and_the_same_injected_clock() 
             assert_eq!(orders[0].key.account, account.key);
         }
     }
-    for server in [&first, &second] {
-        let requests = server.requests();
+    let first_open: Vec<_> = first
+        .requests()
+        .into_iter()
+        .filter(|r| r.target.starts_with("/api/v3/openOrders?"))
+        .collect();
+    let second_open = second.requests();
+    for requests in [&first_open, &second_open] {
         assert_eq!(requests.len(), 2);
         for (request, timestamp) in requests.iter().zip([123_456, 234_567]) {
             assert_eq!(request.method, "GET");

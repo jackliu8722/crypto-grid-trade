@@ -534,3 +534,109 @@ async fn owner_stop_unknown_targets_leave_disk_and_http_untouched() {
         "valid stop after unknown targets issued HTTP"
     );
 }
+
+#[tokio::test]
+async fn reopened_accounts_with_shared_rate_limiter_bootstrap_rules_before_first_poll() {
+    static NEXT: AtomicU64 = AtomicU64::new(1000);
+    let root_path = std::env::temp_dir().join(format!(
+        "grid-app-reopen-limiter-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let venue_a = Venue::new();
+    let venue_b = Venue::new();
+    venue_a.symbol("BTCUSDT", "BTC");
+    venue_b.symbol("ETHUSDT", "ETH");
+
+    let base = common::VALID
+        .replace(
+            "data_dir = \".\"",
+            &format!("data_dir = '{}'", root_path.display()),
+        )
+        .replace("lower_price = \"100\"", "lower_price = \"900\"")
+        .replace("upper_price = \"200\"", "upper_price = \"960\"")
+        .replace("grid_count = 10", "grid_count = 6")
+        .replace("grid_quote_amount = \"10\"", "grid_quote_amount = \"94\"")
+        .replace("strategy_budget = \"100\"", "strategy_budget = \"200\"")
+        .replace("http://127.0.0.1:1", &venue_a.http.base_url);
+    let second = common::VALID
+        .split_once("[[accounts]]")
+        .unwrap()
+        .1
+        .replace("primary", "secondary")
+        .replace("strategy_id = \"btc\"", "strategy_id = \"eth\"")
+        .replace("base_asset = \"BTC\"", "base_asset = \"ETH\"")
+        .replace(
+            "client_order_prefix = \"btc-\"",
+            "client_order_prefix = \"eth-\"",
+        )
+        .replace("lower_price = \"100\"", "lower_price = \"900\"")
+        .replace("upper_price = \"200\"", "upper_price = \"960\"")
+        .replace("grid_count = 10", "grid_count = 6")
+        .replace("grid_quote_amount = \"10\"", "grid_quote_amount = \"94\"")
+        .replace("strategy_budget = \"100\"", "strategy_budget = \"200\"")
+        .replace("http://127.0.0.1:1", &venue_b.http.base_url);
+    let toml = format!("{base}\n[[accounts]]{second}");
+
+    // First process: initialize both accounts cleanly and exit.
+    let s1 = grid_app::startup::prepare_startup(
+        &toml,
+        |_| Some("fictional-cred".into()),
+        Clock::fixed(100_000),
+    )
+    .unwrap();
+    let r1_path = root_path.clone();
+    let root1 = Arc::new(
+        tokio::task::spawn_blocking(move || StateRoot::create(r1_path))
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    let app1 = Application::from_startup(root1, &s1, || TimestampMillis(100_000))
+        .await
+        .unwrap();
+    assert!(s1.rate_limiter.is_initialized());
+    drop(app1);
+
+    // Second process (reopen existing accounts with a fresh uninitialized shared limiter):
+    let before_a = venue_a.requests().len();
+    let before_b = venue_b.requests().len();
+    let s2 = grid_app::startup::prepare_startup(
+        &toml,
+        |_| Some("fictional-cred".into()),
+        Clock::fixed(200_000),
+    )
+    .unwrap();
+    assert!(!s2.rate_limiter.is_initialized());
+    let r2_path = root_path.clone();
+    let root2 = Arc::new(
+        tokio::task::spawn_blocking(move || StateRoot::open(r2_path))
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    let mut app2 = Application::from_startup(root2, &s2, || TimestampMillis(200_000))
+        .await
+        .unwrap();
+    // Local preflight issued zero HTTP requests; limiter is still uninitialized until run_once.
+    assert_eq!(venue_a.requests().len(), before_a);
+    assert_eq!(venue_b.requests().len(), before_b);
+    assert!(!s2.rate_limiter.is_initialized());
+
+    // First run_once primes exchangeInfo once and both accounts complete polling & placing!
+    let reports = app2.run_once(|| TimestampMillis(200_000)).await;
+    assert!(s2.rate_limiter.is_initialized());
+    for (account, strategy) in [
+        (&s2.config.accounts[0].key, "btc"),
+        (&s2.config.accounts[1].key, "eth"),
+    ] {
+        let pairs = reports[account].result().as_ref().unwrap();
+        assert!(
+            matches!(&pairs[strategy], PairExecution::Executed { receipts } if receipts.len() == 2),
+            "unexpected report for {strategy}: {pairs:?}"
+        );
+    }
+    assert_eq!(venue_a.posts().len(), 2);
+    assert_eq!(venue_b.posts().len(), 2);
+    let _ = std::fs::remove_dir_all(&root_path);
+}

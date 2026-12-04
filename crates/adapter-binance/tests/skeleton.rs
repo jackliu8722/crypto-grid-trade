@@ -85,7 +85,24 @@ fn rest_only_configuration_does_not_require_websocket_urls() {
 
 #[test]
 fn rest_endpoint_must_use_http_and_account_must_be_explicit() {
-    assert!(config("ws://127.0.0.1:9000", "", "").validate().is_err());
+    for bad in [
+        "ws://127.0.0.1:9000",
+        "http://user:pass@127.0.0.1:9000",
+        "http://@127.0.0.1:9000",
+        "http://127.0.0.1:9000?k=v",
+        "http://127.0.0.1:9000#frag",
+        "http://127.0.0.1:9000 ",
+        "http://127.0.0.1:9000\n",
+        "http://127.0.0.1:",
+        "http://:9000",
+        "http://127.0.0.1:99999",
+    ] {
+        assert!(
+            config(bad, "", "").validate().is_err(),
+            "expected invalid endpoint: {bad}"
+        );
+    }
+    assert!(config("https://[::1]:9000", "", "").validate().is_ok());
     let mut cfg = config("http://127.0.0.1:9000", "", "");
     cfg.account.account_id.clear();
     assert!(cfg.validate().is_err());

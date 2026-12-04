@@ -253,7 +253,13 @@ impl State {
                     .map(Order::response)
                     .collect::<Vec<_>>()
             ),
-            ("GET", "/api/v3/exchangeInfo") => json!({"symbols":[{
+            ("GET", "/api/v3/exchangeInfo") => json!({
+                "rateLimits": [
+                    {"rateLimitType":"REQUEST_WEIGHT","interval":"MINUTE","intervalNum":1,"limit":6000},
+                    {"rateLimitType":"ORDERS","interval":"SECOND","intervalNum":10,"limit":100},
+                    {"rateLimitType":"RAW_REQUESTS","interval":"MINUTE","intervalNum":5,"limit":61000}
+                ],
+                "symbols":[{
                 "symbol":sym,"baseAsset":s.base,"quoteAsset":"USDT","status":"TRADING",
                 "isSpotTradingAllowed":true,"permissions":["SPOT"],"orderTypes":["LIMIT_MAKER"],
                 "filters":[{"filterType":"PRICE_FILTER","minPrice":"0","maxPrice":"0","tickSize":"0.01"},

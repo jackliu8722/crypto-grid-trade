@@ -90,10 +90,21 @@ impl BinanceConfig {
         if url.is_empty() {
             return Err(ConfigError::MissingEndpoint(name.to_owned()));
         }
+        if url.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+            || url.contains('?')
+            || url.contains('#')
+        {
+            return Err(ConfigError::Invalid("rest is not a valid HTTP URL".into()));
+        }
         let (scheme, rest) = url
             .split_once("://")
             .ok_or_else(|| ConfigError::Invalid("rest is not a valid URL".into()))?;
-        if !matches!(scheme, "http" | "https") || rest.split('/').next().unwrap_or("").is_empty() {
+        let authority = rest.split('/').next().unwrap_or("");
+        if !matches!(scheme, "http" | "https")
+            || authority.is_empty()
+            || authority.contains('@')
+            || !valid_host_port(authority)
+        {
             return Err(ConfigError::Invalid("rest is not a valid HTTP URL".into()));
         }
         if self.account.exchange_id.is_empty() || self.account.account_id.is_empty() {
@@ -105,5 +116,26 @@ impl BinanceConfig {
             ));
         }
         Ok(())
+    }
+}
+
+fn valid_host_port(authority: &str) -> bool {
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some((host, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if host.is_empty() {
+            return false;
+        }
+        if after.is_empty() {
+            return true;
+        }
+        return after
+            .strip_prefix(':')
+            .is_some_and(|port| !port.is_empty() && port.parse::<u16>().is_ok());
+    }
+    match authority.split_once(':') {
+        Some((host, port)) => !host.is_empty() && !port.is_empty() && port.parse::<u16>().is_ok(),
+        None => !authority.is_empty(),
     }
 }

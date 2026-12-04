@@ -334,6 +334,25 @@ A13 仅验证未知请求沿原 ID 反复查询、NotFound 不重发、后续 Fo
 
 限制与未验证边界：此最小切片不实现跨轮只读查询续传，若单轮只读查询总成本持续超过窗口可用量将无法完成该轮；SDK 在响应体截断时可能丢失 `Retry-After` 的既有边界未改变；全部网络验证仅使用本地模拟 HTTP 与虚构凭证，未连接真实账户/Testnet、未接线定时循环或 `grid run` CLI，不代表 Task 4 或 A01–A23 整体完成。
 
+## 阶段 3 审查修复：延后队列短路、共享限频引导与空转优化（2026-12-04）
+
+基于 `953c2cb`，一次性修复阶段 3 审查发现的四项问题：
+
+1. **延后 `Place` 停止与盘口过期短路（`grid-runtime/src/executor.rs`）**：队头为 `Place` 且已 `stopped` 或原盘口超出 `book_max_age_ms` 时不再空等 `retry_at`（如 24h `ORDERS DAY` 窗口），立即本地拒绝并清空队列，避免阻塞已挂活动单撤单与轮询；未过期时 `NotDue { next_due }` 上限收敛到 `stale_at`。
+2. **共享限频接线与存量重启自动引导（`grid-app/src/{startup,application}.rs`）**：`prepare_startup` 默认为全部账户注入同一进程级 `SharedRateLimiter`；`Application::from_startup` / `with_rate_limiter` 保持存量账户预检零 HTTP，在首次 `run_once` 检测到未就绪时自动执行一次串行 `instrument_rules` 引导，消除存量重启与 `openOrders` 先行顺序的死锁。
+3. **已彻底停止策略跳过空转与规则 60s 缓存（`grid-runtime/src/{executor,poller}.rs`）**：`is_strategy_stopped_facts` 为真时直接跳过查询与写盘（0 HTTP、0 `fsync`）；空动作且状态无变化轮次跳过冗余 `fsync`；`Poller` 为同交易对规则增加 60s 内存缓存并到期自动刷新。
+4. **Adapter 端点校验纵深防御（`adapter-binance/src/config.rs`）**：`BinanceConfig::validate` 收紧为与 `grid-app::endpoint` 一致，拒绝空白/控制字符、userinfo (`@`)、query (`?`)、fragment (`#`) 与非法 host/port。
+
+| 实际命令 | 结果 |
+| --- | --- |
+| `cargo test -p grid-runtime --locked` | 退出码 0（含 `polling_defer` 新增 4 项，共 12 passed） |
+| `cargo test --workspace --locked` | 退出码 0；663 passed / 0 failed / 0 ignored |
+| `cargo fmt --all -- --check` | 退出码 0 |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | 退出码 0 |
+| `cargo build --workspace --locked` | 退出码 0 |
+| `cargo +1.89.0 check --workspace --all-targets --locked` | 退出码 0 |
+| `git diff --check` | 无空白诊断 |
+
 ---
 
 ## 旧版历史记录（2026-12-02）

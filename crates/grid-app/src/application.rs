@@ -2,7 +2,9 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
+use adapter_binance::rate_limit::SharedRateLimiter;
 use exchange_api::ExchangeAdapter;
 use grid_core::model::ids::{AccountKey, TimestampMillis};
 use grid_core::polling::PollingState;
@@ -11,6 +13,7 @@ use grid_store::state_file::{AccountState, StateRoot};
 
 use crate::PreparedConfig;
 use crate::bootstrap::{BootstrapError, BootstrappedAccount, bootstrap_accounts};
+use crate::startup::Startup;
 
 /// Static categories only: runtime errors may contain private strings or local paths.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,6 +78,7 @@ struct OwnedAccount {
 
 pub struct Application {
     accounts: BTreeMap<AccountKey, OwnedAccount>,
+    rate_limiter: Option<Arc<SharedRateLimiter>>,
     // Retain the root even when every new strategy is disabled and has no runtime.
     _root: Arc<StateRoot>,
 }
@@ -86,6 +90,44 @@ impl Application {
         root: Arc<StateRoot>,
         config: &PreparedConfig,
         adapters: BTreeMap<AccountKey, Arc<dyn ExchangeAdapter>>,
+        clock: impl Fn() -> TimestampMillis,
+    ) -> Result<Self, BootstrapError> {
+        Self::build(root, config, adapters, None, clock).await
+    }
+
+    /// Construct the owner from a prepared startup bundle, sharing its in-memory rate limiter.
+    /// Existing-account restarts keep local preflight zero-HTTP; `run_once` serially primes
+    /// exchange rate limits before the first poll if no account needed fresh initialization.
+    pub async fn from_startup(
+        root: Arc<StateRoot>,
+        startup: &Startup,
+        clock: impl Fn() -> TimestampMillis,
+    ) -> Result<Self, BootstrapError> {
+        Self::with_rate_limiter(
+            root,
+            &startup.config,
+            startup.adapters.clone(),
+            startup.rate_limiter.clone(),
+            clock,
+        )
+        .await
+    }
+
+    pub async fn with_rate_limiter(
+        root: Arc<StateRoot>,
+        config: &PreparedConfig,
+        adapters: BTreeMap<AccountKey, Arc<dyn ExchangeAdapter>>,
+        rate_limiter: Arc<SharedRateLimiter>,
+        clock: impl Fn() -> TimestampMillis,
+    ) -> Result<Self, BootstrapError> {
+        Self::build(root, config, adapters, Some(rate_limiter), clock).await
+    }
+
+    async fn build(
+        root: Arc<StateRoot>,
+        config: &PreparedConfig,
+        adapters: BTreeMap<AccountKey, Arc<dyn ExchangeAdapter>>,
+        rate_limiter: Option<Arc<SharedRateLimiter>>,
         clock: impl Fn() -> TimestampMillis,
     ) -> Result<Self, BootstrapError> {
         let borrowed = adapters
@@ -102,6 +144,7 @@ impl Application {
             .collect();
         Ok(Self {
             accounts,
+            rate_limiter,
             _root: root,
         })
     }
@@ -153,6 +196,7 @@ impl Application {
         &mut self,
         clock: impl Fn() -> TimestampMillis,
     ) -> BTreeMap<AccountKey, AccountRunReport> {
+        self.prime_rate_limits().await;
         let mut reports = BTreeMap::new();
         for (key, account) in &mut self.accounts {
             if let Some(boot) = &mut account.boot {
@@ -165,6 +209,37 @@ impl Application {
             }
         }
         reports
+    }
+
+    /// Reopened accounts skip `exchangeInfo` during local preflight; serially load rules
+    /// once before the first poll so `openOrders` is never permanently blocked by an
+    /// uninitialized shared rate limiter. Failures are ignored here and retried next pass.
+    async fn prime_rate_limits(&self) {
+        let Some(limiter) = &self.rate_limiter else {
+            return;
+        };
+        if limiter.is_initialized() {
+            return;
+        }
+        let target = self.accounts.values().find_map(|account| {
+            let boot = account.boot.as_ref()?;
+            let config = boot.configs.iter().find_map(|(id, config)| {
+                (boot.runtime.strategy_status(id) != Some(StrategyStatus::Stopped))
+                    .then_some(config)
+            })?;
+            Some((
+                account.adapter.as_ref(),
+                &config.instrument,
+                config.request_timeout_ms,
+            ))
+        });
+        if let Some((adapter, instrument, timeout_ms)) = target {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(timeout_ms),
+                adapter.instrument_rules(instrument),
+            )
+            .await;
+        }
     }
 }
 impl fmt::Debug for Application {

@@ -4,6 +4,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use adapter_binance::config::{Clock, Credentials};
+use adapter_binance::rate_limit::SharedRateLimiter;
 use exchange_api::ExchangeAdapter;
 use grid_core::model::ids::AccountKey;
 
@@ -12,6 +13,7 @@ use crate::{ConfigError, PreparedConfig, prepare_config};
 pub struct Startup {
     pub config: PreparedConfig,
     pub adapters: BTreeMap<AccountKey, Arc<dyn ExchangeAdapter>>,
+    pub rate_limiter: Arc<SharedRateLimiter>,
 }
 
 impl fmt::Debug for Startup {
@@ -22,6 +24,7 @@ impl fmt::Debug for Startup {
 
 /// Validate every local field before resolving credentials. Each distinct reference
 /// is read at most once; all credentials must exist before any adapter is constructed.
+/// Every constructed adapter shares one in-memory rate limiter (IP shared, ORDERS per account).
 /// This boundary performs no network requests, state-root acquisition or file writes.
 pub fn prepare_startup(
     input: &str,
@@ -43,10 +46,11 @@ pub fn prepare_startup(
             }
         }
     }
+    let rate_limiter = SharedRateLimiter::new();
     let mut adapters = BTreeMap::new();
     for account in &config.accounts {
         let adapter: Arc<dyn ExchangeAdapter> = Arc::new(
-            account.binance_adapter(
+            account.binance_adapter_with_limiter(
                 Credentials {
                     api_key: credentials
                         .get(&account.api_key_env)
@@ -58,9 +62,14 @@ pub fn prepare_startup(
                         .clone(),
                 },
                 clock.clone(),
+                rate_limiter.clone(),
             )?,
         );
         adapters.insert(account.key.clone(), adapter);
     }
-    Ok(Startup { config, adapters })
+    Ok(Startup {
+        config,
+        adapters,
+        rate_limiter,
+    })
 }
