@@ -270,8 +270,7 @@ async fn polling_http_buy_fee_partial_reprices_and_single_original_grid_rebuy() 
             .cancel_pending
     );
     assert_budget(&rt, "94");
-    drop(rt); // normal run_once also handles a pending cancel after reopening
-    let mut rt = f.reopen().await;
+    // Continue this process: reopened legacy sells require manual handling.
     f.cycle(&mut rt, 166_000).await.unwrap();
     let sell2 = last_sell(&rt);
     assert_ne!(sell2, sell1);
@@ -341,7 +340,7 @@ async fn quote_and_bnb_buy_fees_keep_full_base_and_persist_original_asset_amount
 }
 
 #[tokio::test]
-async fn all_1005_trades_reach_runtime_and_disk_and_missing_fee_blocks_successor_until_requery() {
+async fn all_1005_trades_reach_disk_and_restarted_missing_fee_keeps_old_sell_manual() {
     let (f, mut rt) = Fixture::new(1, "944.7", "944.7", &["BTC"]).await;
     f.cycle(&mut rt, 100_000).await.unwrap();
     assert_eq!(
@@ -380,7 +379,9 @@ async fn all_1005_trades_reach_runtime_and_disk_and_missing_fee_blocks_successor
     assert!(s.orders[0].facts_complete().unwrap());
     assert_eq!(s.orders[0].fills.len(), 1005);
     assert_eq!(s.batches[0].planned_sell, "0.994".parse().unwrap());
-    assert_eq!(f.venue.posts().len(), 2);
+    assert_eq!(f.venue.posts().len(), 1);
+    assert_eq!(s.cells[4].phase, GridPhase::AwaitingSell);
+    assert_budget(&rt, "944.7");
     assert_eq!(f.disk(), *rt.state());
 }
 
@@ -938,7 +939,7 @@ async fn receipt_save_failure_blocks_later_pair_requests_and_reopen_claims_origi
 }
 
 #[tokio::test]
-async fn failure_before_successor_save_requeries_complete_facts_then_creates_exactly_one_sell() {
+async fn failure_before_successor_save_requeries_facts_and_leaves_old_sell_for_manual_handling() {
     let (f, mut rt) = Fixture::new(1, "94", "94", &["BTC"]).await;
     f.cycle(&mut rt, 100_000).await.unwrap();
     assert_eq!(
@@ -965,17 +966,21 @@ async fn failure_before_successor_save_requeries_complete_facts_then_creates_exa
     std::fs::remove_dir(&f.temp_path).unwrap();
     let mut rt = f.reopen().await;
     f.cycle(&mut rt, 106_000).await.unwrap();
-    assert_eq!(f.venue.posts().len(), 2);
+    assert_eq!(f.venue.posts().len(), 1);
     assert_eq!(rt.state().strategies["BTC"].batches.len(), 1);
     assert_eq!(
-        rt.state().strategies["BTC"].orders.last().unwrap().qty,
+        rt.state().strategies["BTC"].batches[0].planned_sell,
         "0.098".parse().unwrap()
     );
     assert_budget(&rt, "94");
+    assert_eq!(
+        rt.state().strategies["BTC"].cells[4].phase,
+        GridPhase::AwaitingSell
+    );
     drop(rt);
     let mut rt = f.reopen().await;
     f.cycle(&mut rt, 109_000).await.unwrap();
-    assert_eq!(f.venue.posts().len(), 2);
+    assert_eq!(f.venue.posts().len(), 1);
     assert_eq!(f.disk(), *rt.state());
 }
 

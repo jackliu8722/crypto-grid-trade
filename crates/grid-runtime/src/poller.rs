@@ -12,8 +12,9 @@ use grid_core::model::market::InstrumentRules;
 use grid_core::model::order::OrderSide;
 use grid_core::model::state::OrderStatus;
 use grid_core::polling::{
-    CycleObservation, CyclePlan, ObservedOrder, PollingConfig, PollingOrder, PollingState,
-    plan_cycle, validate_polling_config, validate_polling_state,
+    CycleObservation, CyclePlan, GridPhase, ObservedOrder, PollingConfig, PollingOrder,
+    PollingState, PollingStatus, plan_cycle_with_manual_cells, validate_polling_config,
+    validate_polling_state,
 };
 use grid_store::state_file::{AccountState, STATE_SCHEMA_VERSION};
 
@@ -64,12 +65,71 @@ pub enum PairCycle {
     Failed(PollError),
 }
 
-/// 仅保存调度时间；订单事实和候选意图不在此隐式更新。
+/// 本次启动的人工处理边界；首次核实仍活动的旧买单继续正常闭环。
+#[derive(Default)]
+struct RestartBoundary {
+    manual_cells: BTreeSet<usize>,
+    unconfirmed_buys: BTreeMap<String, usize>,
+}
+
+impl RestartBoundary {
+    // 已验证快照的首次分类立即生效；后续分页/其它订单/盘口失败不回退。
+    // 只修改内存启动边界，订单事实仍须整轮成功后才可安装。
+    fn confirm(&mut self, observed: &ObservedOrder) {
+        if !observed.status.is_terminal()
+            && !matches!(
+                observed.status,
+                PollingStatus::Open | PollingStatus::PartiallyFilled
+            )
+        {
+            return;
+        }
+        if let Some(i) = self.unconfirmed_buys.remove(&observed.key.client_order_id)
+            && !observed.status.is_terminal()
+        {
+            self.manual_cells.remove(&i);
+        }
+    }
+}
+
+/// 只保存调度时间和本次启动边界；不持久化订单事实或候选意图。
 #[derive(Default)]
 pub struct Poller {
     next_due: BTreeMap<(String, String, String), TimestampMillis>,
+    restart: BTreeMap<String, RestartBoundary>,
 }
 impl Poller {
+    pub(crate) fn for_restart(account: &AccountState<PollingState>) -> Self {
+        let restart = account
+            .strategies
+            .iter()
+            .map(|(id, state)| {
+                let mut boundary = RestartBoundary::default();
+                for (i, cell) in state.cells.iter().enumerate() {
+                    if cell.phase == GridPhase::Idle {
+                        continue;
+                    }
+                    boundary.manual_cells.insert(i);
+                    if cell.phase == GridPhase::BuyOpen
+                        && let Some(order) = cell.buy_order_id.as_ref().and_then(|cid| {
+                            state.orders.iter().find(|o| &o.key.client_order_id == cid)
+                        })
+                        && !order.status.is_terminal()
+                    {
+                        boundary
+                            .unconfirmed_buys
+                            .insert(order.key.client_order_id.clone(), i);
+                    }
+                }
+                (id.clone(), boundary)
+            })
+            .collect();
+        Self {
+            restart,
+            ..Self::default()
+        }
+    }
+
     /// 顺序处理所有配置/已有策略；遗漏配置或状态明确报错。失败只影响当前交易对。
     /// 时钟必须与 Adapter 的 received_at 使用同一时间基准，且单调不回退。
     /// next_due 以本交易对查询开始时的显式时间加间隔计算；顺序请求耗时可能长于间隔，不在此 sleep。
@@ -129,7 +189,8 @@ impl Poller {
             return PairCycle::NotDue { next_due: *due };
         }
         self.next_due.insert(key, next);
-        match collect_cycle(state, adapter, clock, config).await {
+        let boundary = self.restart.entry(id.to_string()).or_default();
+        match collect_cycle(state, adapter, clock, config, boundary).await {
             Ok(cycle) => PairCycle::Planned(Box::new(cycle)),
             Err(error) => PairCycle::Failed(error),
         }
@@ -297,6 +358,7 @@ async fn collect_cycle(
     adapter: &dyn ExchangeAdapter,
     clock: &impl Fn() -> TimestampMillis,
     config: &PairPollingConfig,
+    boundary: &mut RestartBoundary,
 ) -> Result<ReadOnlyCycle, PollError> {
     let timeout = config.request_timeout_ms;
     let opens = request(
@@ -323,9 +385,8 @@ async fn collect_cycle(
             .iter()
             .find(|o| o.key.client_order_id == snapshot.key.client_order_id)
         {
-            if !local.key.matches(&snapshot.key) {
-                return Err(PollError::Ownership);
-            }
+            let observed = validate_order_snapshot(local, &snapshot)?;
+            boundary.confirm(&observed);
             owned.insert(snapshot.key.client_order_id.clone(), snapshot);
         } else if snapshot
             .key
@@ -340,11 +401,12 @@ async fn collect_cycle(
     let mut known_orders = vec![];
     for local in &state.orders {
         if let Some(snapshot) = owned.remove(&local.key.client_order_id) {
-            open_orders.push(collect_order(local, snapshot, adapter, timeout).await?);
+            open_orders.push(collect_order(local, snapshot, adapter, timeout, boundary).await?);
         } else if !local.status.is_terminal() || !local.facts_complete().map_err(PollError::Core)? {
             match request(QueryKind::Order, timeout, adapter.query_order(&local.key)).await? {
                 QueryObservation::Found(snapshot) => {
-                    known_orders.push(collect_order(local, *snapshot, adapter, timeout).await?);
+                    known_orders
+                        .push(collect_order(local, *snapshot, adapter, timeout, boundary).await?);
                 }
                 // 不证明拒绝、不释放占位、不重发；Task 4 另定可证明重试边界。
                 QueryObservation::NotFound => {}
@@ -396,8 +458,14 @@ async fn collect_cycle(
             order.cancel_pending = false;
         }
     }
-    let plan =
-        plan_cycle(&reconciled, &config.strategy, &rules, &observation).map_err(PollError::Core)?;
+    let plan = plan_cycle_with_manual_cells(
+        &reconciled,
+        &config.strategy,
+        &rules,
+        &observation,
+        &boundary.manual_cells,
+    )
+    .map_err(PollError::Core)?;
     Ok(ReadOnlyCycle {
         observation,
         rules,
@@ -405,11 +473,9 @@ async fn collect_cycle(
     })
 }
 
-async fn collect_order(
+fn validate_order_snapshot(
     local: &PollingOrder,
-    snapshot: OrderSnapshot,
-    adapter: &dyn ExchangeAdapter,
-    timeout: u64,
+    snapshot: &OrderSnapshot,
 ) -> Result<ObservedOrder, PollError> {
     if !local.key.matches(&snapshot.key) {
         return Err(PollError::Ownership);
@@ -433,12 +499,43 @@ async fn collect_order(
             "order conflicts with confirmed cancel execution",
         ));
     }
-    let mut observed = snapshot
+    if snapshot.filled_qty > local.qty
+        || (snapshot.status == OrderStatus::Filled && snapshot.filled_qty != local.qty)
+        || local.gross_qty().map_err(PollError::Core)? > snapshot.filled_qty
+        || local.actual_quote().map_err(PollError::Core)? > snapshot.cumulative_quote
+        || (local.final_qty.is_some()
+            && matches!(
+                snapshot.status,
+                OrderStatus::Filled
+                    | OrderStatus::Canceled
+                    | OrderStatus::Expired
+                    | OrderStatus::Rejected
+            )
+            && (local.final_qty != Some(snapshot.filled_qty)
+                || local.final_quote != Some(snapshot.cumulative_quote)))
+    {
+        return Err(PollError::InvalidObservation(
+            "order cumulative facts conflict with local order",
+        ));
+    }
+    let observed = snapshot
         .to_polling(&[])
         .map_err(|error| PollError::Adapter {
             kind: QueryKind::Order,
             error,
         })?;
+    Ok(observed)
+}
+
+async fn collect_order(
+    local: &PollingOrder,
+    snapshot: OrderSnapshot,
+    adapter: &dyn ExchangeAdapter,
+    timeout: u64,
+    boundary: &mut RestartBoundary,
+) -> Result<ObservedOrder, PollError> {
+    let mut observed = validate_order_snapshot(local, &snapshot)?;
+    boundary.confirm(&observed);
     if !observed.status.is_terminal() && snapshot.filled_qty.get().is_zero() {
         return Ok(observed);
     }

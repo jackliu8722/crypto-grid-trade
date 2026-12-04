@@ -66,10 +66,11 @@ impl PollingRuntime {
             .map_err(|_| ExecutionError::WorkerFailed)?
             .map_err(ExecutionError::Store)?;
         validate_account_state(&state).map_err(ExecutionError::InvalidState)?;
+        let poller = Poller::for_restart(&state);
         Ok(Self {
             store: Some(store),
             state,
-            poller: Poller::default(),
+            poller,
             blocked: false,
         })
     }
@@ -82,10 +83,11 @@ impl PollingRuntime {
         .map_err(|_| ExecutionError::WorkerFailed)?;
         let state = state.map_err(ExecutionError::Store)?;
         validate_account_state(&state).map_err(ExecutionError::InvalidState)?;
+        let poller = Poller::for_restart(&state);
         Ok(Self {
             store: Some(store),
             state,
-            poller: Poller::default(),
+            poller,
             blocked: false,
         })
     }

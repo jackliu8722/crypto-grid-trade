@@ -9,7 +9,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
-use exchange_api::{OrderSnapshot, QueryObservation, SubmitObservation};
+use exchange_api::{FillPage, FillRecord, OrderSnapshot, QueryObservation, SubmitObservation};
 use grid_core::model::ids::TimestampMillis;
 use grid_core::model::order::OrderSide;
 use grid_core::model::state::OrderStatus;
@@ -84,30 +84,66 @@ fn cancels(adapter: &MockAdapter) -> usize {
 }
 
 #[test]
-fn accepted_sell_waits_full_interval_from_confirmation_and_persists_time() {
+fn accepted_sell_waits_full_interval_from_actual_confirmation_in_current_process() {
     run(async {
         let dir = disk::TestDir::new("listing-accepted");
-        let mut state = state();
-        let old_sell = state
-            .orders
-            .iter_mut()
-            .find(|o| o.side == OrderSide::Sell)
-            .unwrap();
-        old_sell.status = PollingStatus::Rejected;
-        old_sell.final_qty = Some("0".parse().unwrap());
-        old_sell.final_quote = Some("0".parse().unwrap());
-        old_sell.details_complete = true;
+        let mut state = domain::initial().state;
+        for order in &mut state.orders {
+            order.status = PollingStatus::Open;
+            order.request_pending = false;
+        }
+        let mut cfg = configs();
+        cfg.get_mut("BTC-USDT").unwrap().strategy.strategy_budget = "200".parse().unwrap();
         let mut runtime = PollingRuntime::from_store(initialize(&dir, state.clone()))
             .await
             .unwrap();
         let adapter = MockAdapter::new();
         adapter.set_rules(domain::rules());
         opens(&adapter, &state, 100000, "970");
-        let now = Arc::new(AtomicU64::new(100000));
+        runtime
+            .run_once(&adapter, || TimestampMillis(100000), &cfg)
+            .await
+            .unwrap();
+        let buy = &state.orders[0];
+        let mut other = state.clone();
+        other.orders.remove(0);
+        opens(&adapter, &other, 103000, "970");
+        let quote = grid_core::polling::notional(buy.price, buy.qty).unwrap();
+        adapter.push_query(Ok(QueryObservation::Found(Box::new(OrderSnapshot {
+            original_qty: buy.qty,
+            side: buy.side,
+            price: buy.price.get(),
+            key: buy.key.clone(),
+            status: OrderStatus::Filled,
+            filled_qty: buy.qty,
+            cumulative_quote: quote,
+        }))));
+        adapter.push_fills(Ok(FillPage {
+            fills: vec![FillRecord {
+                fill_key: grid_core::model::ids::FillKey::new(
+                    buy.key.account.clone(),
+                    buy.key.instrument.clone(),
+                    &buy.key.client_order_id,
+                    "trade",
+                ),
+                qty: buy.qty,
+                quote,
+                fee: Some(grid_core::fees::ActualFee {
+                    asset: grid_core::fees::FeeAsset::Quote,
+                    amount: "0".parse().unwrap(),
+                    valuation: None,
+                    recovered: false,
+                }),
+                at: TimestampMillis(103000),
+            }],
+            next_cursor: None,
+            complete: true,
+        }));
+        let now = Arc::new(AtomicU64::new(103000));
         let accepted_at = now.clone();
-        let template = state.orders[0].key.clone();
+        let template = buy.key.clone();
         adapter.on_place(move |request, _| {
-            accepted_at.store(104000, Ordering::SeqCst);
+            accepted_at.store(107000, Ordering::SeqCst);
             let mut key = template.clone();
             key.client_order_id = request.client_order_id.clone();
             SubmitObservation::Accepted { key }
@@ -116,40 +152,46 @@ fn accepted_sell_waits_full_interval_from_confirmation_and_persists_time() {
             .run_once(
                 &adapter,
                 || TimestampMillis(now.load(Ordering::SeqCst)),
-                &configs(),
+                &cfg,
             )
             .await
             .unwrap();
-        drop(runtime);
-        let mut runtime = PollingRuntime::open(dir.path().into(), disk::identity())
-            .await
-            .unwrap();
         let accepted = runtime.state().strategies["BTC-USDT"].clone();
-        opens(&adapter, &accepted, 160000, "960");
+        let sell = accepted
+            .orders
+            .iter()
+            .find(|o| o.side == OrderSide::Sell)
+            .unwrap();
+        assert_eq!(sell.listed_at, TimestampMillis(107000));
+        opens(&adapter, &accepted, 163000, "960");
         runtime
-            .run_once(&adapter, || TimestampMillis(160000), &configs())
+            .run_once(&adapter, || TimestampMillis(163000), &cfg)
             .await
             .unwrap();
         assert_eq!(
             cancels(&adapter),
             0,
-            "sell has only been listed for 56 seconds"
+            "only 56 seconds elapsed since confirmation"
         );
-        assert_eq!(
-            accepted.orders.last().unwrap().listed_at,
-            TimestampMillis(104000)
-        );
-        opens(&adapter, &accepted, 164000, "960");
+        opens(&adapter, &accepted, 167000, "960");
         runtime
-            .run_once(&adapter, || TimestampMillis(164000), &configs())
+            .run_once(&adapter, || TimestampMillis(167000), &cfg)
             .await
             .unwrap();
         assert_eq!(cancels(&adapter), 1);
+        assert_eq!(
+            runtime.state().strategies["BTC-USDT"]
+                .orders
+                .last()
+                .unwrap()
+                .listed_at,
+            TimestampMillis(107000)
+        );
     });
 }
 
 #[test]
-fn first_active_claim_starts_timer_once_without_changing_order_parameters() {
+fn first_active_old_sell_claim_records_time_without_automatic_repricing() {
     run(async {
         for status in [PollingStatus::Prepared, PollingStatus::Unknown] {
             let dir = disk::TestDir::new("listing-claimed");
@@ -207,7 +249,7 @@ fn first_active_claim_starts_timer_once_without_changing_order_parameters() {
                     .unwrap();
                 assert_eq!(sell.listed_at, TimestampMillis(200000));
                 assert_eq!((sell.price, sell.qty), (original.price, original.qty));
-                assert_eq!(cancels(&adapter), usize::from(now == 260000));
+                assert_eq!(cancels(&adapter), 0);
             }
             assert!(!adapter.calls().iter().any(|c| matches!(c, Call::Place)));
             assert_eq!(

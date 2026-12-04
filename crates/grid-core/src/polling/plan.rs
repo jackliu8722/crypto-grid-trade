@@ -5,6 +5,7 @@ use crate::model::ids::{OrderKey, TimestampMillis};
 use crate::model::market::{BookSnapshot, InstrumentRules};
 use crate::model::order::OrderSide;
 use rust_decimal::Decimal;
+use std::collections::BTreeSet;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ObservedOrder {
@@ -47,6 +48,18 @@ pub fn plan_cycle(
     rules: &InstrumentRules,
     observation: &CycleObservation,
 ) -> Result<CyclePlan, CoreError> {
+    plan_cycle_with_manual_cells(state, config, rules, observation, &BTreeSet::new())
+}
+
+/// 人工处理的旧格只合并事实、保留成本，不自动撤改卖单或创建后继。
+/// 此集合由运行时的本次启动边界提供，不写入策略持久化状态。
+pub fn plan_cycle_with_manual_cells(
+    state: &PollingState,
+    config: &PollingConfig,
+    rules: &InstrumentRules,
+    observation: &CycleObservation,
+    manual_cells: &BTreeSet<usize>,
+) -> Result<CyclePlan, CoreError> {
     validate_polling_config(config)?;
     // 启动静态校验只适用于首次铺单，当前新单限制不能阻断旧单事实和停止撤单。
     if state.orders.is_empty() && !state.stopped {
@@ -78,11 +91,19 @@ pub fn plan_cycle(
         merge_observation(order, seen)?;
     }
     for i in 0..state.cells.len() {
-        reconcile_cell(&mut state, i, config, rules)?;
+        reconcile_cell(&mut state, i, config, rules, manual_cells.contains(&i))?;
     }
     let mut actions = vec![];
     // 撤旧永远只生成撤单动作，不在本轮假设旧单已经结束。
+    let manual_sell_ids: BTreeSet<_> = manual_cells
+        .iter()
+        .filter_map(|i| state.cells.get(*i).and_then(|c| c.batch_index))
+        .flat_map(|bi| state.batches[bi].sell_order_ids.iter().cloned())
+        .collect();
     for order in &mut state.orders {
+        if !state.stopped && manual_sell_ids.contains(&order.key.client_order_id) {
+            continue;
+        }
         if order.status.is_terminal() || order.request_pending || order.cancel_pending {
             continue;
         }
@@ -110,7 +131,7 @@ pub fn plan_cycle(
     }
     // 先规划全部有来源的卖单，再统一决定买单缺口。
     for i in 0..state.cells.len() {
-        if state.cells[i].phase != GridPhase::AwaitingSell {
+        if manual_cells.contains(&i) || state.cells[i].phase != GridPhase::AwaitingSell {
             continue;
         }
         let Some(bi) = state.cells[i].batch_index else {
@@ -149,7 +170,7 @@ pub fn plan_cycle(
     }
     // 返买独立于最低数量目标；失败时保留 AwaitingRebuy，不丢后继动作。
     for i in 0..state.cells.len() {
-        if state.cells[i].phase == GridPhase::AwaitingRebuy {
+        if !manual_cells.contains(&i) && state.cells[i].phase == GridPhase::AwaitingRebuy {
             try_buy(&mut state, i, config, rules, observation, &mut actions)?;
         }
     }
@@ -160,7 +181,8 @@ pub fn plan_cycle(
             if deficit == 0 {
                 break;
             }
-            if state.prices[i] < observation.book.best_bid
+            if !manual_cells.contains(&i)
+                && state.prices[i] < observation.book.best_bid
                 && try_buy(&mut state, i, config, rules, observation, &mut actions)?
             {
                 deficit -= 1;
@@ -181,7 +203,9 @@ pub fn plan_cycle(
                 if deficit == 0 {
                     break;
                 }
-                if try_buy(&mut state, i, config, rules, observation, &mut actions)? {
+                if !manual_cells.contains(&i)
+                    && try_buy(&mut state, i, config, rules, observation, &mut actions)?
+                {
                     deficit -= 1;
                 }
             }
@@ -241,6 +265,7 @@ fn reconcile_cell(
     i: usize,
     config: &PollingConfig,
     rules: &InstrumentRules,
+    manual: bool,
 ) -> Result<(), CoreError> {
     if state.cells[i].phase == GridPhase::BuyOpen {
         let cid = state.cells[i]
@@ -307,7 +332,7 @@ fn reconcile_cell(
             ));
         }
         state.batches[bi].sold_qty = sold;
-        if all_terminal {
+        if all_terminal && !manual {
             for cid in &state.batches[bi].sell_order_ids {
                 if let Some(order) = state
                     .orders
