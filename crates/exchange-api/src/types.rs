@@ -57,7 +57,13 @@ impl Capabilities {
 pub enum AdapterError {
     MakerWouldTake,
     InsufficientFunds,
-    RateLimited { retry_after_ms: u64 },
+    RateLimited {
+        retry_after_ms: u64,
+    },
+    /// 仅发送前在本地限频准入时产生：保证未发起任何网络请求，可按原意图延后重发。
+    LocalDeferred {
+        retry_after_ms: u64,
+    },
     InvalidOrder(String),
     Unauthorized,
     Unavailable(String),

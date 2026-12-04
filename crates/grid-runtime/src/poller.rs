@@ -188,11 +188,23 @@ impl Poller {
         if let Some(due) = self.next_due.get(&key).filter(|due| **due > now) {
             return PairCycle::NotDue { next_due: *due };
         }
-        self.next_due.insert(key, next);
+        self.next_due.insert(key.clone(), next);
         let boundary = self.restart.entry(id.to_string()).or_default();
         match collect_cycle(state, adapter, clock, config, boundary).await {
             Ok(cycle) => PairCycle::Planned(Box::new(cycle)),
-            Err(error) => PairCycle::Failed(error),
+            Err(error) => {
+                if let PollError::Adapter {
+                    error: AdapterError::LocalDeferred { retry_after_ms },
+                    ..
+                } = &error
+                {
+                    let retry_at = TimestampMillis(clock().0.saturating_add(*retry_after_ms));
+                    if retry_at > next {
+                        self.next_due.insert(key, retry_at);
+                    }
+                }
+                PairCycle::Failed(error)
+            }
         }
     }
 }

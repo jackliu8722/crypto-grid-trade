@@ -1,6 +1,6 @@
 //! 新版单账户串行执行：持久化整轮意图 → 逐笔请求 → 每笔持久化回执。
 //! 磁盘工作在 blocking pool 执行；取消本 future 或任何保存失败后须重开核实。
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -10,6 +10,7 @@ use exchange_api::{
 };
 use grid_core::model::amount::{BaseQty, QuoteAmount};
 use grid_core::model::ids::{AttemptId, TimestampMillis};
+use grid_core::model::market::{BookSnapshot, InstrumentRules};
 use grid_core::model::order::OrderSide;
 use grid_core::polling::{
     PlaceRejection, PollingAction, PollingOrder, PollingReceipt, PollingState, PollingStatus,
@@ -42,6 +43,18 @@ pub enum PairExecution {
     Executed {
         receipts: Vec<(String, PollingReceipt)>,
     },
+    /// 仅发送前本地限频延后产生：已保存的剩余动作留在内存队列，不记未知或拒单。
+    Deferred {
+        retry_at: TimestampMillis,
+        receipts: Vec<(String, PollingReceipt)>,
+    },
+}
+
+struct DeferredPair {
+    retry_at: TimestampMillis,
+    book: BookSnapshot,
+    rules: InstrumentRules,
+    actions: VecDeque<PollingAction>,
 }
 
 /// 停止标记与已保存的订单事实共同决定进度，不另存一份可能失配的生命周期。
@@ -57,6 +70,7 @@ pub struct PollingRuntime {
     store: Option<StateFile>,
     state: AccountState<PollingState>,
     poller: Poller,
+    deferred: BTreeMap<String, DeferredPair>,
     blocked: bool,
 }
 impl PollingRuntime {
@@ -71,6 +85,7 @@ impl PollingRuntime {
             store: Some(store),
             state,
             poller,
+            deferred: BTreeMap::new(),
             blocked: false,
         })
     }
@@ -88,6 +103,7 @@ impl PollingRuntime {
             store: Some(store),
             state,
             poller,
+            deferred: BTreeMap::new(),
             blocked: false,
         })
     }
@@ -100,6 +116,7 @@ impl PollingRuntime {
         Some(if !state.stopped {
             StrategyStatus::Running
         } else if !self.blocked
+            && !self.deferred.contains_key(id)
             && state.orders.iter().all(|order| {
                 !order.request_pending
                     && !order.cancel_pending
@@ -177,18 +194,43 @@ impl PollingRuntime {
             .collect();
         let mut reports = BTreeMap::new();
         for id in ids {
-            let report = match self
-                .poller
-                .poll_pair(&self.state, &id, adapter, clock, configs)
-                .await
-            {
-                PairCycle::NotDue { next_due } => PairExecution::NotDue { next_due },
-                PairCycle::Failed(error) => PairExecution::QueryFailed(error),
-                PairCycle::Planned(cycle) => {
+            let report = if let Some(deferred) = self.deferred.get(&id) {
+                if clock() < deferred.retry_at {
+                    PairExecution::NotDue {
+                        next_due: deferred.retry_at,
+                    }
+                } else {
                     let Some(config) = configs.get(&id) else {
                         return Err(ExecutionError::ReopenRequired);
                     };
-                    self.execute(&id, *cycle, adapter, clock, config).await?
+                    let Some(deferred) = self.deferred.remove(&id) else {
+                        return Err(ExecutionError::ReopenRequired);
+                    };
+                    self.execute_actions(
+                        &id,
+                        deferred.book,
+                        deferred.rules,
+                        deferred.actions,
+                        adapter,
+                        clock,
+                        config,
+                    )
+                    .await?
+                }
+            } else {
+                match self
+                    .poller
+                    .poll_pair(&self.state, &id, adapter, clock, configs)
+                    .await
+                {
+                    PairCycle::NotDue { next_due } => PairExecution::NotDue { next_due },
+                    PairCycle::Failed(error) => PairExecution::QueryFailed(error),
+                    PairCycle::Planned(cycle) => {
+                        let Some(config) = configs.get(&id) else {
+                            return Err(ExecutionError::ReopenRequired);
+                        };
+                        self.execute(&id, *cycle, adapter, clock, config).await?
+                    }
                 }
             };
             reports.insert(id, report);
@@ -229,15 +271,38 @@ impl PollingRuntime {
             PollingAction::Place { order, .. } if order.side == OrderSide::Sell => 1,
             _ => 2,
         });
+        self.execute_actions(
+            id,
+            cycle.observation.book,
+            cycle.rules,
+            actions.into(),
+            adapter,
+            clock,
+            config,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_actions(
+        &mut self,
+        id: &str,
+        book: BookSnapshot,
+        rules: InstrumentRules,
+        mut actions: VecDeque<PollingAction>,
+        adapter: &dyn ExchangeAdapter,
+        clock: &impl Fn() -> TimestampMillis,
+        config: &PairPollingConfig,
+    ) -> Result<PairExecution, ExecutionError> {
         let mut receipts = vec![];
-        for action in actions {
-            let (key, receipt) = match action {
+        while let Some(action) = actions.pop_front() {
+            let (key, receipt) = match &action {
                 PollingAction::Place { order, .. } => {
                     let guard = place_guard(
-                        &order,
+                        order,
                         &self.state.strategies[id],
-                        &cycle.observation.book,
-                        &cycle.rules,
+                        &book,
+                        &rules,
                         clock(),
                         config,
                         adapter.capabilities().maker_only,
@@ -261,6 +326,21 @@ impl PollingRuntime {
                         )
                         .await;
                         match result {
+                            Ok(Err(AdapterError::LocalDeferred { retry_after_ms })) => {
+                                let retry_at =
+                                    TimestampMillis(clock().0.saturating_add(retry_after_ms));
+                                actions.push_front(action);
+                                self.deferred.insert(
+                                    id.into(),
+                                    DeferredPair {
+                                        retry_at,
+                                        book,
+                                        rules,
+                                        actions,
+                                    },
+                                );
+                                return Ok(PairExecution::Deferred { retry_at, receipts });
+                            }
                             Ok(Ok(SubmitObservation::Accepted { key }))
                                 if order.key.matches(&key) =>
                             {
@@ -294,19 +374,34 @@ impl PollingRuntime {
                             Ok(Err(AdapterError::Unsupported)) => PollingReceipt::PlaceRejected {
                                 reason: PlaceRejection::Unsupported,
                             },
-                            // 异常回执、超时和不可判定错误均不证明请求未被接受。
+                            // 异常回执、超时和不可判定错误（含真实发送后 429/418）均不证明请求未被接受，绝不入延后队列。
                             _ => PollingReceipt::PlaceUnknown,
                         }
                     };
-                    (order.key, receipt)
+                    (order.key.clone(), receipt)
                 }
                 PollingAction::Cancel { key } => {
                     let result = tokio::time::timeout(
                         Duration::from_millis(config.request_timeout_ms),
-                        adapter.cancel_order(&key),
+                        adapter.cancel_order(key),
                     )
                     .await;
                     let receipt = match result {
+                        Ok(Err(AdapterError::LocalDeferred { retry_after_ms })) => {
+                            let retry_at =
+                                TimestampMillis(clock().0.saturating_add(retry_after_ms));
+                            actions.push_front(action);
+                            self.deferred.insert(
+                                id.into(),
+                                DeferredPair {
+                                    retry_at,
+                                    book,
+                                    rules,
+                                    actions,
+                                },
+                            );
+                            return Ok(PairExecution::Deferred { retry_at, receipts });
+                        }
                         Ok(Ok(CancelObservation::Canceled {
                             key: observed,
                             final_filled_qty,
@@ -323,7 +418,7 @@ impl PollingRuntime {
                         }
                         _ => PollingReceipt::CancelUnknown,
                     };
-                    (key, receipt)
+                    (key.clone(), receipt)
                 }
             };
             let Some(order) = self.state.strategies.get_mut(id).and_then(|s| {
