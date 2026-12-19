@@ -157,6 +157,25 @@ impl Application {
             .map(|boot| boot.runtime.state())
     }
 
+    pub fn has_blocked_account(&self) -> bool {
+        self.accounts.values().any(|account| {
+            account
+                .boot
+                .as_ref()
+                .is_some_and(|b| b.runtime.is_blocked())
+        })
+    }
+
+    pub fn next_due_at(&self) -> Option<TimestampMillis> {
+        self.accounts
+            .values()
+            .filter_map(|account| {
+                let boot = account.boot.as_ref()?;
+                boot.runtime.next_due_at(&boot.configs)
+            })
+            .min()
+    }
+
     /// Inspect the existing runtime status without IO or a separate lifecycle.
     pub fn strategy_status(&self, key: &AccountKey, id: &str) -> Option<StrategyStatus> {
         self.accounts

@@ -353,6 +353,26 @@ A13 仅验证未知请求沿原 ID 反复查询、NotFound 不重发、后续 Fo
 | `cargo +1.89.0 check --workspace --all-targets --locked` | 退出码 0 |
 | `git diff --check` | 无空白诊断 |
 
+## Task 4 定时轮询循环与 `grid run` CLI（2026-12-20）
+
+基于 `cb2d739`，完成 Task 4 定时循环、`grid run --config <file>` CLI 与真实环境变量凭证读取接线（不引入未定稿的跨进程控制通道或 `SIGINT`/`SIGTERM` 退出策略）：
+
+1. **调度观测下沉（`grid-runtime/src/{poller,executor}.rs`、`grid-app/src/application.rs`）**：`Poller::next_due_for`、`PollingRuntime::{is_blocked, next_due_at}` 与 `Application::{has_blocked_account, next_due_at}` 暴露跨账户最早活跃唤醒时间；复用 `deferred_wake_at` 使延后 `Place` 在 `retry_at`、更早的盘口过期点 `stale_at` 或显式停止时立即唤醒；已彻底 `Stopped` 策略与已阻断账户不参与唤醒。
+2. **纯内存定时循环与生产入口（`grid-app/src/{runner,lib,main}.rs`、`grid-app/Cargo.toml`）**：新增 `runner::{run_loop, run_configured, run_configured_with, LoopExit, RunError}`，按跨账户最早到期时间休眠、绝不忙轮询，也不在慢轮次后突发补跑；全停/全禁用返回 `LoopExit::Idle`（0 HTTP），全阻断返回 `RunError::AllAccountsBlocked`（退出码 1）；`grid run --config <file>` 使用 `tokio` `current_thread`（开启 `"net"` 以支持本地模拟/HTTP 客户端，不改动 `Cargo.lock`）、`Clock::system()` 与真实环境变量一次解析启动循环，所有错误与输出严格脱敏（不泄露凭证、环境变量名或路径）。
+
+| 实际命令 | 结果 |
+| --- | --- |
+| `cargo check -p grid-app --all-targets --locked` | 退出码 0（`tokio` 启用 `"net"` 后未改动 `Cargo.lock`） |
+| `cargo test -p grid-app --test runner --test cli --locked` | 退出码 0；14 passed / 0 failed（`runner` 6 项 + `cli` 8 项） |
+| `cargo test --workspace --locked` | 退出码 0；673 passed / 0 failed / 0 ignored |
+| `cargo fmt --all -- --check` | 退出码 0 |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | 退出码 0 |
+| `cargo build --workspace --locked` | 退出码 0 |
+| `cargo +1.89.0 check --workspace --all-targets --locked` | 退出码 0 |
+| `git diff --check` 与 `runner.rs` / `tests/runner.rs` `git diff --no-index --check /dev/null <file>` | 无空白诊断 |
+
+限制与未验证边界：所有定时循环与 CLI 网络测试均使用注入虚拟时钟、确定性 `sleep` 与本地 HTTP 模拟服务及虚构凭证；未连接真实 Binance 账户/Testnet，未实现跨进程 `strategy stop` 控制通道、`SIGINT`/`SIGTERM` 信号处理、`last_query_at` 记录与脱敏业务日志，不代表 Task 4 整体或 A01–A23 验收完成。
+
 ---
 
 ## 旧版历史记录（2026-12-02）

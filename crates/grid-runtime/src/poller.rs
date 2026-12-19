@@ -103,6 +103,19 @@ pub struct Poller {
     rules_cache: BTreeMap<InstrumentId, (InstrumentRules, TimestampMillis)>,
 }
 impl Poller {
+    pub(crate) fn next_due_for(
+        &self,
+        identity: &grid_store::state_file::AccountIdentity,
+        id: &str,
+    ) -> Option<TimestampMillis> {
+        let key = (
+            identity.exchange_id.clone(),
+            identity.account_id.clone(),
+            id.to_string(),
+        );
+        self.next_due.get(&key).copied()
+    }
+
     pub(crate) fn for_restart(account: &AccountState<PollingState>) -> Self {
         let restart = account
             .strategies

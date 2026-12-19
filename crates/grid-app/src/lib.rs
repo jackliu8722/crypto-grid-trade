@@ -1,6 +1,7 @@
 //! Local configuration preparation and explicit account startup.
 pub mod application;
 pub mod bootstrap;
+pub mod runner;
 pub mod startup;
 pub mod view;
 use std::collections::BTreeSet;

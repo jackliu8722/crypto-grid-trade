@@ -111,6 +111,59 @@ impl PollingRuntime {
         &self.state
     }
 
+    pub fn is_blocked(&self) -> bool {
+        self.blocked || self.store.is_none()
+    }
+
+    pub fn next_due_at(
+        &self,
+        configs: &BTreeMap<String, PairPollingConfig>,
+    ) -> Option<TimestampMillis> {
+        if self.is_blocked() {
+            return None;
+        }
+        self.state
+            .strategies
+            .keys()
+            .filter(|id| !self.is_strategy_stopped_facts(id))
+            .map(|id| {
+                if let Some(deferred) = self.deferred.get(id) {
+                    self.deferred_wake_at(id, deferred, configs)
+                } else {
+                    self.poller
+                        .next_due_for(&self.state.identity, id)
+                        .unwrap_or(TimestampMillis(0))
+                }
+            })
+            .min()
+    }
+
+    fn deferred_wake_at(
+        &self,
+        id: &str,
+        deferred: &DeferredPair,
+        configs: &BTreeMap<String, PairPollingConfig>,
+    ) -> TimestampMillis {
+        match (deferred.actions.front(), configs.get(id)) {
+            (Some(PollingAction::Place { .. }), Some(config)) => {
+                if self.state.strategies.get(id).is_some_and(|s| s.stopped) {
+                    TimestampMillis(0)
+                } else {
+                    let stale_at = TimestampMillis(
+                        deferred
+                            .book
+                            .received_at
+                            .0
+                            .saturating_add(config.book_max_age_ms)
+                            .saturating_add(1),
+                    );
+                    deferred.retry_at.min(stale_at)
+                }
+            }
+            _ => deferred.retry_at,
+        }
+    }
+
     fn is_strategy_stopped_facts(&self, id: &str) -> bool {
         self.state.strategies.get(id).is_some_and(|state| {
             state.stopped
@@ -203,25 +256,11 @@ impl PollingRuntime {
                 PairExecution::Executed { receipts: vec![] }
             } else if let Some(deferred) = self.deferred.get(&id) {
                 let now = clock();
-                let (bypass_wait, wake_at) = match (deferred.actions.front(), configs.get(&id)) {
-                    (Some(PollingAction::Place { .. }), Some(config)) => {
-                        let stopped = self.state.strategies.get(&id).is_some_and(|s| s.stopped);
-                        let stale = now < deferred.book.received_at
-                            || now.0.saturating_sub(deferred.book.received_at.0)
-                                > config.book_max_age_ms;
-                        let stale_at = TimestampMillis(
-                            deferred
-                                .book
-                                .received_at
-                                .0
-                                .saturating_add(config.book_max_age_ms)
-                                .saturating_add(1),
-                        );
-                        (stopped || stale, deferred.retry_at.min(stale_at))
-                    }
-                    _ => (false, deferred.retry_at),
-                };
-                if now < deferred.retry_at && !bypass_wait {
+                let wake_at = self.deferred_wake_at(&id, deferred, configs);
+                let clock_rollback_place =
+                    matches!(deferred.actions.front(), Some(PollingAction::Place { .. }))
+                        && now < deferred.book.received_at;
+                if now < wake_at && !clock_rollback_place {
                     PairExecution::NotDue { next_due: wake_at }
                 } else {
                     let Some(config) = configs.get(&id) else {
