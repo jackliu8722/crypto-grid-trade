@@ -157,6 +157,25 @@ impl Application {
             .map(|boot| boot.runtime.state())
     }
 
+    pub fn account_states(
+        &self,
+    ) -> impl Iterator<Item = (&AccountKey, Option<&AccountState<PollingState>>)> {
+        self.accounts
+            .iter()
+            .map(|(key, account)| (key, account.boot.as_ref().map(|boot| boot.runtime.state())))
+    }
+
+    pub fn find_strategy_account(&self, id: &str) -> Option<AccountKey> {
+        self.accounts.iter().find_map(|(key, account)| {
+            account
+                .boot
+                .as_ref()?
+                .runtime
+                .strategy_status(id)
+                .map(|_| key.clone())
+        })
+    }
+
     pub fn has_blocked_account(&self) -> bool {
         self.accounts.values().any(|account| {
             account
@@ -205,6 +224,19 @@ impl Application {
             .request_stop(id, at)
             .await
             .map_err(|error| ApplicationStopError::Runtime(AccountRunError::from(error)))
+    }
+
+    pub async fn request_stop_by_id(
+        &mut self,
+        id: &str,
+        at: TimestampMillis,
+    ) -> Result<StrategyStatus, ApplicationStopError> {
+        let key = self
+            .find_strategy_account(id)
+            .ok_or(ApplicationStopError::UnknownStrategy)?;
+        self.request_stop(&key, id, at).await?;
+        self.strategy_status(&key, id)
+            .ok_or(ApplicationStopError::UnknownStrategy)
     }
 
     /// Sequentially invoke the existing runtime once for each active account, in key

@@ -68,6 +68,20 @@ fn unknown_commands_and_missing_arguments_fail() {
         vec!["run", "--config", "grid.toml", "--unexpected"],
         vec!["status"],
         vec!["strategy", "stop"],
+        vec!["strategy", "stop", "--data-dir", "."],
+        vec!["strategy", "stop", "--id", "btc"],
+        vec!["strategy", "stop", "--data-dir", "", "--id", "btc"],
+        vec!["strategy", "stop", "--data-dir", ".", "--id", ""],
+        vec!["strategy", "stop", "--data-dir", ".", "--data-dir", "."],
+        vec![
+            "strategy",
+            "stop",
+            "--data-dir",
+            ".",
+            "--id",
+            "btc",
+            "--extra",
+        ],
         vec!["config", "check"],
         vec!["config", "check", "--config"],
         vec!["config", "check", "--config", "missing", "--unexpected"],
@@ -293,4 +307,200 @@ fn run_rejects_locked_state_root_without_leaking_paths_or_credentials() {
     assert!(!combined.contains("locked-root-sentinel"));
     assert!(!combined.contains("FICTIONAL_LOCK_KEY_SENTINEL"));
     assert!(!combined.contains("FICTIONAL_LOCK_SECRET_SENTINEL"));
+}
+
+#[cfg(unix)]
+struct ShortSockFixture(std::path::PathBuf);
+#[cfg(unix)]
+impl ShortSockFixture {
+    fn new(tag: &str, toml: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "gcli-{tag}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("grid.toml"), toml).unwrap();
+        Self(path)
+    }
+}
+#[cfg(unix)]
+impl Drop for ShortSockFixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(unix)]
+struct ChildGuard(Option<std::process::Child>);
+#[cfg(unix)]
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+#[cfg(unix)]
+fn wait_until(timeout_ms: u64, mut cond: impl FnMut() -> bool) -> bool {
+    let start = std::time::Instant::now();
+    while start.elapsed() < std::time::Duration::from_millis(timeout_ms) {
+        if cond() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    cond()
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_run_and_strategy_stop_cancels_orders_and_cleans_socket() {
+    use grid_app::control::CONTROL_SOCKET_FILE;
+    use std::process::Stdio;
+
+    let venue = Venue::new();
+    venue.symbol("BTCUSDT", "BTC");
+    let toml = format!(
+        "{}poll_interval_ms = 1500\n",
+        common::VALID
+            .replace("data_dir = \".\"", "data_dir = \"d\"")
+            .replace("http://127.0.0.1:1", &venue.http.base_url)
+            .replace("lower_price = \"100\"", "lower_price = \"900\"")
+            .replace("upper_price = \"200\"", "upper_price = \"960\"")
+            .replace("grid_count = 10", "grid_count = 6")
+            .replace("grid_quote_amount = \"10\"", "grid_quote_amount = \"94\"")
+            .replace("strategy_budget = \"100\"", "strategy_budget = \"200\"")
+    );
+    let fixture = ShortSockFixture::new("stop", &toml);
+    let data_dir = fixture.0.join("d");
+    let sock = data_dir.join(CONTROL_SOCKET_FILE);
+
+    let child = Command::new(env!("CARGO_BIN_EXE_grid"))
+        .args(["run", "--config", "grid.toml"])
+        .current_dir(&fixture.0)
+        .env("GRID_TEST_KEY", "FICTIONAL_PROCESS_KEY_SENTINEL")
+        .env("GRID_TEST_SECRET", "FICTIONAL_PROCESS_SECRET_SENTINEL")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut guard = ChildGuard(Some(child));
+
+    assert!(wait_until(5_000, || sock.exists() && venue.posts().len() == 2));
+
+    let stop_out = Command::new(env!("CARGO_BIN_EXE_grid"))
+        .args([
+            "strategy",
+            "stop",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--id",
+            "btc",
+        ])
+        .output()
+        .unwrap();
+    assert!(stop_out.status.success(), "{stop_out:?}");
+    let stop_stdout = String::from_utf8(stop_out.stdout).unwrap();
+    assert!(stop_stdout.contains("stopping"));
+
+    let run_out = guard.0.take().unwrap().wait_with_output().unwrap();
+    assert!(run_out.status.success(), "{run_out:?}");
+    let run_stdout = String::from_utf8(run_out.stdout).unwrap();
+    let run_stderr = String::from_utf8(run_out.stderr).unwrap();
+    assert!(run_stdout.contains("idle"));
+    assert!(!sock.exists());
+    assert_eq!(
+        venue
+            .requests()
+            .iter()
+            .filter(|r| r.method == "DELETE")
+            .count(),
+        2
+    );
+    for secret in [
+        "FICTIONAL_PROCESS_KEY_SENTINEL",
+        "FICTIONAL_PROCESS_SECRET_SENTINEL",
+    ] {
+        assert!(!run_stdout.contains(secret));
+        assert!(!run_stderr.contains(secret));
+        assert!(!stop_stdout.contains(secret));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_run_sigterm_exits_cleanly_preserving_open_orders_and_unstopped_state() {
+    use grid_app::control::CONTROL_SOCKET_FILE;
+    use std::process::Stdio;
+
+    let venue = Venue::new();
+    venue.symbol("BTCUSDT", "BTC");
+    let toml = format!(
+        "{}poll_interval_ms = 60000\n",
+        common::VALID
+            .replace("data_dir = \".\"", "data_dir = \"d\"")
+            .replace("http://127.0.0.1:1", &venue.http.base_url)
+            .replace("lower_price = \"100\"", "lower_price = \"900\"")
+            .replace("upper_price = \"200\"", "upper_price = \"960\"")
+            .replace("grid_count = 10", "grid_count = 6")
+            .replace("grid_quote_amount = \"10\"", "grid_quote_amount = \"94\"")
+            .replace("strategy_budget = \"100\"", "strategy_budget = \"200\"")
+    );
+    let fixture = ShortSockFixture::new("term", &toml);
+    let data_dir = fixture.0.join("d");
+    let sock = data_dir.join(CONTROL_SOCKET_FILE);
+
+    let child = Command::new(env!("CARGO_BIN_EXE_grid"))
+        .args(["run", "--config", "grid.toml"])
+        .current_dir(&fixture.0)
+        .env("GRID_TEST_KEY", "FICTIONAL_TERM_KEY_SENTINEL")
+        .env("GRID_TEST_SECRET", "FICTIONAL_TERM_SECRET_SENTINEL")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let mut guard = ChildGuard(Some(child));
+
+    // Wait for Pass 1 to finish placing orders and persisting state.json.
+    let state_file = data_dir.join("binance/primary/state.json");
+    assert!(wait_until(5_000, || {
+        sock.exists()
+            && venue.posts().len() == 2
+            && std::fs::read_to_string(&state_file).is_ok_and(|s| s.contains("\"status\":\"Open\""))
+    }));
+
+    let kill_status = Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(kill_status.success());
+
+    let run_out = guard.0.take().unwrap().wait_with_output().unwrap();
+    assert!(run_out.status.success(), "{run_out:?}");
+    let run_stdout = String::from_utf8(run_out.stdout).unwrap();
+    assert!(run_stdout.contains("signal"));
+    assert!(!sock.exists());
+    assert_eq!(
+        venue
+            .requests()
+            .iter()
+            .filter(|r| r.method == "DELETE")
+            .count(),
+        0
+    );
+
+    let status_out = Command::new(env!("CARGO_BIN_EXE_grid"))
+        .args(["status", "--data-dir", data_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(status_out.status.success(), "{status_out:?}");
+    let status_text = String::from_utf8(status_out.stdout).unwrap();
+    assert!(status_text.contains("stop_intent=false"));
+    assert!(status_text.contains("status=Open"));
+    assert!(!run_stdout.contains("FICTIONAL_TERM_KEY_SENTINEL"));
+    assert!(!run_stdout.contains("FICTIONAL_TERM_SECRET_SENTINEL"));
 }

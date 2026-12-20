@@ -214,6 +214,7 @@ impl PollingRuntime {
         self.blocked = true;
         self.save(candidate.clone()).await?;
         self.state = candidate;
+        self.poller.wake_now(&self.state.identity, id);
         self.blocked = false;
         Ok(())
     }

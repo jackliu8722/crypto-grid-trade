@@ -7,11 +7,14 @@ use std::time::Duration;
 
 use adapter_binance::config::Clock;
 use grid_core::model::ids::{AccountKey, TimestampMillis};
+use grid_runtime::executor::StrategyStatus;
 use grid_store::state_file::StateRoot;
+use tokio::sync::watch;
 
 use crate::ConfigError;
-use crate::application::{AccountRunReport, Application};
+use crate::application::{AccountRunError, AccountRunReport, Application, ApplicationStopError};
 use crate::bootstrap::BootstrapError;
+use crate::control::{ControlConnection, ControlServer, StopOutcome};
 use crate::startup::prepare_startup;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,6 +25,8 @@ pub enum LoopExit {
     AllAccountsBlocked,
     /// Caller stop predicate terminated the loop cleanly.
     StoppedByCaller,
+    /// Process termination signal (`SIGINT` / `SIGTERM`) stopped the loop cleanly.
+    SignalShutdown,
 }
 
 /// Static error categories only: never retain file paths, credentials or raw payloads.
@@ -29,6 +34,7 @@ pub enum LoopExit {
 pub enum RunError {
     Config(ConfigError),
     StateRoot,
+    ControlSocket,
     Bootstrap(BootstrapError),
     AllAccountsBlocked,
 }
@@ -38,6 +44,7 @@ impl fmt::Display for RunError {
         match self {
             Self::Config(error) => error.fmt(f),
             Self::StateRoot => f.write_str("cannot open or lock state root"),
+            Self::ControlSocket => f.write_str("cannot bind control socket"),
             Self::Bootstrap(error) => error.fmt(f),
             Self::AllAccountsBlocked => f.write_str("all active accounts require reopen"),
         }
@@ -50,7 +57,25 @@ impl std::error::Error for RunError {}
 pub async fn run_loop<F, Fut>(
     app: &mut Application,
     clock: impl Fn() -> TimestampMillis,
+    sleep: F,
+    should_stop: impl FnMut(&BTreeMap<AccountKey, AccountRunReport>) -> bool,
+) -> LoopExit
+where
+    F: FnMut(Duration) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    run_loop_controlled(app, clock, sleep, None, None, should_stop).await
+}
+
+/// Same polling loop as `run_loop`, wired with optional local control server and OS signal
+/// shutdown notification. Signals interrupt inter-poll sleep immediately and let any
+/// active `run_once` pass finish saving safely without triggering `ReopenRequired`.
+pub async fn run_loop_controlled<F, Fut>(
+    app: &mut Application,
+    clock: impl Fn() -> TimestampMillis,
     mut sleep: F,
+    control: Option<&ControlServer>,
+    mut shutdown: Option<watch::Receiver<bool>>,
     mut should_stop: impl FnMut(&BTreeMap<AccountKey, AccountRunReport>) -> bool,
 ) -> LoopExit
 where
@@ -58,6 +83,13 @@ where
     Fut: Future<Output = ()>,
 {
     loop {
+        if is_shutdown(&shutdown) {
+            return LoopExit::SignalShutdown;
+        }
+        drain_control(control, &shutdown, app, &clock).await;
+        if is_shutdown(&shutdown) {
+            return LoopExit::SignalShutdown;
+        }
         let Some(due) = app.next_due_at() else {
             return if app.has_blocked_account() {
                 LoopExit::AllAccountsBlocked
@@ -67,27 +99,75 @@ where
         };
         let now = clock();
         if due > now {
-            sleep(Duration::from_millis(due.0 - now.0)).await;
+            let sleep_fut = sleep(Duration::from_millis(due.0 - now.0));
+            enum WaitOutcome {
+                Elapsed,
+                Control(ControlConnection),
+                AcceptError,
+                Shutdown,
+            }
+            let outcome = tokio::select! {
+                biased;
+                _ = wait_shutdown(shutdown.as_mut()) => WaitOutcome::Shutdown,
+                accepted = accept_control(control) => match accepted {
+                    Ok(conn) => WaitOutcome::Control(conn),
+                    Err(()) => WaitOutcome::AcceptError,
+                },
+                _ = sleep_fut => WaitOutcome::Elapsed,
+            };
+            match outcome {
+                WaitOutcome::Shutdown => return LoopExit::SignalShutdown,
+                WaitOutcome::Control(conn) => {
+                    let _ = handle_control_connection(conn, app, &clock).await;
+                    continue;
+                }
+                WaitOutcome::AcceptError => {
+                    tokio::select! {
+                        biased;
+                        _ = wait_shutdown(shutdown.as_mut()) => return LoopExit::SignalShutdown,
+                        _ = tokio::time::sleep(Duration::from_millis(50)) => continue,
+                    }
+                }
+                WaitOutcome::Elapsed => {}
+            }
+        }
+        if is_shutdown(&shutdown) {
+            return LoopExit::SignalShutdown;
         }
         let reports = app.run_once(&clock).await;
+        if is_shutdown(&shutdown) {
+            return LoopExit::SignalShutdown;
+        }
         if should_stop(&reports) {
             return LoopExit::StoppedByCaller;
         }
     }
 }
 
-/// Prepare configuration and credentials once, acquire the shared state root,
-/// bootstrap accounts, and run the timed polling loop with `tokio::time::sleep`.
+/// Prepare configuration and credentials once, acquire the shared state root, bind
+/// `<data_dir>/control.sock`, bootstrap accounts, and run the timed polling loop with
+/// `tokio::time::sleep` and `SIGINT`/`SIGTERM` handling.
 pub async fn run_configured(
     input: &str,
     resolve_env: impl FnMut(&str) -> Option<String>,
     clock: Clock,
 ) -> Result<LoopExit, RunError> {
-    run_configured_with(input, resolve_env, clock, tokio::time::sleep, |_| false).await
+    let (shutdown, signal_task) = spawn_signal_watcher();
+    let result = run_configured_controlled(
+        input,
+        resolve_env,
+        clock,
+        tokio::time::sleep,
+        shutdown,
+        |_| false,
+    )
+    .await;
+    signal_task.abort();
+    result
 }
 
 /// Same startup and execution pipeline as `run_configured`, with injected sleep and stop
-/// predicate for deterministic testing.
+/// predicate for deterministic testing (without binding the control socket).
 pub async fn run_configured_with<F, Fut>(
     input: &str,
     resolve_env: impl FnMut(&str) -> Option<String>,
@@ -119,8 +199,154 @@ where
         should_stop,
     )
     .await;
+    drop(app);
     if exit == LoopExit::AllAccountsBlocked {
         return Err(RunError::AllAccountsBlocked);
     }
     Ok(exit)
+}
+
+/// Same startup and execution pipeline as `run_configured`, binding `<data_dir>/control.sock`
+/// while exposing clock, sleep, shutdown channel and stop predicate for deterministic tests.
+pub async fn run_configured_controlled<F, Fut>(
+    input: &str,
+    resolve_env: impl FnMut(&str) -> Option<String>,
+    clock: Clock,
+    sleep: F,
+    shutdown: watch::Receiver<bool>,
+    should_stop: impl FnMut(&BTreeMap<AccountKey, AccountRunReport>) -> bool,
+) -> Result<LoopExit, RunError>
+where
+    F: FnMut(Duration) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    let startup = prepare_startup(input, resolve_env, clock.clone()).map_err(RunError::Config)?;
+    let data_dir = startup.config.data_dir.clone();
+    let root_dir = data_dir.clone();
+    let root = tokio::task::spawn_blocking(move || StateRoot::create(root_dir))
+        .await
+        .map_err(|_| RunError::StateRoot)?
+        .map_err(|_| RunError::StateRoot)?;
+    let control = ControlServer::bind(&data_dir).map_err(|_| RunError::ControlSocket)?;
+    let root = Arc::new(root);
+    let boot_clock = clock.clone();
+    let mut app =
+        Application::from_startup(root, &startup, move || TimestampMillis(boot_clock.now_ms()))
+            .await
+            .map_err(RunError::Bootstrap)?;
+    let loop_clock = clock;
+    let exit = run_loop_controlled(
+        &mut app,
+        move || TimestampMillis(loop_clock.now_ms()),
+        sleep,
+        Some(&control),
+        Some(shutdown),
+        should_stop,
+    )
+    .await;
+    drop(control);
+    drop(app);
+    if exit == LoopExit::AllAccountsBlocked {
+        return Err(RunError::AllAccountsBlocked);
+    }
+    Ok(exit)
+}
+
+async fn accept_control(control: Option<&ControlServer>) -> Result<ControlConnection, ()> {
+    match control {
+        Some(server) => server.accept().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn drain_control(
+    control: Option<&ControlServer>,
+    shutdown: &Option<watch::Receiver<bool>>,
+    app: &mut Application,
+    clock: &impl Fn() -> TimestampMillis,
+) {
+    let Some(server) = control else {
+        return;
+    };
+    for _ in 0..16 {
+        if is_shutdown(shutdown) {
+            return;
+        }
+        let conn = tokio::select! {
+            biased;
+            accepted = server.accept() => match accepted {
+                Ok(conn) => conn,
+                Err(()) => return,
+            },
+            _ = std::future::ready(()) => return,
+        };
+        let _ = handle_control_connection(conn, app, clock).await;
+    }
+}
+
+async fn handle_control_connection(
+    conn: ControlConnection,
+    app: &mut Application,
+    clock: &impl Fn() -> TimestampMillis,
+) -> Option<(String, StopOutcome)> {
+    conn.handle(|strategy_id| async move {
+        let now = clock();
+        match app.request_stop_by_id(&strategy_id, now).await {
+            Ok(StrategyStatus::Stopped) => StopOutcome::Stopped,
+            Ok(StrategyStatus::Running | StrategyStatus::Stopping) => StopOutcome::Stopping,
+            Err(ApplicationStopError::UnknownStrategy) => StopOutcome::UnknownStrategy,
+            Err(ApplicationStopError::Runtime(AccountRunError::ReopenRequired)) => {
+                StopOutcome::ReopenRequired
+            }
+            Err(ApplicationStopError::Runtime(_)) => StopOutcome::RuntimeError,
+        }
+    })
+    .await
+}
+
+async fn wait_shutdown(rx: Option<&mut watch::Receiver<bool>>) {
+    match rx {
+        Some(rx) => loop {
+            if *rx.borrow_and_update() {
+                return;
+            }
+            if rx.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        },
+        None => std::future::pending::<()>().await,
+    }
+}
+
+fn is_shutdown(rx: &Option<watch::Receiver<bool>>) -> bool {
+    rx.as_ref().is_some_and(|rx| *rx.borrow())
+}
+
+fn spawn_signal_watcher() -> (watch::Receiver<bool>, tokio::task::JoinHandle<()>) {
+    let (tx, rx) = watch::channel(false);
+    let handle = tokio::spawn(async move {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            let mut sigterm = signal(SignalKind::terminate()).ok();
+            let ctrl_c = tokio::signal::ctrl_c();
+            tokio::select! {
+                _ = ctrl_c => {}
+                _ = async {
+                    match sigterm.as_mut() {
+                        Some(sig) => {
+                            let _ = sig.recv().await;
+                        }
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+        let _ = tx.send(true);
+    });
+    (rx, handle)
 }
