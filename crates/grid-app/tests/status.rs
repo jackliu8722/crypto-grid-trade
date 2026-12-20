@@ -1,8 +1,13 @@
+#[allow(dead_code)]
+mod common;
 #[path = "../../grid-core/tests/polling_support/mod.rs"]
 mod domain;
 #[allow(dead_code)]
 #[path = "../../adapter-binance/tests/support/mock_http.rs"]
 mod mock_http;
+#[allow(dead_code)]
+#[path = "../../adapter-binance/tests/support/stateful_http.rs"]
+mod stateful_http;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -403,5 +408,229 @@ fn symlink_root_exchange_or_state_is_unavailable_without_mutation() {
             symlink(&target, &path).unwrap();
             unavailable(&f.cli("."));
         }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn status_shows_last_query_at_and_redacted_last_error_without_http_or_disk_writes() {
+    use adapter_binance::config::Clock;
+    use grid_app::control::CONTROL_SOCKET_FILE;
+    use grid_app::logging::STATUS_META_FILE;
+    use grid_app::runner::{LoopExit, RunError, run_configured_controlled};
+    use grid_store::state_file::AccountStateLayout;
+    use mock_http::MockResponse;
+    use stateful_http::Venue;
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::sync::watch;
+
+    static NEXT_META: AtomicU64 = AtomicU64::new(0);
+    struct ShortDir(PathBuf);
+    impl ShortDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "gs-{}-{}",
+                std::process::id(),
+                NEXT_META.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for ShortDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let root = ShortDir::new();
+    let data_dir = root.0.join("d");
+    let venue = Venue::new();
+    venue.symbol("BTCUSDT", "BTC");
+    let toml = common::VALID
+        .replace(
+            "data_dir = \".\"",
+            &format!("data_dir = '{}'", data_dir.display()),
+        )
+        .replace("http://127.0.0.1:1", &venue.http.base_url)
+        .replace("lower_price = \"100\"", "lower_price = \"900\"")
+        .replace("upper_price = \"200\"", "upper_price = \"960\"")
+        .replace("grid_count = 10", "grid_count = 6")
+        .replace("grid_quote_amount = \"10\"", "grid_quote_amount = \"94\"")
+        .replace("strategy_budget = \"100\"", "strategy_budget = \"200\"");
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    let now = Arc::new(AtomicU64::new(100_000));
+    let clk = now.clone();
+    let clock = Clock::new(Arc::new(move || clk.load(Ordering::Relaxed)));
+    let (_tx, rx) = watch::channel(false);
+
+    // Pass 1: healthy poll at 100_000 -> writes status.json (0600) with last_query_at=100000, last_error=none.
+    let passes = Arc::new(AtomicU64::new(0));
+    let passes_chk = passes.clone();
+    let exit = rt
+        .block_on(run_configured_controlled(
+            &toml,
+            |_| Some("FICTIONAL_CRED".into()),
+            clock.clone(),
+            |_| std::future::ready(()),
+            rx.clone(),
+            move |_| passes_chk.fetch_add(1, Ordering::Relaxed) + 1 >= 1,
+        ))
+        .unwrap();
+    assert_eq!(exit, LoopExit::StoppedByCaller);
+
+    let status_file = data_dir.join(STATUS_META_FILE);
+    assert!(status_file.is_file());
+    assert!(!data_dir.join(CONTROL_SOCKET_FILE).exists());
+    let mode = std::fs::symlink_metadata(&status_file)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600);
+
+    let before_reqs = venue.requests().len();
+    let before_tree = tree(&data_dir);
+    let out = Command::new(env!("CARGO_BIN_EXE_grid"))
+        .args(["status", "--data-dir", data_dir.to_str().unwrap()])
+        .env_clear()
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("last_query_at=100000"));
+    assert!(text.contains("last_error=none"));
+    assert!(!text.contains("Running") && !text.contains("Stopped"));
+    assert_eq!(venue.requests().len(), before_reqs);
+    assert_eq!(tree(&data_dir), before_tree);
+
+    // Pass 2 at 103_000: HTTP 429 on openOrders with raw private body -> redacted last_error=query_rate_limited.
+    now.store(103_000, Ordering::Relaxed);
+    venue.fault(
+        "GET",
+        "/api/v3/openOrders",
+        "BTCUSDT",
+        MockResponse::json(429, r#"{"msg":"PRIVATE_RAW_RATE_LIMIT_BODY"}"#),
+        false,
+    );
+    let passes2 = Arc::new(AtomicU64::new(0));
+    let passes2_chk = passes2.clone();
+    rt.block_on(run_configured_controlled(
+        &toml,
+        |_| Some("FICTIONAL_CRED".into()),
+        clock.clone(),
+        |_| std::future::ready(()),
+        rx.clone(),
+        move |_| passes2_chk.fetch_add(1, Ordering::Relaxed) + 1 >= 1,
+    ))
+    .unwrap();
+
+    let text2 = read_status(&data_dir).unwrap();
+    assert!(text2.contains("last_query_at=103000"));
+    assert!(text2.contains("last_error=query_rate_limited"));
+    assert!(!text2.contains("PRIVATE_RAW_RATE_LIMIT_BODY"));
+    assert!(!text2.contains("Running") && !text2.contains("Stopped"));
+
+    // Pass 3 at 106_000: store save failure updates account last_error=account_store_error while exiting AllAccountsBlocked.
+    now.store(106_000, Ordering::Relaxed);
+    venue.fill("btc-1", "0.100", Some("USDT"), "0.094");
+    let layout = AccountStateLayout::new(
+        &data_dir,
+        &AccountIdentity {
+            exchange_id: "binance".into(),
+            account_id: "primary".into(),
+        },
+    )
+    .unwrap();
+    let created = Arc::new(AtomicU64::new(0));
+    let created_flag = created.clone();
+    let temp_path = layout.temp_path.clone();
+    venue.observe(move |req| {
+        if req.method == "GET"
+            && req.target.starts_with("/api/v3/openOrders?")
+            && created_flag.fetch_add(1, Ordering::Relaxed) == 0
+        {
+            std::fs::create_dir(&temp_path).unwrap();
+        }
+    });
+    let err = rt
+        .block_on(run_configured_controlled(
+            &toml,
+            |_| Some("FICTIONAL_CRED".into()),
+            clock,
+            |_| std::future::ready(()),
+            rx,
+            |_| false,
+        ))
+        .unwrap_err();
+    assert_eq!(err, RunError::AllAccountsBlocked);
+    std::fs::remove_dir(&layout.temp_path).unwrap();
+
+    let text3 = read_status(&data_dir).unwrap();
+    assert!(text3.contains("last_error=account_store_error"));
+    assert!(text3.contains("last_query_at=103000"));
+}
+
+#[test]
+fn corrupt_unknown_field_wrong_mode_or_symlink_status_meta_fails_unavailable() {
+    use grid_app::logging::STATUS_META_FILE;
+
+    for kind in ["corrupt", "schema", "unknown-field", "bad-id"] {
+        let mut f = Fixture::new();
+        f.add("primary", vec![plain("btc", "BTC")]);
+        let path = f.path.join(STATUS_META_FILE);
+        let body = match kind {
+            "corrupt" => "PRIVATE_SENTINEL\u{1b}[2J".to_owned(),
+            "schema" => r#"{"schema_version":99,"accounts":{}}"#.to_owned(),
+            "unknown-field" => {
+                r#"{"schema_version":1,"accounts":{},"extra":"PRIVATE_SENTINEL"}"#.to_owned()
+            }
+            "bad-id" => {
+                r#"{"schema_version":1,"accounts":{"PRIVATE_SENTINEL\n":{"last_query_at":1,"last_error":null,"strategies":{}}}}"#.to_owned()
+            }
+            _ => unreachable!(),
+        };
+        std::fs::write(&path, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let before = tree(&f.path);
+        unavailable(&f.cli("."));
+        assert_eq!(tree(&f.path), before, "{kind}");
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        // Wrong permissions (0644 instead of 0600) -> status unavailable without modifying mode.
+        let mut f = Fixture::new();
+        f.add("primary", vec![plain("btc", "BTC")]);
+        let path = f.path.join(STATUS_META_FILE);
+        std::fs::write(&path, r#"{"schema_version":1,"accounts":{}}"#).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let before = tree(&f.path);
+        unavailable(&f.cli("."));
+        assert_eq!(tree(&f.path), before);
+
+        // Symlinked status.json -> status unavailable without touching target.
+        let mut f_link = Fixture::new();
+        f_link.add("primary", vec![plain("btc", "BTC")]);
+        let target = f_link.path.join("outside-target");
+        std::fs::write(&target, b"preserve").unwrap();
+        symlink(&target, f_link.path.join(STATUS_META_FILE)).unwrap();
+        unavailable(&f_link.cli("."));
+        assert_eq!(std::fs::read(&target).unwrap(), b"preserve");
     }
 }

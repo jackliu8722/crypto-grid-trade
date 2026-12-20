@@ -89,6 +89,7 @@ pub fn read_status(root: &Path) -> Result<String, StatusUnavailable> {
     if ids.is_empty() {
         return Err(StatusUnavailable);
     }
+    let observability = crate::logging::read_observability(root).map_err(|_| StatusUnavailable)?;
     let mut accounts = Vec::new();
     for id in ids {
         let identity = AccountIdentity {
@@ -103,21 +104,39 @@ pub fn read_status(root: &Path) -> Result<String, StatusUnavailable> {
     let mut text =
         String::from("saved snapshots; not atomic across accounts; not live exchange state\n");
     for account in accounts {
+        let acct_obs = observability
+            .as_ref()
+            .and_then(|obs| obs.accounts.get(&account.identity.account_id));
+        let acct_query = acct_obs
+            .and_then(|obs| obs.last_query_at)
+            .map_or_else(|| "not recorded".to_owned(), |ts| ts.to_string());
+        let acct_error = acct_obs
+            .and_then(|obs| obs.last_error)
+            .map_or("none", |code| code.as_str());
         text.push_str(&format!(
-            "account=binance/{} saved snapshot last_saved_at={} last_query_at=not recorded\n",
-            account.identity.account_id, account.last_saved_at
+            "account=binance/{} saved snapshot last_saved_at={} last_query_at={} last_error={}\n",
+            account.identity.account_id, account.last_saved_at, acct_query, acct_error
         ));
         let mut strategies: Vec<_> = account.strategies.values().collect();
         strategies.sort_by_key(|state| (&state.instrument, &state.strategy_id));
         for state in strategies {
+            let strat_obs = acct_obs.and_then(|obs| obs.strategies.get(state.strategy_id.as_str()));
+            let strat_query = strat_obs
+                .and_then(|obs| obs.last_query_at)
+                .map_or_else(|| "not recorded".to_owned(), |ts| ts.to_string());
+            let strat_error = strat_obs
+                .and_then(|obs| obs.last_error)
+                .map_or("none", |code| code.as_str());
             text.push_str(&format!(
-                "  pair={}/{} strategy={} stop_intent={} budget_used={} {}\n",
+                "  pair={}/{} strategy={} stop_intent={} budget_used={} {} last_query_at={} last_error={}\n",
                 state.instrument.base_asset,
                 state.instrument.quote_asset,
                 state.strategy_id,
                 state.stopped,
                 budget_used(state).map_err(|_| StatusUnavailable)?,
-                state.instrument.quote_asset
+                state.instrument.quote_asset,
+                strat_query,
+                strat_error
             ));
             for price in &state.prices {
                 text.push_str(&format!("    grid_price={price}\n"));

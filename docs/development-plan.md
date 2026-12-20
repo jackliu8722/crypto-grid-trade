@@ -10,7 +10,7 @@
 | --- | --- | --- | --- |
 | 阶段 1：简化网格核心与 REST 契约 | 已完成本地验收 | [阶段 1 实施计划](superpowers/plans/2026-11-30-phase1-core-and-adapter.md) | [阶段 1 验证记录](phase1-validation.md) |
 | 阶段 2：单状态文件与 REST 轮询运行时 | 已完成本地验收及二次复核修复 | [阶段 2 实施计划](superpowers/plans/2026-12-01-phase2-reliable-runtime.md) | [阶段 2 验证记录](phase2-validation.md) |
-| 阶段 3：Binance REST、运行入口与整体验收 | 实施中：Task 4（定时循环与 `grid run` 已验证，待定稿控制与信号） | [阶段 3 实施计划](superpowers/plans/2026-12-02-phase3-binance-adapter.md) | [阶段 3 验证记录](phase3-validation.md)，旧版证据不作为新版完成证据 |
+| 阶段 3：Binance REST、运行入口与整体验收 | 实施中：Task 4–5 已完成本地验证，待 Task 6 删除旧路径与 Task 7 整体验收 | [阶段 3 实施计划](superpowers/plans/2026-12-02-phase3-binance-adapter.md) | [阶段 3 验证记录](phase3-validation.md)，旧版证据不作为新版完成证据 |
 
 阶段 1–2 的已完成代码包含在 `3ffe242` 和 `487ce7d`；阶段 2 整体验收记录提交为 `c5d0ed4`。本地验收不等同于真实账户、实盘、部署或全部 A01–A23 验收。
 
@@ -46,12 +46,12 @@
 | Task 1 | REST 配置与 Binance 规则、挂单接口 | 已完成本地验证与独立审查 |
 | Task 2 | 提交三态、费用事实与完整分页 | 已完成本地验证与独立审查 |
 | Task 3 | 真实 SDK 与新主循环的本地闭环 | 已完成本地验证与独立审查 |
-| Task 4 | 运行入口与启动配置 | 配置、共享根锁、SDK 超时、多账户启动、应用所有者、一次性凭证解析、简化重启、纯内存限频准入与延后队列、定时轮询循环及 `grid run` 真实环境变量接线已完成本地验证；`control.sock` 停止通道与 `SIGINT`/`SIGTERM` 退出语义已由用户确认并定稿于技术设计，待编码实施 |
-| Task 5 | 只读状态、停止命令与日志 | 停止委托、无锁读取及只读 status 命令已完成本地验证与独立审查；`status.json` 查询元数据、跨进程 `strategy stop` 与双路脱敏日志待实施 |
+| Task 4 | 运行入口与启动配置 | 已完成本地验证 |
+| Task 5 | 只读状态、停止命令与日志 | 已完成本地验证 |
 | Task 6 | 删除旧运行路径与文档对齐 | 待实施 |
 | Task 7 | A01–A23 整体验收与记录 | 待实施 |
 
-**当前：阶段 3 Task 4 的应用运行组合。** 独立分支基于已合并的 `main`（`be8a68c`）；Task 1–3 实现提交分别为 `d4712a3`、`9d53f9b`、`85424da`。配置子集提供严格 TOML、本地 `config check` 和稳定业务指纹；存储子集允许同进程多账户共享唯一根锁，保持每账户独占。启动组合已接上新账户规则初始化、完整固定表保存、全账户本地预检与普通轮询入口，已有订单、未知结果、预算和停止事实完整保留。SDK 超时组合使配置中的请求超时实际控制 HTTP，显式注入凭证和时钟，保留查询失败与交易结果未知的区别。多账户启动先完成全部已有账户的本地预检，再查询新账户规则，期间保持所有已打开账户的独占锁。应用所有者持有根锁、Adapter 和 runtime，单次调用按账户顺序轮询，保存失败账户持续阻断且不影响后续账户。一次性凭证解析先完成本地校验，再按引用去重读取，全部成功后构造 Adapter；真实环境读取留在后续运行入口接线。已有只读 `status` 命令，展示各账户保存快照及查询时间未记录的事实；尚不提供运行、停止命令及定时循环。应用所有者已提供停止请求与状态委托，复用既有持久化停止意图和普通轮询撤单，不新增生命周期。简化重启已按用户于 2026-12-04 确认的规则实现：保留首次核实仍活动的买单并只补缺口；遗留卖出闭环不自动动作，旧事实和预算保留；有效活动确认不因同轮后续查询失败丢失。纯内存限频已完成两个连续切片并完成阶段 3 审查修复：`exchange-api` 新增仅发送前产生的 `LocalDeferred`，`grid-runtime` 以纯内存队列保存剩余动作与原盘口并在到期后先续跑且重做原护栏（盘口过期或显式停止立即绕过 `retry_at` 本地拒绝释放队列、不阻塞已挂订单撤单，保存/取消屏障照常阻断，已彻底 `Stopped` 策略跳过空转查询与无变更落盘，`Poller` 60 秒内存缓存交易规则，不增磁盘字段）；`adapter-binance` 在集中 HTTP 边界引入共享内存多窗口准入并收紧 `BinanceConfig` REST 端点校验；`grid-app` 的 `prepare_startup` 默认注入共享限频器，`Application::from_startup` 保持存量账户本地预检零 HTTP 并在首次 `run_once` 自动串行引导规则。定时轮询循环与运行入口已落地：`Poller::next_due_for`、`PollingRuntime::{is_blocked, next_due_at}` 与 `Application::{has_blocked_account, next_due_at}` 暴露跨账户最早活跃截止时间；`grid_app::runner::{run_loop, run_configured, run_configured_with}` 按最早到期时间休眠、绝不忙等或慢轮次突发追赶，遇延后动作在 `retry_at` 或更早的 `stale_at` 唤醒，跳过阻断账户并在全部活跃账户阻断时返回 `AllAccountsBlocked`、全停/全禁用时零 HTTP 返回 `Idle`；`grid run --config <file>` 读取真实环境变量构造 `Clock::system()` 驱动循环并输出脱敏状态。只读查询遇本地延后终止当前轮并在下一次到期重查，不实现跨轮查询续传（单轮查询成本持续高于窗口可用量的极端配置可能无法完成）。下一步待明确 `strategy stop` 控制通道及进程信号/退出语义后推进 Task 5 剩余项（查询元数据、停止命令传输与脱敏日志），或先清理 Task 6 旧运行路径。
+**当前：阶段 3 Task 4–5 本地验收完成，下一步执行 Task 6。** 独立分支基于已合并的 `main`（`be8a68c`）；Task 1–3 实现提交分别为 `d4712a3`、`9d53f9b`、`85424da`，后续 `control.sock`/信号提交为 `eb575d0`（完整明细见验证记录）。`grid run --config <file>` 在持有 `StateRoot` 后绑定 `0600` 权限的 `<data_dir>/control.sock`，通过 `grid strategy stop --data-dir <path> --id <strategy>` 将停止意图送达唯一 `Application` 所有者并立即清除该策略 `next_due` 触发普通轮询撤单，未启动运行进程时拒绝并保持磁盘零改动；`SIGINT`/`SIGTERM` 立即打断轮询休眠或在 `run_once` 原子保存安全结束后干净退出，不置位 `stopped = true`、不自动撤单。非权威 `<data_dir>/status.json`（`0600`、`spawn_blocking` 原子写盘）记录逐账户及逐策略 `last_query_at` 与闭合静态 `last_error`，`grid status --data-dir <path>` 全只读校验并展示且不触发 HTTP/写盘；`BusinessLogger` 同步输出脱敏结构化业务日志到终端（`stderr`）与 `<data_dir>/logs/grid.log`（`logs/` `0700`、`grid.log` `0600`），日志或元数据写入失败仅输出脱敏告警且绝不掩盖交易状态保存错误。只读查询遇本地延后仍终止当前轮并在下一次到期重查（不跨轮续传）。下一步执行 Task 6（删除旧事件驱动/WS/账本/独立恢复路径，保留安全与锁断言及兼容拒绝，对齐 `AGENTS.md` 与历史补遗文档），随后推进 Task 7（A01–A23 整体验收与最终验证记录）。
 
 ## 未决事项与交接
 

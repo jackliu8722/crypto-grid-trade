@@ -373,6 +373,32 @@ A13 仅验证未知请求沿原 ID 反复查询、NotFound 不重发、后续 Fo
 
 限制与未验证边界：所有定时循环与 CLI 网络测试均使用注入虚拟时钟、确定性 `sleep` 与本地 HTTP 模拟服务及虚构凭证；未连接真实 Binance 账户/Testnet，未实现跨进程 `strategy stop` 控制通道、`SIGINT`/`SIGTERM` 信号处理、`last_query_at` 记录与脱敏业务日志，不代表 Task 4 整体或 A01–A23 验收完成。
 
+## Task 4–5 收口：`control.sock` 停止、信号退出、查询元数据与双路脱敏日志（2026-12-20）
+
+在 `2b3c1d4`（控制与信号设计定稿）与 `eb575d0`（控制 socket 及信号实现）基础上，完成 Task 4 与 Task 5 全部剩余能力及本地验证：
+
+1. **跨进程控制与 `SIGINT`/`SIGTERM`（`eb575d0`，`grid-runtime/src/{poller,executor}.rs`、`grid-app/src/{control,application,runner,main}.rs`）**：
+   - `grid run` 在持有 `StateRoot` 后绑定 `0600` 权限 `<data_dir>/control.sock`（拒绝符号链接/非 socket/硬链接异常，清理陈旧 socket，退出即销毁）；`Poller::wake_now` 在 `request_stop` 从未停转为停时立即清除冷却等待以立刻执行普通撤单轮。
+   - `grid strategy stop --data-dir <path> --id <strategy>` 通过有界行 JSON 协议向唯一所有者请求停止，明确区分 `stopping`、`stopped` 与 `unknown_strategy`；运行进程缺失时退出并报 `runtime not running`，不另起协调器且磁盘零改动。
+   - 轮询休眠期收到 `SIGINT` / `SIGTERM` 立即返回 `LoopExit::SignalShutdown`；`run_once` 执行期间收到信号先安全完成当前步及原子落盘再退出（不触发 `ReopenRequired`），不置 `stopped = true` 且不撤活动挂单。
+   - `Cargo.toml` 启用 `tokio` `sync`/`signal`/`io-util`/`macros` 与 `serde_json`，`Cargo.lock` 保持零变更。
+2. **只读查询元数据与双路脱敏业务日志（`grid-app/src/{logging,view,runner,lib}.rs`）**：
+   - 非权威 `<data_dir>/status.json`（`schema_version = 1`、`0600`、写前校验平文件与硬链接、`spawn_blocking` 原子 `temp + sync_all + rename`）保存逐账户与逐策略 `last_query_at` 及闭合静态 `LastErrorCode`；已彻底 `Stopped` 策略空跳过时不伪造查询时间。
+   - `view::read_status`（`grid status --data-dir <path>`）零 HTTP、无锁校验并展示 `last_query_at` 与 `last_error`；`status.json` 损坏、多出未知字段、权限非 `0600` 或为符号链接时整份输出拒为 `status unavailable`。
+   - `BusinessLogger` 基于 `PassSnapshot` 前后差异将结构化脱敏事件（启动/退出、停止请求、下单接受/拒绝/未知、未知转明确、成交、批次创建与完成、追价/停止撤单、本地限频延后、查询失败与账户级错误）同步缓冲并于 `spawn_blocking` 写入终端（`stderr`）与 `<data_dir>/logs/grid.log`（`logs/` `0700`、`grid.log` `0600`）；日志或 `status.json` IO 故障在终端发出脱敏告警，绝不掩盖或清除 `AccountRunError::Store` / `RunError::AllAccountsBlocked`。
+
+| 实际命令 | 结果 |
+| --- | --- |
+| `cargo fmt --all -- --check` | 退出码 0 |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | 退出码 0（消除 `result_unit_err` 为 `ObservabilityUnavailable` 后无警告） |
+| `cargo build --workspace --locked` | 退出码 0 |
+| `cargo +1.89.0 check --workspace --all-targets --locked` | 退出码 0 |
+| `cargo test --workspace --locked` | 退出码 0；685 passed / 0 failed / 0 ignored（含 `cli` 10 项含真实子进程 `strategy stop` 与 `SIGTERM`、`control` 5 项、`status` 10 项、`logging` 3 项） |
+| `cargo test -p grid-store --test state_file --locked` | 退出码 0；19 passed / 0 failed（说明：此前一次全仓运行中 `exclusive_lock_lasts_until_drop_and_lock_files_are_not_removed` 曾出现一次瞬态 `LockHeld`，单跑 19/19 及最终全仓 685/0 均通过） |
+| `git diff --check` 与 `logging.rs` / `tests/logging.rs` 逐文件空白检查 | 无空白诊断 |
+
+未验证边界：所有网络交互均使用本地模拟 HTTP 与虚构凭证；未连接真实 Binance 账户/Testnet、未执行真实下单或部署；Task 6（清理旧事件/WS/账本路径）与 Task 7（A01–A23 完整逐项核验）尚待执行。
+
 ---
 
 ## 旧版历史记录（2026-12-02）

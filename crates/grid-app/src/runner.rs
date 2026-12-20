@@ -2,6 +2,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
+use std::io::Write;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,6 +16,7 @@ use crate::ConfigError;
 use crate::application::{AccountRunError, AccountRunReport, Application, ApplicationStopError};
 use crate::bootstrap::BootstrapError;
 use crate::control::{ControlConnection, ControlServer, StopOutcome};
+use crate::logging::{BusinessLogger, PassSnapshot, StatusMetaStore};
 use crate::startup::prepare_startup;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +54,11 @@ impl fmt::Display for RunError {
 }
 impl std::error::Error for RunError {}
 
+struct LoopTelemetry {
+    logger: BusinessLogger,
+    status: StatusMetaStore,
+}
+
 /// Drive `Application::run_once` at the earliest active pair/defer deadline without
 /// busy polling or burst catch-up after slow passes.
 pub async fn run_loop<F, Fut>(
@@ -64,7 +71,7 @@ where
     F: FnMut(Duration) -> Fut,
     Fut: Future<Output = ()>,
 {
-    run_loop_controlled(app, clock, sleep, None, None, should_stop).await
+    run_loop_observed(app, clock, sleep, None, None, None, should_stop).await
 }
 
 /// Same polling loop as `run_loop`, wired with optional local control server and OS signal
@@ -73,9 +80,25 @@ where
 pub async fn run_loop_controlled<F, Fut>(
     app: &mut Application,
     clock: impl Fn() -> TimestampMillis,
+    sleep: F,
+    control: Option<&ControlServer>,
+    shutdown: Option<watch::Receiver<bool>>,
+    should_stop: impl FnMut(&BTreeMap<AccountKey, AccountRunReport>) -> bool,
+) -> LoopExit
+where
+    F: FnMut(Duration) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    run_loop_observed(app, clock, sleep, control, shutdown, None, should_stop).await
+}
+
+async fn run_loop_observed<F, Fut>(
+    app: &mut Application,
+    clock: impl Fn() -> TimestampMillis,
     mut sleep: F,
     control: Option<&ControlServer>,
     mut shutdown: Option<watch::Receiver<bool>>,
+    mut telemetry: Option<&mut LoopTelemetry>,
     mut should_stop: impl FnMut(&BTreeMap<AccountKey, AccountRunReport>) -> bool,
 ) -> LoopExit
 where
@@ -86,7 +109,14 @@ where
         if is_shutdown(&shutdown) {
             return LoopExit::SignalShutdown;
         }
-        drain_control(control, &shutdown, app, &clock).await;
+        drain_control(
+            control,
+            &shutdown,
+            app,
+            &clock,
+            telemetry.as_deref_mut().map(|t| &mut t.logger),
+        )
+        .await;
         if is_shutdown(&shutdown) {
             return LoopExit::SignalShutdown;
         }
@@ -118,7 +148,13 @@ where
             match outcome {
                 WaitOutcome::Shutdown => return LoopExit::SignalShutdown,
                 WaitOutcome::Control(conn) => {
-                    let _ = handle_control_connection(conn, app, &clock).await;
+                    if let Some((strategy_id, result)) =
+                        handle_control_connection(conn, app, &clock).await
+                        && let Some(tel) = telemetry.as_deref_mut()
+                    {
+                        tel.logger.log_stop_requested(clock(), &strategy_id, result);
+                        tel.logger.flush().await;
+                    }
                     continue;
                 }
                 WaitOutcome::AcceptError => {
@@ -134,7 +170,18 @@ where
         if is_shutdown(&shutdown) {
             return LoopExit::SignalShutdown;
         }
+        let pre = PassSnapshot::capture(app);
         let reports = app.run_once(&clock).await;
+        if let Some(tel) = telemetry.as_deref_mut() {
+            let after_ts = clock();
+            tel.logger.log_pass(after_ts, &pre, app, &reports);
+            tel.status.record_pass(&pre, &reports, after_ts);
+            if tel.status.persist().await.is_err() {
+                tel.logger
+                    .log_warning(after_ts, "status_meta_write_failed", "io_error");
+            }
+            tel.logger.flush().await;
+        }
         if is_shutdown(&shutdown) {
             return LoopExit::SignalShutdown;
         }
@@ -146,19 +193,20 @@ where
 
 /// Prepare configuration and credentials once, acquire the shared state root, bind
 /// `<data_dir>/control.sock`, bootstrap accounts, and run the timed polling loop with
-/// `tokio::time::sleep` and `SIGINT`/`SIGTERM` handling.
+/// `tokio::time::sleep`, `SIGINT`/`SIGTERM` handling, `status.json`, and redacted logging.
 pub async fn run_configured(
     input: &str,
     resolve_env: impl FnMut(&str) -> Option<String>,
     clock: Clock,
 ) -> Result<LoopExit, RunError> {
     let (shutdown, signal_task) = spawn_signal_watcher();
-    let result = run_configured_controlled(
+    let result = run_configured_observed(
         input,
         resolve_env,
         clock,
         tokio::time::sleep,
         shutdown,
+        Box::new(std::io::stderr()),
         |_| false,
     )
     .await;
@@ -167,7 +215,7 @@ pub async fn run_configured(
 }
 
 /// Same startup and execution pipeline as `run_configured`, with injected sleep and stop
-/// predicate for deterministic testing (without binding the control socket).
+/// predicate for deterministic testing (without binding control socket or writing logs).
 pub async fn run_configured_with<F, Fut>(
     input: &str,
     resolve_env: impl FnMut(&str) -> Option<String>,
@@ -206,14 +254,41 @@ where
     Ok(exit)
 }
 
-/// Same startup and execution pipeline as `run_configured`, binding `<data_dir>/control.sock`
-/// while exposing clock, sleep, shutdown channel and stop predicate for deterministic tests.
+/// Same startup and execution pipeline as `run_configured`, binding `<data_dir>/control.sock`,
+/// updating `status.json`, and writing `<data_dir>/logs/grid.log` while discarding terminal output.
 pub async fn run_configured_controlled<F, Fut>(
     input: &str,
     resolve_env: impl FnMut(&str) -> Option<String>,
     clock: Clock,
     sleep: F,
     shutdown: watch::Receiver<bool>,
+    should_stop: impl FnMut(&BTreeMap<AccountKey, AccountRunReport>) -> bool,
+) -> Result<LoopExit, RunError>
+where
+    F: FnMut(Duration) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    run_configured_observed(
+        input,
+        resolve_env,
+        clock,
+        sleep,
+        shutdown,
+        Box::new(std::io::sink()),
+        should_stop,
+    )
+    .await
+}
+
+/// Full startup-to-loop pipeline with injectable clock, sleep, shutdown signal, terminal log
+/// sink and stop predicate for deterministic observability and error-isolation testing.
+pub async fn run_configured_observed<F, Fut>(
+    input: &str,
+    resolve_env: impl FnMut(&str) -> Option<String>,
+    clock: Clock,
+    sleep: F,
+    shutdown: watch::Receiver<bool>,
+    terminal: Box<dyn Write + Send>,
     should_stop: impl FnMut(&BTreeMap<AccountKey, AccountRunReport>) -> bool,
 ) -> Result<LoopExit, RunError>
 where
@@ -228,22 +303,39 @@ where
         .map_err(|_| RunError::StateRoot)?
         .map_err(|_| RunError::StateRoot)?;
     let control = ControlServer::bind(&data_dir).map_err(|_| RunError::ControlSocket)?;
+    let logger = BusinessLogger::open(&data_dir, terminal).await;
+    let status = StatusMetaStore::load_or_empty(&data_dir).await;
+    let mut telemetry = LoopTelemetry { logger, status };
+
     let root = Arc::new(root);
     let boot_clock = clock.clone();
     let mut app =
         Application::from_startup(root, &startup, move || TimestampMillis(boot_clock.now_ms()))
             .await
             .map_err(RunError::Bootstrap)?;
-    let loop_clock = clock;
-    let exit = run_loop_controlled(
+
+    telemetry.logger.log_started(
+        TimestampMillis(clock.now_ms()),
+        startup.config.accounts.len(),
+        startup.config.strategies.len(),
+    );
+    telemetry.logger.flush().await;
+
+    let loop_clock = clock.clone();
+    let exit = run_loop_observed(
         &mut app,
         move || TimestampMillis(loop_clock.now_ms()),
         sleep,
         Some(&control),
         Some(shutdown),
+        Some(&mut telemetry),
         should_stop,
     )
     .await;
+    telemetry
+        .logger
+        .log_exited(TimestampMillis(clock.now_ms()), exit);
+    telemetry.logger.flush().await;
     drop(control);
     drop(app);
     if exit == LoopExit::AllAccountsBlocked {
@@ -264,6 +356,7 @@ async fn drain_control(
     shutdown: &Option<watch::Receiver<bool>>,
     app: &mut Application,
     clock: &impl Fn() -> TimestampMillis,
+    mut logger: Option<&mut BusinessLogger>,
 ) {
     let Some(server) = control else {
         return;
@@ -280,7 +373,12 @@ async fn drain_control(
             },
             _ = std::future::ready(()) => return,
         };
-        let _ = handle_control_connection(conn, app, clock).await;
+        if let Some((strategy_id, outcome)) = handle_control_connection(conn, app, clock).await
+            && let Some(log) = logger.as_deref_mut()
+        {
+            log.log_stop_requested(clock(), &strategy_id, outcome);
+            log.flush().await;
+        }
     }
 }
 
