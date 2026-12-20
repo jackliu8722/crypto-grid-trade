@@ -360,11 +360,14 @@ Unsupported
 ```text
 data/
   runtime.lock
+  control.sock
+  status.json
   <exchange>/<account>/account.lock
   <exchange>/<account>/initialized
   <exchange>/<account>/state.json
   <exchange>/<account>/state.json.tmp
   logs/
+    grid.log
 ```
 
 文件要求：
@@ -376,7 +379,7 @@ data/
 - 状态损坏、账户或交易对无法归属时停止该账户，不猜测订单和持仓；
 - 不保存凭证、签名、认证头或完整私有响应。
 
-账户文件封装包含 `schema_version`、`identity.exchange_id/account_id`、按稳定交易对标识分组的 `strategies` 和显式 `last_saved_at`。存储层以泛型承载完整策略负载，不依赖核心 crate；运行时使用具体领域类型反序列化，打开时校验全账户内部身份、固定价格表、格子阶段、订单方向与目标格、唯一占用、批次来源和累计已卖事实；运行前再按全部策略配置核对指纹及比例分配。任一策略持久化语义或配置归属不符时，返回结构化 `ExecutionError::InvalidState` 并在首个请求前阻断整个账户，实例须重开核实。普通 Adapter 请求失败仍按交易对隔离。未知版本、重复交易对键、缺必要字段或账户不符均报错，不自动迁移。
+账户文件封装包含 `schema_version`、`identity.exchange_id/account_id`、按稳定交易对标识分组的 `strategies` 和显式 `last_saved_at`。`state.json` 仍保持 `schema_version = 1` 且作为唯一权威交易状态文件；`<data_dir>/status.json`（`0600` 权限、经 `status.json.tmp` 原子替换、仅保留闭合静态错误码）作为非权威可观测元数据快照，专门记录 `last_query_at` 与脱敏 `last_error`，使只读/失败轮询不必触发 `state.json` 刷盘且 `ReopenRequired` 类阻断仍可被外部观测。存储层以泛型承载完整策略负载，不依赖核心 crate；运行时使用具体领域类型反序列化，打开时校验全账户内部身份、固定价格表、格子阶段、订单方向与目标格、唯一占用、批次来源和累计已卖事实；运行前再按全部策略配置核对指纹及比例分配。任一策略持久化语义或配置归属不符时，返回结构化 `ExecutionError::InvalidState` 并在首个请求前阻断整个账户，实例须重开核实。普通 Adapter 请求失败仍按交易对隔离。未知版本、重复交易对键、缺必要字段或账户不符均报错，不自动迁移。
 
 数据目录由启动时提供，可为进程当前目录；相对路径按进程当前目录解析，不新增权限配置或持久化边界参数。新账户必须显式初始化且账户目录为空；数据目录缺失时仍允许创建，创建、读写或同步失败直接返回错误，不修改外层目录权限。只同步数据目录及其内部交易所、账户目录，既有空账户目录也确认其父目录，覆盖上次创建同步失败后的重试；不向数据目录以上同步，外层路径及数据目录在其父目录中的目录项由启动环境负责，不承诺这些外层目录项的断电持久性。先持久化 `initialized` 身份标记，再写初始状态。已有目录、旧账本/快照或初始化中断痕迹不能因 `state.json` 缺失变为新账户。普通打开不创建空状态，也不把 `state.json.tmp` 提升为有效状态。锁文件一直保留，由 OS 释放句柄锁，不通过删除文件解除锁。
 
@@ -418,16 +421,26 @@ grid status --data-dir ./data
 grid strategy stop --data-dir ./data --id <strategy>
 ```
 
-状态查询只读，不触发恢复、下单或撤单。按交易对展示：
+状态查询只读，不触发恢复、下单或撤单；同时校验证明未损坏的非权威 `<data_dir>/status.json`（若存在）。按交易对展示：
 
 - 网格价格；
 - 当前挂单方向、目标价、实际价、数量和状态；
 - 未完成批次、实际到账、剩余数量；
 - 结果未知请求；
 - 预算占用；
-- 最后查询时间和错误原因。
+- 最后查询时间和脱敏错误原因（由 `status.json` 提供；缺失时显示 `not recorded` / `none`，损坏时整体返回 `status unavailable`）。
 
-日志记录下单、撤单、成交、追价、未知结果、重试和交易对标识。日志、错误和状态输出全部脱敏。
+### 11.1 跨进程停止控制（`control.sock`）与信号退出（已确认）
+
+2026-12-20 用户确认如下行为契约：
+
+- **本地控制通道**：`grid run` 在成功持有 `StateRoot`（`runtime.lock`）后绑定 `<data_dir>/control.sock`（`0600` 权限），并在退出时清理；绑定前仅当确认已有路径为普通 Unix socket（绝非符号链接或普通文件）且当前已持有 `StateRoot` 时才清理陈旧 socket。客户端不并发修改 `state.json`，也不另起协调器。
+- **最小控制协议与 `strategy stop`**：通过行分隔 JSON 请求 `{"cmd":"stop_strategy","strategy_id":"..."}` 与唯一所有者通信，返回闭合静态状态（`stopping` / `stopped` / `unknown_strategy` / `reopen_required` / `runtime_error`）。所有者调用 `Application::request_stop` 持久化 `stopped = true` 并立即清除该策略下一次轮询等待，使后续普通轮询立即执行撤单与成交核实；命令输出明确区分已请求/停止中与确认完全停止。`grid run` 未运行时返回运行进程未启动并非零退出，不写入磁盘。
+- **`SIGINT` / `SIGTERM` 退出语义**：收到终止信号时立即打断轮询间隔休眠并干净退出；若信号到达时正在执行 `run_once`，须等待当前步骤与原子保存安全完成后再退出，避免触发半途取消屏障（`ReopenRequired`）。进程信号退出**不**写入 `stopped = true`，也**不**自动撤掉活动挂单；下次重启沿用第 10 节重启规则，仅显式 `grid strategy stop` 触发撤单。
+
+### 11.2 脱敏业务日志
+
+终端（`stderr`）与 `<data_dir>/logs/grid.log`（`logs/` 目录 `0700`、日志文件 `0600`，拒绝符号链接与硬链接异常）同步记录单行结构化脱敏业务日志，覆盖启动/退出、策略停止请求、下单、撤单、成交、未知状态收敛、批次创建与完成、限频延后、追价以及脱敏查询/账户错误（包含策略、交易对、client order ID、批次、动作、结果与闭合静态原因）。严禁输出 API key、secret、签名、认证头、完整带签名 URL、本地文件路径或原始私有响应体。日志文件或 `status.json` 写入失败时必须在终端输出脱敏告警，且绝不能掩盖或吞掉关键交易状态保存失败。
 
 ## 12. 验证与实施顺序
 
