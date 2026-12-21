@@ -384,6 +384,38 @@ async fn all_1005_trades_reach_disk_and_restarted_missing_fee_keeps_old_sell_man
 }
 
 #[tokio::test]
+async fn missing_fee_blocks_successor_then_same_process_next_cycle_creates_single_sell() {
+    let (f, mut rt) = Fixture::new(1, "94", "94", &["BTC"]).await;
+    f.cycle(&mut rt, 100_000).await.unwrap();
+    f.venue.fill("BTC-1", "0.060", Some("BTC"), "0.00006");
+    f.venue.fill("BTC-1", "0.040", None, "0.00004");
+    f.cycle(&mut rt, 103_000).await.unwrap();
+    let s = &rt.state().strategies["BTC"];
+    assert_eq!(s.orders[0].fills.len(), 2);
+    assert!(s.orders[0].details_complete);
+    assert!(!s.orders[0].facts_complete().unwrap());
+    assert!(s.batches.is_empty());
+    assert_eq!(f.venue.posts().len(), 1);
+    assert_eq!(f.disk(), *rt.state());
+
+    f.venue.complete_fee("BTC-1", 1, "BTC", "0.00004");
+    f.cycle(&mut rt, 106_000).await.unwrap();
+    let s = &rt.state().strategies["BTC"];
+    assert!(s.orders[0].facts_complete().unwrap());
+    assert_eq!(s.batches.len(), 1);
+    assert_eq!(s.batches[0].actual_received, "0.0999".parse().unwrap());
+    assert_eq!(s.batches[0].planned_sell, "0.098".parse().unwrap());
+    assert_eq!(f.venue.posts().len(), 2);
+    let sell = s.orders.last().unwrap();
+    assert_eq!(sell.side, OrderSide::Sell);
+    assert_eq!(sell.qty, "0.098".parse().unwrap());
+    assert_eq!(f.disk(), *rt.state());
+
+    f.cycle(&mut rt, 109_000).await.unwrap();
+    assert_eq!(f.venue.posts().len(), 2);
+}
+
+#[tokio::test]
 async fn venue_rejects_invalid_parameters_and_post_query_book_move_stays_maker_only() {
     let (f, mut rt) = Fixture::new(1, "94", "94", &["BTC"]).await;
     for (id, price, qty, expected) in [

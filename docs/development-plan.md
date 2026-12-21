@@ -10,9 +10,9 @@
 | --- | --- | --- | --- |
 | 阶段 1：简化网格核心与 REST 契约 | 已完成本地验收 | [阶段 1 实施计划](superpowers/plans/2026-11-30-phase1-core-and-adapter.md) | [阶段 1 验证记录](phase1-validation.md) |
 | 阶段 2：单状态文件与 REST 轮询运行时 | 已完成本地验收及二次复核修复 | [阶段 2 实施计划](superpowers/plans/2026-12-01-phase2-reliable-runtime.md) | [阶段 2 验证记录](phase2-validation.md) |
-| 阶段 3：Binance REST、运行入口与整体验收 | 实施中：Task 1–6 已完成本地验证，待 Task 7 整体验收与记录 | [阶段 3 实施计划](superpowers/plans/2026-12-02-phase3-binance-adapter.md) | [阶段 3 验证记录](phase3-validation.md)，旧版证据不作为新版完成证据 |
+| 阶段 3：Binance REST、运行入口与整体验收 | 已完成本地整体验收（A01–A12、A14–A23 本地通过；A13 保守处置部分通过） | [阶段 3 实施计划](superpowers/plans/2026-12-02-phase3-binance-adapter.md) | [阶段 3 验证记录](phase3-validation.md)，旧版证据不作为新版完成证据 |
 
-阶段 1–2 的已完成代码包含在 `3ffe242` 和 `487ce7d`；阶段 2 整体验收记录提交为 `c5d0ed4`。本地验收不等同于真实账户、实盘、部署或全部 A01–A23 验收。
+阶段 1–3 本地软件开发与模拟验收已完成，但本地验收不等同于真实 Binance 账户、Testnet、实盘下单、部署或远端 CI 授权。A13 自动同 ID 重试未启用，仍采用保守原 ID 查询认领策略。
 
 ## 阶段 1 任务
 
@@ -49,9 +49,9 @@
 | Task 4 | 运行入口与启动配置 | 已完成本地验证 |
 | Task 5 | 只读状态、停止命令与日志 | 已完成本地验证 |
 | Task 6 | 删除旧运行路径与文档对齐 | 已完成本地验证 |
-| Task 7 | A01–A23 整体验收与记录 | 待实施 |
+| Task 7 | A01–A23 整体验收与记录 | 已完成本地整体验收与记录（A13 部分通过，见验证记录） |
 
-**当前：阶段 3 Task 6 本地验收完成，下一步执行 Task 7。** Task 6 已在 `grid-core`、`exchange-api`、`grid-store`、`grid-runtime`、`adapter-binance` 及 `grid-app` 清理全部旧事件驱动、WS/私有流、日志账本、快照、独立恢复协调器与估费路径，统一 `FillRecord.fee` 为 `RawFee`，并按最小范围裁剪 `Cargo.lock` 中 4 条未用直连依赖（零依赖升级）；同时完整保留 `grid-store` 的 `StateRoot`/`StateFile` 原子写盘、文件锁、权限断言与旧目录拒绝（不删除或隐式迁移存量目录），并对齐 `AGENTS.md`（更新为六个 crate 与 REST-only 边界）及两份旧版阶段设计补遗的历史参考提示。下一步执行 Task 7（逐项核验 A01–A23 全场景并形成最终验证记录）。
+**当前：阶段 1–3 本地实施与 A01–A23 整体验收已完成（全部网络测试基于本地模拟 HTTP 与虚构凭证）。** Task 7 补充了同进程缺费用补齐 HTTP e2e 测试，完成 A01–A23 逐项映射（A01–A12、A14–A23 本地模拟通过，A13 保守处置部分通过）及全仓验证，并在[阶段 2 验证记录](phase2-validation.md)与[阶段 3 验证记录](phase3-validation.md)补齐版本分界与最终验证事实。任何真实 Binance 账户/Testnet 访问、实盘交易、部署、推送、PR 或合并操作均需用户另行明确授权。
 
 ## 未决事项与交接
 
@@ -59,7 +59,7 @@
 - 跨进程停止通道（`<data_dir>/control.sock`）及进程信号退出（`SIGINT`/`SIGTERM` 等待 `run_once` 安全完成且不写 `stopped = true`、不撤单）语义已于 2026-12-20 获用户确认并写入[技术设计](superpowers/specs/2026-11-30-spot-grid-technical-design.md)，禁止另起协调器并发修改状态。
 - 用户已否决持久化未发送/可能已发送状态及发送许可恢复方案；限频队列仅在内存，不为崩溃丢失队列增加恢复协议。重启保留活动买单、只补缺口；遗留卖单与未完成卖出闭环交由人工处理，事实、占位及预算继续保留。真实已发送请求仍保持保守未知；SDK 截断错误体可能丢失 Retry-After 的边界尚未解决。
 - 旧事件驱动、账本、私有流和独立恢复入口已于 Task 6 退役清理；旧存储目录仍保持不删除、不隐式迁移，既有锁、权限、刷盘工具及安全断言已保留。
-- 全部 A01–A23 逐项整体验收与最终验证记录留待阶段 3 Task 7 完成；既有旧版验证记录不能替代新版 A01–A23 证据。
+- 阶段 3 Task 7 已完成基于本地模拟 HTTP 与单 JSON 状态的 A01–A23 整体验收记录；A13 自动同 ID 重试未启用，仍为部分通过；真实账户、Testnet、实盘、部署、推送及合并均未执行且无授权。
 
 ## 更新约定
 
