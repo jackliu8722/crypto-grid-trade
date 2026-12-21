@@ -1,0 +1,43 @@
+# 脱敏配置示例（非实盘默认值，仅用于参考结构与本地 `grid config check` 验证）
+# 使用前请自行确认并填写实际数据目录、目标 REST 端点、业务参数与环境变量名。
+# 严禁在本文件中写入真实 API key、secret、签名或认证头。
+
+data_dir = "./data"
+
+[[accounts]]
+exchange_id = "binance"
+account_id = "primary"
+# 占位端点（RFC 2606）：请显式替换为本地模拟地址或已确认的目标现货 REST 端点
+rest_endpoint = "https://api.example.invalid"
+# 仅填写环境变量名，运行时从进程环境变量读取真实凭证
+api_key_env = "BINANCE_PRIMARY_API_KEY"
+api_secret_env = "BINANCE_PRIMARY_API_SECRET"
+# 单次 REST 请求超时（毫秒，必须 > 0）
+request_timeout_ms = 5000
+# 单轮盘口快照允许的最大有效期（毫秒，必须 > 0）
+book_max_age_ms = 5000
+
+[[strategies]]
+strategy_id = "btc_usdt_grid"
+exchange_id = "binance"
+account_id = "primary"
+base_asset = "BTC"
+quote_asset = "USDT"
+market = "spot"
+enabled = true
+# 同账户内各策略前缀不可重叠（如 "btc-" 与 "btc2-" 会冲突）
+client_order_prefix = "btc-"
+# 以下价格、金额与卖出比例必须写成字符串，按精确十进制解析（超精度不舍入）
+lower_price = "90000"
+upper_price = "110000"
+grid_count = 20
+# 可选："arithmetic"（等差）或 "geometric"（等比）
+grid_mode = "arithmetic"
+grid_quote_amount = "50"
+initial_buy_levels = 3
+# 卖出比例（(0, 1]，例如 "0.99" 表示保留 1% 基础币不卖出）
+sell_ratio = "0.99"
+strategy_budget = "500"
+# 以下两项为唯一可省略的业务计时字段（缺省分别为 3000 与 60000，不能为 0）
+poll_interval_ms = 3000
+reprice_wait_ms = 60000
