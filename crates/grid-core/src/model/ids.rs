@@ -37,36 +37,8 @@ string_id!(
     StrategyId
 );
 string_id!(
-    /// 一次策略运行记录。
-    RunId
-);
-string_id!(
-    /// 固定价格表中的网格区间编号。
-    GridId
-);
-string_id!(
-    /// 网格区间的买卖轮次。
-    RoundId
-);
-string_id!(
-    /// 本地业务动作身份。
-    IntentId
-);
-string_id!(
     /// 意图的一次实际外部提交。
     AttemptId
-);
-string_id!(
-    /// 买入批次。
-    BatchId
-);
-string_id!(
-    /// 独立结算份额。
-    SliceId
-);
-string_id!(
-    /// 一次资金或来源预占。
-    ReservationId
 );
 
 /// 账户身份：交易所 + 账户 + 市场，不含凭证。

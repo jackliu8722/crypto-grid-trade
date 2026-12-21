@@ -4,23 +4,14 @@
 
 use binance_sdk::errors::ConnectorError;
 use exchange_api::AdapterError;
-use grid_core::fees::FeeAsset;
 use grid_core::model::ids::InstrumentId;
 use grid_core::model::state::OrderStatus;
 
 use crate::error::ErrorClass;
 
-/// 契约 G1：领域交易对 → 交易所 symbol，核心不认识交易所字符串格式。
+/// 领域交易对 → 交易所 symbol，核心不认识交易所字符串格式。
 pub fn symbol(instrument: &InstrumentId) -> String {
     format!("{}{}", instrument.base_asset, instrument.quote_asset).to_ascii_uppercase()
-}
-
-/// 私有流事件里的 symbol → 领域交易对；只接受调用方显式登记的交易对。
-pub fn instrument_from_symbol(raw: &str, known: &[InstrumentId]) -> Option<InstrumentId> {
-    known
-        .iter()
-        .find(|i| raw.eq_ignore_ascii_case(&symbol(i)))
-        .cloned()
 }
 
 /// 契约 G2：客户端订单 ID 保守校验。字符集与长度的官方出处待核验，
@@ -48,18 +39,18 @@ pub fn order_status(raw: &str) -> Option<OrderStatus> {
     }
 }
 
-/// 契约 H1：`commissionAsset` → 扣费资产。缺失或空串交调用方按「费用缺失」处理。
-pub fn fee_asset(asset: Option<&str>, instrument: &InstrumentId) -> Option<FeeAsset> {
+/// `commissionAsset` → 规范化原币资产名；缺失或空串交调用方按「费用缺失」处理。
+pub fn fee_asset(asset: Option<&str>, instrument: &InstrumentId) -> Option<String> {
     let asset = asset?;
     if asset.is_empty() {
         return None;
     }
     if asset.eq_ignore_ascii_case(&instrument.quote_asset) {
-        Some(FeeAsset::Quote)
+        Some(instrument.quote_asset.to_ascii_uppercase())
     } else if asset.eq_ignore_ascii_case(&instrument.base_asset) {
-        Some(FeeAsset::Base)
+        Some(instrument.base_asset.to_ascii_uppercase())
     } else {
-        Some(FeeAsset::Third(asset.to_uppercase()))
+        Some(asset.to_ascii_uppercase())
     }
 }
 
@@ -144,16 +135,6 @@ pub fn classify_anyhow(error: &(dyn std::error::Error + 'static)) -> ErrorClass 
         source = current.source();
     }
     ErrorClass::OutcomeUnknown
-}
-
-/// 私有流 `executionReport.r` 是机器可读拒单原因，优先于文本。
-pub fn reject_reason_from_stream(r: &str) -> Option<ErrorClass> {
-    match r {
-        "WOULD_MATCH_IMMEDIATELY" => Some(ErrorClass::MakerWouldTake),
-        "INSUFFICIENT_BALANCES" => Some(ErrorClass::InsufficientFunds),
-        "NONE" | "" => None,
-        _ => Some(ErrorClass::DefinitivelyRejected),
-    }
 }
 
 /// 把类别转成标准错误（供只读入口使用）；交易入口另行转成三态观察。

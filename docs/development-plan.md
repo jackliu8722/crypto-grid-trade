@@ -4,13 +4,13 @@
 
 ## 当前进度
 
-更新日期：2026-12-20。状态依据代码及已记录的本地验收，不沿用旧版事件驱动方案的完成标记。
+更新日期：2026-12-21。状态依据代码及已记录的本地验收，不沿用旧版事件驱动方案的完成标记。
 
 | 阶段 | 状态 | 实施说明 | 验证证据 |
 | --- | --- | --- | --- |
 | 阶段 1：简化网格核心与 REST 契约 | 已完成本地验收 | [阶段 1 实施计划](superpowers/plans/2026-11-30-phase1-core-and-adapter.md) | [阶段 1 验证记录](phase1-validation.md) |
 | 阶段 2：单状态文件与 REST 轮询运行时 | 已完成本地验收及二次复核修复 | [阶段 2 实施计划](superpowers/plans/2026-12-01-phase2-reliable-runtime.md) | [阶段 2 验证记录](phase2-validation.md) |
-| 阶段 3：Binance REST、运行入口与整体验收 | 实施中：Task 4–5 已完成本地验证，待 Task 6 删除旧路径与 Task 7 整体验收 | [阶段 3 实施计划](superpowers/plans/2026-12-02-phase3-binance-adapter.md) | [阶段 3 验证记录](phase3-validation.md)，旧版证据不作为新版完成证据 |
+| 阶段 3：Binance REST、运行入口与整体验收 | 实施中：Task 1–6 已完成本地验证，待 Task 7 整体验收与记录 | [阶段 3 实施计划](superpowers/plans/2026-12-02-phase3-binance-adapter.md) | [阶段 3 验证记录](phase3-validation.md)，旧版证据不作为新版完成证据 |
 
 阶段 1–2 的已完成代码包含在 `3ffe242` 和 `487ce7d`；阶段 2 整体验收记录提交为 `c5d0ed4`。本地验收不等同于真实账户、实盘、部署或全部 A01–A23 验收。
 
@@ -48,18 +48,18 @@
 | Task 3 | 真实 SDK 与新主循环的本地闭环 | 已完成本地验证与独立审查 |
 | Task 4 | 运行入口与启动配置 | 已完成本地验证 |
 | Task 5 | 只读状态、停止命令与日志 | 已完成本地验证 |
-| Task 6 | 删除旧运行路径与文档对齐 | 待实施 |
+| Task 6 | 删除旧运行路径与文档对齐 | 已完成本地验证 |
 | Task 7 | A01–A23 整体验收与记录 | 待实施 |
 
-**当前：阶段 3 Task 4–5 本地验收完成，下一步执行 Task 6。** 独立分支基于已合并的 `main`（`be8a68c`）；Task 1–3 实现提交分别为 `d4712a3`、`9d53f9b`、`85424da`，后续 `control.sock`/信号提交为 `eb575d0`（完整明细见验证记录）。`grid run --config <file>` 在持有 `StateRoot` 后绑定 `0600` 权限的 `<data_dir>/control.sock`，通过 `grid strategy stop --data-dir <path> --id <strategy>` 将停止意图送达唯一 `Application` 所有者并立即清除该策略 `next_due` 触发普通轮询撤单，未启动运行进程时拒绝并保持磁盘零改动；`SIGINT`/`SIGTERM` 立即打断轮询休眠或在 `run_once` 原子保存安全结束后干净退出，不置位 `stopped = true`、不自动撤单。非权威 `<data_dir>/status.json`（`0600`、`spawn_blocking` 原子写盘）记录逐账户及逐策略 `last_query_at` 与闭合静态 `last_error`，`grid status --data-dir <path>` 全只读校验并展示且不触发 HTTP/写盘；`BusinessLogger` 同步输出脱敏结构化业务日志到终端（`stderr`）与 `<data_dir>/logs/grid.log`（`logs/` `0700`、`grid.log` `0600`），日志或元数据写入失败仅输出脱敏告警且绝不掩盖交易状态保存错误。只读查询遇本地延后仍终止当前轮并在下一次到期重查（不跨轮续传）。下一步执行 Task 6（删除旧事件驱动/WS/账本/独立恢复路径，保留安全与锁断言及兼容拒绝，对齐 `AGENTS.md` 与历史补遗文档），随后推进 Task 7（A01–A23 整体验收与最终验证记录）。
+**当前：阶段 3 Task 6 本地验收完成，下一步执行 Task 7。** Task 6 已在 `grid-core`、`exchange-api`、`grid-store`、`grid-runtime`、`adapter-binance` 及 `grid-app` 清理全部旧事件驱动、WS/私有流、日志账本、快照、独立恢复协调器与估费路径，统一 `FillRecord.fee` 为 `RawFee`，并按最小范围裁剪 `Cargo.lock` 中 4 条未用直连依赖（零依赖升级）；同时完整保留 `grid-store` 的 `StateRoot`/`StateFile` 原子写盘、文件锁、权限断言与旧目录拒绝（不删除或隐式迁移存量目录），并对齐 `AGENTS.md`（更新为六个 crate 与 REST-only 边界）及两份旧版阶段设计补遗的历史参考提示。下一步执行 Task 7（逐项核验 A01–A23 全场景并形成最终验证记录）。
 
 ## 未决事项与交接
 
 - 未知订单继续保留原 ID、参数和占位，NotFound 不触发重发；若要启用自动同 ID 重试，需先解决 Adapter 证明契约与证据来源。当前保守处置见[技术设计](superpowers/specs/2026-11-30-spot-grid-technical-design.md)及阶段 2 验证记录。
 - 跨进程停止通道（`<data_dir>/control.sock`）及进程信号退出（`SIGINT`/`SIGTERM` 等待 `run_once` 安全完成且不写 `stopped = true`、不撤单）语义已于 2026-12-20 获用户确认并写入[技术设计](superpowers/specs/2026-11-30-spot-grid-technical-design.md)，禁止另起协调器并发修改状态。
 - 用户已否决持久化未发送/可能已发送状态及发送许可恢复方案；限频队列仅在内存，不为崩溃丢失队列增加恢复协议。重启保留活动买单、只补缺口；遗留卖单与未完成卖出闭环交由人工处理，事实、占位及预算继续保留。真实已发送请求仍保持保守未知；SDK 截断错误体可能丢失 Retry-After 的边界尚未解决。
-- 旧事件策略、账本、私有流和独立恢复入口留待阶段 3 Task 6 清理；旧存储数据不删除、不隐式迁移，仍有效的锁、权限、刷盘工具及安全断言应保留。
-- 新版 Binance 本地 HTTP 闭环、CLI 与全部 A01–A23 验收尚待阶段 3；既有旧版验证记录不能替代这些证据。
+- 旧事件驱动、账本、私有流和独立恢复入口已于 Task 6 退役清理；旧存储目录仍保持不删除、不隐式迁移，既有锁、权限、刷盘工具及安全断言已保留。
+- 全部 A01–A23 逐项整体验收与最终验证记录留待阶段 3 Task 7 完成；既有旧版验证记录不能替代新版 A01–A23 证据。
 
 ## 更新约定
 

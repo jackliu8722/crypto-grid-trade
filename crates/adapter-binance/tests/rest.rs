@@ -8,7 +8,6 @@ use exchange_api::{
     AdapterError, CancelObservation, ExchangeAdapter, FillPage, OrderDraft, OrderFillQuery,
     PreparedOrder, QueryObservation, RejectReason, SubmitObservation,
 };
-use grid_core::fees::FeeAsset;
 use grid_core::model::amount::{BaseQty, Price};
 use grid_core::model::ids::{AccountKey, AttemptId, InstrumentId, OrderKey};
 use grid_core::model::market::MarketKind;
@@ -28,8 +27,6 @@ fn config(server: &MockExchange) -> BinanceConfig {
         account: account(),
         endpoints: Endpoints {
             rest: server.base_url.clone(),
-            ws_streams: "ws://127.0.0.1:1".to_owned(),
-            ws_api: "ws://127.0.0.1:2".to_owned(),
         },
         credentials: Credentials {
             api_key: "fake-key".to_owned(),
@@ -278,12 +275,9 @@ fn my_trades_records_all_fee_assets() {
     assert_eq!(page.fills.len(), 3, "all requested order trades are kept");
     assert!(page.complete);
     assert_eq!(page.next_cursor, None);
-    assert_eq!(page.fills[0].fee.as_ref().unwrap().asset, FeeAsset::Quote);
-    assert_eq!(page.fills[1].fee.as_ref().unwrap().asset, FeeAsset::Base);
-    assert_eq!(
-        page.fills[2].fee.as_ref().unwrap().asset,
-        FeeAsset::Third("BNB".to_owned())
-    );
+    assert_eq!(page.fills[0].fee.as_ref().unwrap().asset, "USDT");
+    assert_eq!(page.fills[1].fee.as_ref().unwrap().asset, "BTC");
+    assert_eq!(page.fills[2].fee.as_ref().unwrap().asset, "BNB");
     let target = &server.requests()[0].target;
     assert!(target.contains("orderId=42"));
     assert!(target.contains("fromId=1"));
@@ -305,15 +299,11 @@ fn missing_fee_is_reported_as_none_not_zero() {
 }
 
 #[test]
-fn balances_commission_and_book_are_mapped_with_injected_time() {
+fn balances_and_book_are_mapped_with_injected_time() {
     let server = MockExchange::start(vec![
         MockResponse::json(
             200,
             r#"{"balances":[{"asset":"USDT","free":"1000.00000000","locked":"92.00000000"},{"asset":"BTC","free":"0.1","locked":"0"}]}"#,
-        ),
-        MockResponse::json(
-            200,
-            r#"{"standardCommission":{"maker":"0.001","taker":"0.001"},"taxCommission":{"maker":"0.0001","taker":"0.0001"},"discount":{"enabledForAccount":false}}"#,
         ),
         MockResponse::json(
             200,
@@ -325,10 +315,6 @@ fn balances_commission_and_book_are_mapped_with_injected_time() {
     let balances = rt.block_on(adapter.balances()).unwrap();
     assert_eq!(balances.len(), 2);
     assert_eq!(balances[0].asset, "USDT");
-    let fees = rt
-        .block_on(adapter.estimate_fees(&prepared("buy-920").draft))
-        .unwrap();
-    assert_eq!(fees.conservative_rate.to_string(), "0.0011");
     let book = rt.block_on(adapter.best_book(&instrument())).unwrap();
     assert_eq!(book.received_at.0, 1_700_000_000_000);
     assert_eq!(book.best_ask.get().to_string(), "921.00");
@@ -419,35 +405,6 @@ fn open_orders_requires_original_quantity_side_and_price() {
                 .is_err(),
             "missing {field} must not be fabricated"
         );
-    }
-}
-
-#[test]
-fn validation_enforces_price_filter_bounds_before_notional() {
-    let info = serde_json::json!({"symbols":[{
-        "symbol":"BTCUSDT","status":"TRADING","baseAsset":"BTC","quoteAsset":"USDT",
-        "orderTypes":["LIMIT_MAKER"],"permissions":[],"permissionSets":[["SPOT"]],"isSpotTradingAllowed":true,
-        "filters":[
-            {"filterType":"PRICE_FILTER","minPrice":"100","maxPrice":"1000","tickSize":"0.01"},
-            {"filterType":"LOT_SIZE","minQty":"0.001","maxQty":"1000","stepSize":"0.001"},
-            {"filterType":"NOTIONAL","minNotional":"1","maxNotional":"1000000"}
-        ]
-    }]});
-    for price in ["99", "1001"] {
-        let server = MockExchange::start(vec![
-            MockResponse::json(200, &info.to_string()),
-            MockResponse::json(
-                200,
-                r#"{"symbol":"BTCUSDT","bidPrice":"1","askPrice":"2000"}"#,
-            ),
-        ]);
-        let adapter = BinanceAdapter::new(config(&server)).unwrap();
-        let mut order = prepared("price-bounds").draft;
-        order.price = price.parse().unwrap();
-        assert!(matches!(
-            runtime().block_on(adapter.validate_order(&order)),
-            Ok(exchange_api::ValidationResult::Rejected(_))
-        ));
     }
 }
 
@@ -811,14 +768,11 @@ fn my_trades_starts_at_zero_and_paginates_all_raw_quantity_and_fees() {
     assert_eq!(
         fills
             .iter()
-            .map(|f| f.fee.as_ref().unwrap().amount)
+            .map(|f| f.fee.as_ref().unwrap().amount.get())
             .sum::<rust_decimal::Decimal>(),
         "0.0000001005".parse().unwrap()
     );
-    assert!(fills.iter().all(
-        |f| f.fee.as_ref().unwrap().asset == FeeAsset::Third("BNB".into())
-            && f.fee.as_ref().unwrap().valuation.is_none()
-    ));
+    assert!(fills.iter().all(|f| f.fee.as_ref().unwrap().asset == "BNB"));
     let requests = server.requests();
     assert_eq!(requests.len(), 2);
     assert!(requests[0].target.contains("fromId=0"));

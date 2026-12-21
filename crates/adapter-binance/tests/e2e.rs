@@ -98,8 +98,6 @@ impl Fixture {
             account: state("BTC").account,
             endpoints: Endpoints {
                 rest: venue.http.base_url.clone(),
-                ws_streams: String::new(),
-                ws_api: String::new(),
             },
             credentials: Credentials {
                 api_key: "fictional-key".into(),
@@ -1074,7 +1072,6 @@ async fn saved_place_and_successor_receipts_survive_restart_without_duplicate_po
 mod before_post {
     use adapter_binance::BinanceAdapter;
     use exchange_api::*;
-    use grid_core::fees::FeeEstimate;
     use grid_core::model::ids::{InstrumentId, OrderKey};
     use grid_core::model::market::{BookSnapshot, InstrumentRules};
     use std::sync::Mutex;
@@ -1100,12 +1097,6 @@ mod before_post {
         fn balances(&self) -> AdapterFuture<'_, Vec<BalanceSnapshot>> {
             self.inner.balances()
         }
-        fn estimate_fees<'a>(&'a self, o: &'a OrderDraft) -> AdapterFuture<'a, FeeEstimate> {
-            self.inner.estimate_fees(o)
-        }
-        fn validate_order<'a>(&'a self, o: &'a OrderDraft) -> AdapterFuture<'a, ValidationResult> {
-            self.inner.validate_order(o)
-        }
         fn place_maker<'a>(
             &'a self,
             request: &'a PreparedOrder,
@@ -1129,9 +1120,6 @@ mod before_post {
         }
         fn order_fills<'a>(&'a self, q: &'a OrderFillQuery) -> AdapterFuture<'a, FillPage> {
             self.inner.order_fills(q)
-        }
-        fn subscribe(&self, r: SubscriptionRequest) -> AdapterFuture<'_, AdapterEventStream> {
-            self.inner.subscribe(r)
         }
     }
 }

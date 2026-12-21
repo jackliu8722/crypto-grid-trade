@@ -13,7 +13,7 @@ use exchange_api::{FillPage, FillRecord, OrderSnapshot, QueryObservation, Submit
 use grid_core::model::ids::TimestampMillis;
 use grid_core::model::order::OrderSide;
 use grid_core::model::state::OrderStatus;
-use grid_core::polling::{PollingState, PollingStatus};
+use grid_core::polling::{PollingState, PollingStatus, RawFee};
 use grid_runtime::executor::PollingRuntime;
 use grid_runtime::poller::PairPollingConfig;
 use grid_store::state_file::{AccountState, StateFile};
@@ -128,11 +128,9 @@ fn accepted_sell_waits_full_interval_from_actual_confirmation_in_current_process
                 ),
                 qty: buy.qty,
                 quote,
-                fee: Some(grid_core::fees::ActualFee {
-                    asset: grid_core::fees::FeeAsset::Quote,
+                fee: Some(RawFee {
+                    asset: "USDT".into(),
                     amount: "0".parse().unwrap(),
-                    valuation: None,
-                    recovered: false,
                 }),
                 at: TimestampMillis(103000),
             }],

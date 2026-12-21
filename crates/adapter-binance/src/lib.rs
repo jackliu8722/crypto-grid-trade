@@ -1,10 +1,8 @@
-//! Binance 现货 Adapter：把 `exchange-api` 标准契约接到官方 `binance-sdk`。
+//! Binance 现货 Adapter：把 `exchange-api` REST 契约接到官方 `binance-sdk`。
 //!
-//! 本 crate 只做协议转换：标识、规则、REST、行情与私有流、错误分类。
-//! 不含网格业务逻辑，不含凭证字面量，不读写本地事件账本。
+//! 本 crate 只做 REST 协议转换：标识、规则、REST 查询/下单/撤单、共享限频准入与错误分类。
+//! 不含网格业务逻辑，不含凭证字面量，不读写本地状态文件或事件账本。
 //! 端点必须显式注入，SDK 默认的生产端点不会被使用。
-//!
-//! Task 1 骨架：只建立依赖、显式配置、凭证脱敏与能力声明；具体协议映射由后续任务填充。
 
 pub mod config;
 pub mod error;
@@ -13,7 +11,6 @@ pub mod models;
 pub mod rate_limit;
 pub mod rest;
 pub mod rules;
-pub mod streams;
 pub mod transport;
 
 use std::sync::Arc;
@@ -21,11 +18,9 @@ use std::sync::Arc;
 use binance_sdk::config::ConfigurationRestApi;
 use binance_sdk::spot::rest_api::RestApi;
 use exchange_api::{
-    AdapterEventStream, AdapterFuture, BalanceSnapshot, CancelObservation, Capabilities,
-    ExchangeAdapter, FillPage, OrderDraft, OrderFillQuery, PreparedOrder, QueryObservation,
-    SubmitObservation, SubscriptionRequest, ValidationResult,
+    AdapterFuture, BalanceSnapshot, CancelObservation, Capabilities, ExchangeAdapter, FillPage,
+    OrderFillQuery, PreparedOrder, QueryObservation, SubmitObservation,
 };
-use grid_core::fees::FeeEstimate;
 use grid_core::model::ids::{InstrumentId, OrderKey};
 use grid_core::model::market::{BookSnapshot, InstrumentRules};
 
@@ -34,7 +29,7 @@ use crate::error::ConfigError;
 use crate::rate_limit::SharedRateLimiter;
 use crate::transport::TransportCtx;
 
-/// 阶段 3 唯一对外入口；持有 REST 客户端、注入时钟、显式端点与可选共享限频器。
+/// 阶段 3 REST 唯一对外入口；持有 REST 客户端、注入时钟、显式端点与可选共享限频器。
 pub struct BinanceAdapter {
     rest: RestApi,
     config: BinanceConfig,
@@ -81,7 +76,7 @@ impl BinanceAdapter {
             .api_secret(config.credentials.api_secret.clone())
             .base_path(config.endpoints.rest.clone())
             .timeout(request_timeout_ms)
-            // 契约 F3：SDK 对 GET/DELETE 的自动重试也关闭，撤单不交给 SDK 重发。
+            // SDK 对 GET/DELETE 的自动重试也关闭，撤单不交给 SDK 重发。
             .retries(0)
             .timestamp_provider(clock.provider())
             .build()
@@ -140,14 +135,6 @@ impl ExchangeAdapter for BinanceAdapter {
         Box::pin(async move { rest::balances(&self.transport()).await })
     }
 
-    fn estimate_fees<'a>(&'a self, order: &'a OrderDraft) -> AdapterFuture<'a, FeeEstimate> {
-        Box::pin(async move { rest::estimate_fees(&self.transport(), order).await })
-    }
-
-    fn validate_order<'a>(&'a self, draft: &'a OrderDraft) -> AdapterFuture<'a, ValidationResult> {
-        Box::pin(async move { rules::validate_order(&self.transport(), draft).await })
-    }
-
     fn place_maker<'a>(
         &'a self,
         request: &'a PreparedOrder,
@@ -172,9 +159,5 @@ impl ExchangeAdapter for BinanceAdapter {
 
     fn order_fills<'a>(&'a self, query: &'a OrderFillQuery) -> AdapterFuture<'a, FillPage> {
         Box::pin(async move { rest::order_fills(&self.transport(), query).await })
-    }
-
-    fn subscribe(&self, request: SubscriptionRequest) -> AdapterFuture<'_, AdapterEventStream> {
-        Box::pin(async move { Ok(streams::subscribe(&self.config, request)) })
     }
 }

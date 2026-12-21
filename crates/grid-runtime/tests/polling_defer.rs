@@ -8,11 +8,9 @@ use std::future::{Future, ready};
 use std::sync::{Arc, Mutex};
 
 use exchange_api::{
-    AdapterError, AdapterEventStream, AdapterFuture, BalanceSnapshot, CancelObservation,
-    Capabilities, ExchangeAdapter, FillPage, OrderDraft, OrderFillQuery, OrderSnapshot,
-    PreparedOrder, QueryObservation, SubmitObservation, SubscriptionRequest, ValidationResult,
+    AdapterError, AdapterFuture, BalanceSnapshot, CancelObservation, Capabilities, ExchangeAdapter,
+    FillPage, OrderFillQuery, OrderSnapshot, PreparedOrder, QueryObservation, SubmitObservation,
 };
-use grid_core::fees::FeeEstimate;
 use grid_core::model::ids::{AccountKey, FillKey, InstrumentId, OrderKey, TimestampMillis};
 use grid_core::model::market::{BookSnapshot, InstrumentRules, MarketKind};
 use grid_core::model::order::OrderSide;
@@ -156,14 +154,6 @@ impl ExchangeAdapter for ScriptAdapter {
         Box::pin(ready(Err(AdapterError::Unsupported)))
     }
 
-    fn estimate_fees<'a>(&'a self, _order: &'a OrderDraft) -> AdapterFuture<'a, FeeEstimate> {
-        Box::pin(ready(Err(AdapterError::Unsupported)))
-    }
-
-    fn validate_order<'a>(&'a self, _order: &'a OrderDraft) -> AdapterFuture<'a, ValidationResult> {
-        Box::pin(ready(Err(AdapterError::Unsupported)))
-    }
-
     fn place_maker<'a>(
         &'a self,
         request: &'a PreparedOrder,
@@ -220,10 +210,6 @@ impl ExchangeAdapter for ScriptAdapter {
             next_cursor: None,
             complete: true,
         })))
-    }
-
-    fn subscribe(&self, _request: SubscriptionRequest) -> AdapterFuture<'_, AdapterEventStream> {
-        Box::pin(ready(Err(AdapterError::Unsupported)))
     }
 }
 

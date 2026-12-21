@@ -1,13 +1,8 @@
-//! 网格生成、启动选格与静态盈利检查；全部为纯数值转换，无 IO、网络或墙上时钟。
+//! 网格生成与启动选格；全部为纯数值转换，无 IO、网络或墙上时钟。
 
-use crate::fees::{FeeEstimate, FeeWait, quote_sell_fee_rate};
 use crate::model::CoreError;
-use crate::model::amount::{
-    BaseQty, Price, QuoteAmount, QuotePnl, RetentionRatio, align_price_up, align_qty_down,
-};
-use crate::model::ids::{GridId, TimestampMillis};
+use crate::model::amount::{Price, align_price_up};
 use crate::model::market::{BookSnapshot, InstrumentRules};
-use crate::settlement::{SellEstimateInput, estimate_sell};
 use rust_decimal::Decimal;
 
 fn ov(value: Option<Decimal>) -> Result<Decimal, CoreError> {
@@ -215,114 +210,4 @@ pub fn select_initial_buys(
         prices,
         in_range: true,
     })
-}
-
-pub struct StaticCheckInput<'a> {
-    pub grid: &'a GridDefinition,
-    pub rules: &'a InstrumentRules,
-    pub grid_quote_amount: QuoteAmount,
-    pub retention: RetentionRatio,
-    /// maker 卖出费估算；None 表示远端依赖未就绪，必须等待而非当作零费率。
-    pub fee_estimate: Option<&'a FeeEstimate>,
-    pub now: TimestampMillis,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum StaticVerdict {
-    Ready { per_grid: Vec<GridStaticResult> },
-    Wait(FeeWait),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GridStaticResult {
-    pub grid_id: GridId,
-    pub buy_price: Price,
-    pub sell_price: Price,
-    pub buy_qty: BaseQty,
-    pub estimated_net: QuotePnl,
-}
-
-/// 逐格静态检查：买量 floor_to_step(单格金额/买价)、名义额不超单格金额、
-/// 静态数量/名义额规则，以及复用 Task 3 估算的保守净盈余；不借更优卖价救亏损格。
-pub fn check_static_profit(input: &StaticCheckInput) -> Result<StaticVerdict, CoreError> {
-    let fee_rate = match quote_sell_fee_rate(input.fee_estimate, input.now) {
-        Ok(rate) => rate,
-        Err(wait) => return Ok(StaticVerdict::Wait(wait)),
-    };
-    if input.grid_quote_amount.get() <= Decimal::ZERO {
-        return Err(CoreError::RuleViolation(
-            "grid quote amount must be positive".to_owned(),
-        ));
-    }
-    let mut per_grid = Vec::with_capacity(input.grid.grid_count as usize);
-    for i in 0..input.grid.grid_count as usize {
-        let buy_price = input.grid.prices[i];
-        let sell_price = input.grid.prices[i + 1];
-        let grid_id = GridId::new(format!("grid-{i}"));
-        if !input.rules.allows_price(buy_price) || !input.rules.allows_price(sell_price) {
-            return Err(CoreError::RuleViolation(format!(
-                "{grid_id}: price violates static rules"
-            )));
-        }
-
-        let raw_qty = ov(input.grid_quote_amount.get().checked_div(buy_price.get()))?;
-        let buy_qty = align_qty_down(BaseQty::new(raw_qty)?, input.rules.qty_step)?;
-        let notional = ov(buy_price.get().checked_mul(buy_qty.get()))?;
-        if notional > input.grid_quote_amount.get() {
-            return Err(CoreError::RuleViolation(format!(
-                "{grid_id}: notional exceeds grid quote amount"
-            )));
-        }
-        if buy_qty.get() < input.rules.min_qty.get() || buy_qty.get() > input.rules.max_qty.get() {
-            return Err(CoreError::RuleViolation(format!(
-                "{grid_id}: quantity violates static rules"
-            )));
-        }
-        if notional < input.rules.min_quote_amount.get()
-            || notional > input.rules.max_quote_amount.get()
-        {
-            return Err(CoreError::RuleViolation(format!(
-                "{grid_id}: notional violates static rules"
-            )));
-        }
-
-        // 买入费按保守 maker 上界计入成本；卖出费由估算公式处理，费用单独预留。
-        let cost = ov(input
-            .grid_quote_amount
-            .get()
-            .checked_mul(ov(Decimal::ONE.checked_add(fee_rate))?))?;
-        let estimate = estimate_sell(&SellEstimateInput {
-            source_qty: buy_qty,
-            cost: QuoteAmount::new(cost)?,
-            price: sell_price,
-            retention: input.retention,
-            quote_fee_rate: fee_rate,
-            qty_step: Some(input.rules.qty_step),
-        })
-        .map_err(|error| {
-            CoreError::RuleViolation(format!("{grid_id}: sell estimate failed: {error}"))
-        })?;
-        // 数量步长可能把计划卖量压到 0；此时净盈余只是按卖价估值的账面数，
-        // 该格实际挂不出卖单，必须拒绝配置而不是放行。
-        if estimate.planned_sell.get() <= Decimal::ZERO
-            || estimate.planned_sell.get() < input.rules.min_qty.get()
-        {
-            return Err(CoreError::RuleViolation(format!(
-                "{grid_id}: planned sell quantity is zero or below minimum quantity"
-            )));
-        }
-        if estimate.estimated_net.get() <= Decimal::ZERO {
-            return Err(CoreError::RuleViolation(format!(
-                "{grid_id}: non-positive estimated surplus"
-            )));
-        }
-        per_grid.push(GridStaticResult {
-            grid_id,
-            buy_price,
-            sell_price,
-            buy_qty,
-            estimated_net: estimate.estimated_net,
-        });
-    }
-    Ok(StaticVerdict::Ready { per_grid })
 }

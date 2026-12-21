@@ -1,10 +1,9 @@
 //! 契约 G11/G12：静态交易规则映射与本地动态校验。
 
-use exchange_api::{AdapterError, ValidationReason, ValidationResult};
+use exchange_api::AdapterError;
 use grid_core::model::amount::{BaseQty, Price, QuoteAmount};
 use grid_core::model::ids::InstrumentId;
 use grid_core::model::market::{BookSnapshot, InstrumentRules, MarketKind};
-use grid_core::model::order::OrderSide;
 use http::Method;
 use rust_decimal::Decimal;
 use serde_json::json;
@@ -244,47 +243,6 @@ pub fn rules_from_symbol(
     })
 }
 
-/// 纯本地动态校验：静态过滤器 + 可选的新鲜盘口做提示性预判。
-/// 交易所原生 `LIMIT_MAKER` 仍是唯一保证，本地预判不替代它。
-pub fn validate_with_rules(
-    rules: &InstrumentRules,
-    draft: &exchange_api::OrderDraft,
-    book: Option<&BookSnapshot>,
-) -> ValidationResult {
-    let price = draft.price.get();
-    let qty = draft.qty.get();
-    let tick = rules.price_tick.get();
-    let step = rules.qty_step.get();
-    if tick <= Decimal::ZERO || step <= Decimal::ZERO {
-        return ValidationResult::Rejected(ValidationReason::Unsupported);
-    }
-    if !rules.allows_price(draft.price) || price % tick != Decimal::ZERO {
-        return ValidationResult::Rejected(ValidationReason::PriceStep);
-    }
-    if qty % step != Decimal::ZERO || qty < rules.min_qty.get() || qty > rules.max_qty.get() {
-        return ValidationResult::Rejected(ValidationReason::QtyStep);
-    }
-    let Some(notional) = price.checked_mul(qty) else {
-        return ValidationResult::Rejected(ValidationReason::Unsupported);
-    };
-    if notional < rules.min_quote_amount.get() {
-        return ValidationResult::Rejected(ValidationReason::BelowMinimum);
-    }
-    if notional > rules.max_quote_amount.get() {
-        return ValidationResult::Rejected(ValidationReason::AboveMaximum);
-    }
-    if let Some(book) = book {
-        let crosses = match draft.side {
-            OrderSide::Buy => price >= book.best_ask.get(),
-            OrderSide::Sell => price <= book.best_bid.get(),
-        };
-        if crosses {
-            return ValidationResult::Rejected(ValidationReason::MakerWouldTake);
-        }
-    }
-    ValidationResult::Allowed
-}
-
 /// REST 重新确认盘口；`received_at` 取本地接收时间（bookTicker 无事件时间）。
 pub async fn fetch_book(
     ctx: &TransportCtx<'_>,
@@ -311,15 +269,4 @@ pub async fn fetch_book(
         best_ask,
         received_at: grid_core::model::ids::TimestampMillis(ctx.clock.now_ms()),
     })
-}
-
-/// 契约 G12：静态规则 + 最近盘口的提示性预判；不替代交易所原生 maker-only。
-pub async fn validate_order(
-    ctx: &TransportCtx<'_>,
-    draft: &exchange_api::OrderDraft,
-) -> Result<ValidationResult, AdapterError> {
-    let rules = instrument_rules(ctx, &draft.instrument).await?;
-    // 盘口不可用不伪造新鲜时间，只做静态校验。
-    let book = fetch_book(ctx, &draft.instrument).await.ok();
-    Ok(validate_with_rules(&rules, draft, book.as_ref()))
 }

@@ -1,12 +1,11 @@
 //! Task 2：exchangeInfo 规则映射与本地动态校验（纯函数，无网络）。
 
 use adapter_binance::models::SymbolInfo;
-use adapter_binance::rules::{rules_from_symbol, validate_with_rules};
-use exchange_api::{OrderDraft, ValidationReason, ValidationResult};
-use grid_core::model::amount::{BaseQty, Price, QuoteAmount};
-use grid_core::model::ids::{InstrumentId, TimestampMillis};
-use grid_core::model::market::{BookSnapshot, MarketKind};
-use grid_core::model::order::OrderSide;
+use adapter_binance::rules::rules_from_symbol;
+use grid_core::model::amount::{BaseQty, Price};
+use grid_core::model::ids::InstrumentId;
+use grid_core::model::market::MarketKind;
+use grid_core::polling::legal_order;
 use serde_json::json;
 
 fn btc() -> InstrumentId {
@@ -34,27 +33,23 @@ fn exchange_info() -> SymbolInfo {
     }))
 }
 
-fn draft(price: &str, qty: &str, side: OrderSide) -> OrderDraft {
-    OrderDraft {
-        instrument: btc(),
-        side,
-        price: price.parse::<Price>().unwrap(),
-        qty: qty.parse::<BaseQty>().unwrap(),
-    }
+fn px(s: &str) -> Price {
+    s.parse().unwrap()
+}
+
+fn qty(s: &str) -> BaseQty {
+    s.parse().unwrap()
 }
 
 #[test]
 fn exchange_info_filters_map_to_domain_rules() {
     let rules = rules_from_symbol(&exchange_info(), &btc()).unwrap();
-    assert_eq!(rules.price_tick, "0.01".parse::<Price>().unwrap());
-    assert_eq!(rules.qty_step, "0.001".parse::<BaseQty>().unwrap());
-    assert_eq!(rules.min_qty, "0.001".parse::<BaseQty>().unwrap());
-    assert_eq!(rules.max_qty, "1000".parse::<BaseQty>().unwrap());
-    assert_eq!(rules.min_quote_amount, "10".parse::<QuoteAmount>().unwrap());
-    assert_eq!(
-        rules.max_quote_amount,
-        "1000000".parse::<QuoteAmount>().unwrap()
-    );
+    assert_eq!(rules.price_tick, px("0.01"));
+    assert_eq!(rules.qty_step, qty("0.001"));
+    assert_eq!(rules.min_qty, qty("0.001"));
+    assert_eq!(rules.max_qty, qty("1000"));
+    assert_eq!(rules.min_quote_amount, "10".parse().unwrap());
+    assert_eq!(rules.max_quote_amount, "1000000".parse().unwrap());
 }
 
 #[test]
@@ -81,65 +76,13 @@ fn unsupported_symbols_are_rejected_before_startup() {
 }
 
 #[test]
-fn local_validation_checks_steps_bounds_and_notional() {
+fn mapped_rules_enforce_steps_bounds_and_notional() {
     let rules = rules_from_symbol(&exchange_info(), &btc()).unwrap();
-    assert_eq!(
-        validate_with_rules(&rules, &draft("920.00", "0.100", OrderSide::Buy), None),
-        ValidationResult::Allowed
-    );
-    assert_eq!(
-        validate_with_rules(&rules, &draft("920.005", "0.100", OrderSide::Buy), None),
-        ValidationResult::Rejected(ValidationReason::PriceStep)
-    );
-    assert_eq!(
-        validate_with_rules(&rules, &draft("920.00", "0.1005", OrderSide::Buy), None),
-        ValidationResult::Rejected(ValidationReason::QtyStep)
-    );
-    assert_eq!(
-        validate_with_rules(&rules, &draft("1.00", "0.100", OrderSide::Buy), None),
-        ValidationResult::Rejected(ValidationReason::BelowMinimum)
-    );
-    assert_eq!(
-        validate_with_rules(&rules, &draft("1000000.00", "1000", OrderSide::Buy), None),
-        ValidationResult::Rejected(ValidationReason::AboveMaximum)
-    );
-}
-
-#[test]
-fn local_maker_precheck_is_advisory_and_uses_received_book() {
-    let rules = rules_from_symbol(&exchange_info(), &btc()).unwrap();
-    let book = BookSnapshot {
-        instrument: btc(),
-        best_bid: "919".parse().unwrap(),
-        best_ask: "921".parse().unwrap(),
-        received_at: TimestampMillis(1_000),
-    };
-    assert_eq!(
-        validate_with_rules(
-            &rules,
-            &draft("921.00", "0.100", OrderSide::Buy),
-            Some(&book)
-        ),
-        ValidationResult::Rejected(ValidationReason::MakerWouldTake),
-        "buy at or above best ask would cross"
-    );
-    assert_eq!(
-        validate_with_rules(
-            &rules,
-            &draft("919.00", "0.100", OrderSide::Sell),
-            Some(&book)
-        ),
-        ValidationResult::Rejected(ValidationReason::MakerWouldTake),
-        "sell at or below best bid would cross"
-    );
-    assert_eq!(
-        validate_with_rules(
-            &rules,
-            &draft("920.00", "0.100", OrderSide::Buy),
-            Some(&book)
-        ),
-        ValidationResult::Allowed
-    );
+    assert!(legal_order(px("920.00"), qty("0.100"), &rules).unwrap());
+    assert!(!legal_order(px("920.005"), qty("0.100"), &rules).unwrap());
+    assert!(!legal_order(px("920.00"), qty("0.1005"), &rules).unwrap());
+    assert!(!legal_order(px("1.00"), qty("0.100"), &rules).unwrap());
+    assert!(!legal_order(px("1000000.00"), qty("1000"), &rules).unwrap());
 }
 
 #[test]

@@ -52,8 +52,6 @@ impl PreparedAccount {
                 account: self.key.clone(),
                 endpoints: Endpoints {
                     rest: self.rest_endpoint.clone(),
-                    ws_streams: String::new(),
-                    ws_api: String::new(),
                 },
                 credentials,
                 clock,
@@ -75,8 +73,6 @@ impl PreparedAccount {
                 account: self.key.clone(),
                 endpoints: Endpoints {
                     rest: self.rest_endpoint.clone(),
-                    ws_streams: String::new(),
-                    ws_api: String::new(),
                 },
                 credentials,
                 clock,

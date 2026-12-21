@@ -1,9 +1,7 @@
 //! 标准 REST 事实到纯规划器的转换；不执行请求或编排轮询。
 use crate::{AdapterError, FillPage, OrderSnapshot};
-use grid_core::fees::FeeAsset;
-use grid_core::model::amount::AssetAmount;
 use grid_core::model::state::OrderStatus;
-use grid_core::polling::{ObservedOrder, PollingStatus, RawFee, RawFill};
+use grid_core::polling::{ObservedOrder, PollingStatus, RawFill};
 
 impl OrderSnapshot {
     /// pages 为按游标顺序取得的连续页；最后一页未完成则继续等待。
@@ -34,31 +32,16 @@ impl OrderSnapshot {
                 {
                     return Err(AdapterError::InvalidOrder("foreign order fill".into()));
                 }
-                let fee = fill
-                    .fee
-                    .as_ref()
-                    .map(|fee| {
-                        let asset = match &fee.asset {
-                            FeeAsset::Base => self.key.instrument.base_asset.clone(),
-                            FeeAsset::Quote => self.key.instrument.quote_asset.clone(),
-                            FeeAsset::Third(asset) => asset.clone(),
-                        };
-                        if asset.is_empty() {
-                            return Err(AdapterError::InvalidOrder("missing fee asset".into()));
-                        }
-                        Ok(RawFee {
-                            asset,
-                            amount: AssetAmount::new(fee.amount).map_err(|_| {
-                                AdapterError::InvalidOrder("invalid raw fee".into())
-                            })?,
-                        })
-                    })
-                    .transpose()?;
+                if let Some(fee) = &fill.fee
+                    && fee.asset.is_empty()
+                {
+                    return Err(AdapterError::InvalidOrder("missing fee asset".into()));
+                }
                 fills.push(RawFill {
                     key: fill.fill_key.clone(),
                     qty: fill.qty,
                     quote: fill.quote,
-                    fee,
+                    fee: fill.fee.clone(),
                 });
             }
         }

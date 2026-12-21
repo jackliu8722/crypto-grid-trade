@@ -83,14 +83,12 @@ pub fn route_cost(
             orders: 0,
             is_exchange_info: false,
         }),
-        (&Method::GET, "/api/v3/account") | (&Method::GET, "/api/v3/account/commission") => {
-            Some(RouteCost {
-                weight: 20,
-                raw_requests: 1,
-                orders: 0,
-                is_exchange_info: false,
-            })
-        }
+        (&Method::GET, "/api/v3/account") => Some(RouteCost {
+            weight: 20,
+            raw_requests: 1,
+            orders: 0,
+            is_exchange_info: false,
+        }),
         _ => None,
     }
 }

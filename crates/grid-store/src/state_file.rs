@@ -10,8 +10,9 @@ use serde::de::{DeserializeOwned, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::StoreError;
-use crate::layout::{FileLock, create_dir_mode_with_sync, create_private_file, validate_id};
-use crate::snapshot::sync_dir;
+use crate::layout::{
+    FileLock, create_dir_mode_with_sync, create_private_file, sync_dir, validate_id,
+};
 
 pub const STATE_SCHEMA_VERSION: u32 = 1;
 const STATE_FILE: &str = "state.json";

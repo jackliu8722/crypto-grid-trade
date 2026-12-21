@@ -55,8 +55,6 @@ fn adapter_with(
             account: account(acc_id),
             endpoints: Endpoints {
                 rest: server.base_url.clone(),
-                ws_streams: String::new(),
-                ws_api: String::new(),
             },
             credentials: Credentials {
                 api_key: "fake-key".to_owned(),

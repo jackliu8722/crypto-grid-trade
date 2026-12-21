@@ -1,24 +1,22 @@
-//! 契约 G3–G10、G13、G14、H1：REST 映射与成交/费用事实。
-
-use std::str::FromStr;
+//! 契约 G3–G10、G13、H1：REST 映射与成交/费用事实。
 
 use exchange_api::{
     AdapterError, BalanceSnapshot, CancelObservation, FillPage, FillRecord, OrderFillQuery,
     OrderSnapshot, PreparedOrder, QueryObservation, RejectReason, SubmitObservation,
 };
-use grid_core::fees::{ActualFee, FeeAsset, FeeEstimate};
-use grid_core::model::amount::{BaseQty, QuoteAmount};
+use grid_core::model::amount::{AssetAmount, BaseQty, QuoteAmount};
 use grid_core::model::ids::{AccountKey, FillKey, InstrumentId, OrderKey, TimestampMillis};
 use grid_core::model::market::BookSnapshot;
 use grid_core::model::order::OrderSide;
 use grid_core::model::state::OrderStatus;
+use grid_core::polling::RawFee;
 use http::Method;
 use rust_decimal::Decimal;
 use serde_json::json;
 
 use crate::error::ErrorClass;
 use crate::mapping::{client_order_id_valid, fee_asset, order_status, symbol};
-use crate::models::{AccountResponse, CommissionResponse, OrderResponse, TradeResponse};
+use crate::models::{AccountResponse, OrderResponse, TradeResponse};
 use crate::rules::fetch_book;
 use crate::transport::{TransportCtx, call, decimal_string, params};
 
@@ -51,51 +49,7 @@ pub async fn balances(ctx: &TransportCtx<'_>) -> Result<Vec<BalanceSnapshot>, Ad
     Ok(balances)
 }
 
-/// 契约 G14：账户费率 → 保守 maker 费率（standard + tax）。
-/// 扣费资产按账户折扣与方向推断；仅用于估算，实际费用以成交明细为准。
-pub async fn estimate_fees(
-    ctx: &TransportCtx<'_>,
-    draft: &exchange_api::OrderDraft,
-) -> Result<FeeEstimate, AdapterError> {
-    let response: CommissionResponse = call(
-        ctx,
-        "/api/v3/account/commission",
-        Method::GET,
-        params([("symbol", json!(symbol(&draft.instrument)))]),
-        true,
-    )
-    .await
-    .map_err(|e| e.into_adapter_error())?;
-    let standard =
-        Decimal::from_str(&response.standard.maker).map_err(|_| AdapterError::Unsupported)?;
-    let tax = response
-        .tax
-        .as_ref()
-        .map(|t| Decimal::from_str(&t.maker))
-        .transpose()
-        .map_err(|_| AdapterError::Unsupported)?
-        .unwrap_or(Decimal::ZERO);
-    let asset = if response
-        .discount
-        .as_ref()
-        .is_some_and(|d| d.enabled_for_account)
-    {
-        FeeAsset::Third("BNB".to_owned())
-    } else {
-        match draft.side {
-            OrderSide::Buy => FeeAsset::Base,
-            OrderSide::Sell => FeeAsset::Quote,
-        }
-    };
-    Ok(FeeEstimate {
-        side: draft.side,
-        asset,
-        conservative_rate: standard.saturating_add(tax),
-        valid_until: TimestampMillis(ctx.clock.now_ms().saturating_add(60_000)),
-    })
-}
-
-/// 契约 G2、G3、G4–G6：原生 maker-only 下单。
+/// 原生 maker-only 下单。
 pub async fn place_maker(
     ctx: &TransportCtx<'_>,
     request: &PreparedOrder,
@@ -304,17 +258,16 @@ pub async fn order_fills(
         }
         // 即使费用资产缺失，出现的费用数量也必须合法；缺任一字段保留 None。
         let commission = trade.commission.as_deref().map(parse_decimal).transpose()?;
-        let fee = commission
-            .zip(fee_asset(
-                trade.commission_asset.as_deref(),
-                &query.key.instrument,
-            ))
-            .map(|(amount, asset)| ActualFee {
+        let fee = match (
+            commission,
+            fee_asset(trade.commission_asset.as_deref(), &query.key.instrument),
+        ) {
+            (Some(amount), Some(asset)) => Some(RawFee {
                 asset,
-                amount,
-                valuation: None,
-                recovered: true,
-            });
+                amount: AssetAmount::new(amount).map_err(|_| unavailable_facts())?,
+            }),
+            _ => None,
+        };
         fills.push(FillRecord {
             fill_key: FillKey::new(
                 query.key.account.clone(),

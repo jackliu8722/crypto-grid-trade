@@ -399,6 +399,30 @@ A13 仅验证未知请求沿原 ID 反复查询、NotFound 不重发、后续 Fo
 
 未验证边界：所有网络交互均使用本地模拟 HTTP 与虚构凭证；未连接真实 Binance 账户/Testnet、未执行真实下单或部署；Task 6（清理旧事件/WS/账本路径）与 Task 7（A01–A23 完整逐项核验）尚待执行。
 
+## Task 6：删除旧事件驱动路径与文档对齐（2026-12-21）
+
+完成旧事件驱动、WS/私有流、日志账本、快照、独立恢复协调器与估费路径的整体退役清理，并同步更新工程契约与历史参考文档：
+
+1. **各 crate 旧路径清理与费用契约统一**：
+   - `grid-core`：删除 `fees`/`funds`/`risk`/`settlement`/`strategy`/`model::{batch,event}` 及其对应旧测试与支持代码；仅保留 `grid`、`model`、`polling`。
+   - `exchange-api`：删除 `estimate_fees`、`validate_order`、`subscribe`、`healthy_private_stream`、`AdapterEventStream`、`SubscriptionRequest` 及旧闭环/共享流测试；将 `FillRecord.fee` 统一为 `Option<grid_core::polling::RawFee>`，并在 `rest_contract` 补充能力缺口拒绝校验。
+   - `grid-store`：删除 `checksum`/`journal`/`ledger`/`record`/`segments`/`snapshot`、旧 `DataLayout`/`verify_permissions` 及旧账本测试；保留 `StateRoot`、`StateFile` 原子提交、目录/文件锁、权限断言、硬链接/符号链接检查与旧目录兼容拒绝（不删除、不隐式迁移存量目录）；移除未用直连依赖 `sha2`。
+   - `grid-runtime`：删除 `clock`/`coordinator`/`error`/`persist`/`recovery`/`tasks` 及旧 `commit_gate`/`crash_windows`/`recovery` 等测试；仅保留 `executor` 与 `poller`；移除未用运行时直连依赖 `serde`。
+   - `adapter-binance` 与 `grid-app`：删除 `streams.rs`、`tests/streams.rs`、`tests/support/mock_ws.rs`、`/api/v3/account/commission` 估费与 `Endpoints::{ws_streams, ws_api}`；`rest::order_fills` 直接构建 `RawFee`；移除 `futures-util` 与 `tokio-tungstenite` 开发依赖。
+2. **`Cargo.lock` 裁剪说明**：只移除上述 4 条不再使用的 workspace 直连依赖边（`adapter-binance -> futures-util`、`adapter-binance -> tokio-tungstenite`、`grid-runtime -> serde`、`grid-store -> sha2`），零版本升级、零新增依赖包。官方 `binance-sdk = "=80.1.0"` 自身在 `Cargo.lock` 中仍传递包含 `tokio-tungstenite` 与 `futures-util`，但本仓库各 crate 已不含任何 WS 依赖声明或 WS 代码。
+3. **文档与契约对齐**：在[第二阶段设计补遗](superpowers/specs/2026-12-01-phase2-reliable-runtime-design.md)与[第三阶段设计补遗](superpowers/specs/2026-12-02-phase3-binance-adapter-design.md)文首增加历史参考提示；更新[AGENTS.md](../AGENTS.md) 为六个 crate 及 REST-only 依赖边界（不写入任务进度或测试数量）；更新[开发规划](development-plan.md) 进度与未决事项。
+
+| 实际命令 | 结果 |
+| --- | --- |
+| `cargo fmt --all -- --check` | 退出码 0 |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | 退出码 0 |
+| `cargo build --workspace --locked` | 退出码 0 |
+| `cargo +1.89.0 check --workspace --all-targets --locked` | 退出码 0 |
+| `cargo test --workspace --locked` | 退出码 0；359 passed / 0 failed / 0 ignored（清理后全仓保留测试，含本地 HTTP `e2e`、启动、控制、`status`、日志与存储安全测试） |
+| `git diff --check` | 退出码 0，无空白诊断 |
+
+未验证边界：所有网络验证仅使用本地模拟 HTTP 与虚构凭证；未连接真实 Binance 账户/Testnet、未执行真实下单、推送或部署；Task 7（A01–A23 完整逐项验收与最终验证记录）尚待执行。
+
 ---
 
 ## 旧版历史记录（2026-12-02）

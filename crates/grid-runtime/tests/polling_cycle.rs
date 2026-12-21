@@ -3,7 +3,6 @@ mod domain;
 mod support;
 
 use exchange_api::{AdapterError, FillPage, FillRecord, OrderSnapshot, QueryObservation};
-use grid_core::fees::{ActualFee, FeeAsset};
 use grid_core::model::ids::*;
 use grid_core::model::market::MarketKind;
 use grid_core::model::order::OrderSide;
@@ -73,11 +72,9 @@ fn fill(o: &PollingOrder, id: &str, qty: &str, quote: &str, fee: bool) -> FillRe
         ),
         qty: qty.parse().unwrap(),
         quote: quote.parse().unwrap(),
-        fee: fee.then_some(ActualFee {
-            asset: FeeAsset::Base,
+        fee: fee.then_some(RawFee {
+            asset: "BTC".into(),
             amount: "0.0001".parse().unwrap(),
-            valuation: None,
-            recovered: false,
         }),
         at: TimestampMillis(100000),
     }

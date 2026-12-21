@@ -92,8 +92,6 @@ fn adapter(config: &PreparedConfig, venue: &Venue, account: usize) -> BinanceAda
         account: config.accounts[account].key.clone(),
         endpoints: Endpoints {
             rest: venue.http.base_url.clone(),
-            ws_streams: String::new(),
-            ws_api: String::new(),
         },
         credentials: Credentials {
             api_key: "fictional-key".into(),

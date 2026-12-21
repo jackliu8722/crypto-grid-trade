@@ -5,11 +5,10 @@ mod support;
 use exchange_api::{
     AdapterError, CancelObservation, FillPage, FillRecord, OrderSnapshot, QueryObservation,
 };
-use grid_core::fees::{ActualFee, FeeAsset};
 use grid_core::model::ids::{FillKey, TimestampMillis};
 use grid_core::model::order::OrderSide;
 use grid_core::model::state::OrderStatus;
-use grid_core::polling::{PollingOrder, PollingState, PollingStatus, notional};
+use grid_core::polling::{PollingOrder, PollingState, PollingStatus, RawFee, notional};
 use grid_runtime::executor::{ExecutionError, PairExecution, PollingRuntime, StrategyStatus};
 use grid_runtime::poller::PairPollingConfig;
 use grid_store::state_file::{AccountState, StateFile};
@@ -97,11 +96,9 @@ fn terminal(a: &MockAdapter, o: &PollingOrder, qty: &str, quote: &str, fee: bool
                 ),
                 qty: qty.parse().unwrap(),
                 quote: quote.parse().unwrap(),
-                fee: fee.then_some(ActualFee {
-                    asset: FeeAsset::Quote,
+                fee: fee.then_some(RawFee {
+                    asset: "USDT".into(),
                     amount: "0.01".parse().unwrap(),
-                    valuation: None,
-                    recovered: false,
                 }),
                 at: TimestampMillis(103000),
             }]

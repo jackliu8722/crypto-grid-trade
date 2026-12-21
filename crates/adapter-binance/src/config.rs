@@ -48,12 +48,10 @@ impl fmt::Debug for Clock {
     }
 }
 
-/// REST 端点必须注入；WS 字段仅为旧流接口保留，不参与 REST 构造校验。
+/// REST 端点必须显式注入。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Endpoints {
     pub rest: String,
-    pub ws_streams: String,
-    pub ws_api: String,
 }
 
 /// 凭证；`Debug` 只报告存在性，不输出值。

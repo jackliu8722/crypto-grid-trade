@@ -7,7 +7,7 @@ use grid_core::model::ids::{FillKey, TimestampMillis};
 use grid_core::model::order::OrderSide;
 use grid_core::model::state::OrderStatus;
 use grid_core::polling::{
-    GridPhase, PollingOrder, PollingState, PollingStatus, budget_used, notional,
+    GridPhase, PollingOrder, PollingState, PollingStatus, RawFee, budget_used, notional,
 };
 use grid_runtime::executor::PollingRuntime;
 use grid_runtime::poller::PairPollingConfig;
@@ -97,11 +97,9 @@ fn filled(adapter: &MockAdapter, order: &PollingOrder) {
             ),
             qty: order.qty,
             quote,
-            fee: Some(grid_core::fees::ActualFee {
-                asset: grid_core::fees::FeeAsset::Quote,
+            fee: Some(RawFee {
+                asset: "USDT".into(),
                 amount: "0".parse().unwrap(),
-                valuation: None,
-                recovered: false,
             }),
             at: TimestampMillis(100000),
         }],

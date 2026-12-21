@@ -1,12 +1,8 @@
-//! Task 2：纯映射与错误分类的 fixture 测试（无网络）。
+//! 纯映射与错误分类的 fixture 测试（无网络）。
 
 use adapter_binance::error::ErrorClass;
 use adapter_binance::mapping::classify_code_msg;
-use adapter_binance::mapping::{
-    client_order_id_valid, fee_asset, instrument_from_symbol, order_status,
-    reject_reason_from_stream, symbol,
-};
-use grid_core::fees::FeeAsset;
+use adapter_binance::mapping::{client_order_id_valid, fee_asset, order_status, symbol};
 use grid_core::model::ids::InstrumentId;
 use grid_core::model::market::MarketKind;
 use grid_core::model::state::OrderStatus;
@@ -16,10 +12,8 @@ fn btc() -> InstrumentId {
 }
 
 #[test]
-fn identifiers_are_mapped_both_ways() {
+fn instrument_maps_to_exchange_symbol() {
     assert_eq!(symbol(&btc()), "BTCUSDT");
-    assert_eq!(instrument_from_symbol("btcusdt", &[btc()]), Some(btc()));
-    assert_eq!(instrument_from_symbol("ETHUSDT", &[btc()]), None);
 }
 
 #[test]
@@ -53,27 +47,11 @@ fn order_status_table_is_exhaustive_and_does_not_guess() {
 
 #[test]
 fn fee_asset_is_reported_faithfully() {
-    assert_eq!(fee_asset(Some("USDT"), &btc()), Some(FeeAsset::Quote));
-    assert_eq!(fee_asset(Some("BTC"), &btc()), Some(FeeAsset::Base));
-    assert_eq!(
-        fee_asset(Some("BNB"), &btc()),
-        Some(FeeAsset::Third("BNB".to_owned()))
-    );
+    assert_eq!(fee_asset(Some("usdt"), &btc()), Some("USDT".to_owned()));
+    assert_eq!(fee_asset(Some("btc"), &btc()), Some("BTC".to_owned()));
+    assert_eq!(fee_asset(Some("bnb"), &btc()), Some("BNB".to_owned()));
     assert_eq!(fee_asset(None, &btc()), None);
     assert_eq!(fee_asset(Some(""), &btc()), None);
-}
-
-#[test]
-fn stream_reject_reasons_are_machine_readable() {
-    assert_eq!(
-        reject_reason_from_stream("WOULD_MATCH_IMMEDIATELY"),
-        Some(adapter_binance::error::ErrorClass::MakerWouldTake)
-    );
-    assert_eq!(
-        reject_reason_from_stream("INSUFFICIENT_BALANCES"),
-        Some(adapter_binance::error::ErrorClass::InsufficientFunds)
-    );
-    assert_eq!(reject_reason_from_stream("NONE"), None);
 }
 
 #[test]

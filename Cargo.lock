@@ -8,7 +8,6 @@ version = "0.1.0"
 dependencies = [
  "binance-sdk",
  "exchange-api",
- "futures-util",
  "grid-core",
  "grid-runtime",
  "grid-store",
@@ -17,7 +16,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
- "tokio-tungstenite",
 ]
 
 [[package]]
@@ -789,7 +787,6 @@ dependencies = [
  "grid-core",
  "grid-store",
  "rust_decimal",
- "serde",
  "serde_json",
  "tokio",
 ]
@@ -800,7 +797,6 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
- "sha2",
 ]
 
 [[package]]

@@ -10,7 +10,7 @@ pub enum MarketKind {
     Perpetual,
 }
 
-/// 静态交易规则；动态限制由 Adapter 的 validate_order 返回。
+/// 静态交易规则；动态限制由交易所下单时最终执行并返回明确拒绝。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstrumentRules {
     /// None 表示交易所禁用对应价格边界；旧持久化规则缺字段时保持无边界。

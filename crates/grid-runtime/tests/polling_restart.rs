@@ -7,7 +7,7 @@ mod support;
 
 use exchange_api::{AdapterError, QueryObservation, RejectReason, SubmitObservation};
 use grid_core::model::ids::TimestampMillis;
-use grid_core::polling::{PollingState, PollingStatus};
+use grid_core::polling::{PollingState, PollingStatus, RawFee};
 use grid_runtime::executor::{ExecutionError, PollingRuntime};
 use grid_runtime::poller::PairPollingConfig;
 use grid_store::state_file::{AccountState, StateFile};
@@ -308,11 +308,9 @@ fn repeated_not_found_keeps_original_unknown_until_a_later_found_fact() {
                 ),
                 qty: unknown.qty,
                 quote,
-                fee: Some(grid_core::fees::ActualFee {
-                    asset: grid_core::fees::FeeAsset::Quote,
+                fee: Some(RawFee {
+                    asset: "USDT".into(),
                     amount: "0.01".parse().unwrap(),
-                    valuation: None,
-                    recovered: true,
                 }),
                 at: TimestampMillis(106000),
             }],
@@ -564,11 +562,9 @@ fn restarted_old_sell_cancel_fact_does_not_automatically_replace_remaining_quant
                 ),
                 qty: "0.02".parse().unwrap(),
                 quote: "19.4".parse().unwrap(),
-                fee: Some(grid_core::fees::ActualFee {
-                    asset: grid_core::fees::FeeAsset::Quote,
+                fee: Some(RawFee {
+                    asset: "USDT".into(),
                     amount: "0.01".parse().unwrap(),
-                    valuation: None,
-                    recovered: false,
                 }),
                 at: TimestampMillis(160001),
             }],
@@ -942,11 +938,9 @@ fn multiple_downtime_terminal_buys_only_submit_total_buy_deficit_after_all_queri
                     ),
                     qty: o.qty,
                     quote,
-                    fee: Some(grid_core::fees::ActualFee {
-                        asset: grid_core::fees::FeeAsset::Base,
+                    fee: Some(RawFee {
+                        asset: "BTC".into(),
                         amount: "0.0001".parse().unwrap(),
-                        valuation: None,
-                        recovered: false,
                     }),
                     at: TimestampMillis(100000),
                 }],
@@ -1145,11 +1139,9 @@ fn downtime_terminal_orders_leave_old_successors_manual_across_restarts() {
                     ),
                     qty: done.qty,
                     quote,
-                    fee: Some(grid_core::fees::ActualFee {
-                        asset: grid_core::fees::FeeAsset::Quote,
+                    fee: Some(RawFee {
+                        asset: "USDT".into(),
                         amount: "0.01".parse().unwrap(),
-                        valuation: None,
-                        recovered: false,
                     }),
                     at: TimestampMillis(99000),
                 }],

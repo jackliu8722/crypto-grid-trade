@@ -18,7 +18,7 @@ pub enum AmountError {
     NonPositivePrice,
     /// 数量或金额不允许为负。
     NegativeQuantity,
-    /// 留币比例超出 `[0, 1]`。
+    /// 卖出比例超出 `(0, 1]`。
     RatioOutOfRange,
     /// 除数或步长非正。
     InvalidDivisor,
@@ -32,7 +32,7 @@ impl fmt::Display for AmountError {
             Self::InvalidDecimal(s) => write!(f, "invalid decimal: {s}"),
             Self::NonPositivePrice => write!(f, "price must be positive"),
             Self::NegativeQuantity => write!(f, "quantity must not be negative"),
-            Self::RatioOutOfRange => write!(f, "retention ratio must be within [0, 1]"),
+            Self::RatioOutOfRange => write!(f, "sell ratio must be within (0, 1]"),
             Self::InvalidDivisor => write!(f, "divisor must be positive"),
             Self::Overflow => write!(f, "decimal overflow"),
         }
@@ -56,18 +56,6 @@ fn validate_price(value: Decimal) -> Result<(), AmountError> {
 fn validate_non_negative(value: Decimal) -> Result<(), AmountError> {
     if value < Decimal::ZERO {
         Err(AmountError::NegativeQuantity)
-    } else {
-        Ok(())
-    }
-}
-
-fn validate_any(_: Decimal) -> Result<(), AmountError> {
-    Ok(())
-}
-
-fn validate_ratio(value: Decimal) -> Result<(), AmountError> {
-    if value < Decimal::ZERO || value > Decimal::ONE {
-        Err(AmountError::RatioOutOfRange)
     } else {
         Ok(())
     }
@@ -183,16 +171,6 @@ decimal_newtype!(
     /// 原始费用资产数量，币种保存在费用事实中，非负。
     AssetAmount,
     validate_non_negative
-);
-decimal_newtype!(
-    /// 已实现损益（计价币），允许负数。
-    QuotePnl,
-    validate_any
-);
-decimal_newtype!(
-    /// 利润留币比例，范围 `[0, 1]`。
-    RetentionRatio,
-    validate_ratio
 );
 
 /// 价格向上对齐到 `tick` 的整数倍；按步长运算，不以小数位数替代。

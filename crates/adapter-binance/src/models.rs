@@ -61,28 +61,6 @@ pub struct AccountResponse {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-pub struct CommissionRates {
-    pub maker: String,
-    pub taker: String,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-pub struct CommissionDiscount {
-    #[serde(rename = "enabledForAccount", default)]
-    pub enabled_for_account: bool,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-pub struct CommissionResponse {
-    #[serde(rename = "standardCommission")]
-    pub standard: CommissionRates,
-    #[serde(rename = "taxCommission", default)]
-    pub tax: Option<CommissionRates>,
-    #[serde(default)]
-    pub discount: Option<CommissionDiscount>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
 pub struct BookTickerResponse {
     pub symbol: String,
     #[serde(rename = "bidPrice")]
