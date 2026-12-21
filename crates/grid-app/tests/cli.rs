@@ -378,7 +378,7 @@ fn cli_run_and_strategy_stop_cancels_orders_and_cleans_socket() {
     let data_dir = fixture.0.join("d");
     let sock = data_dir.join(CONTROL_SOCKET_FILE);
 
-    let child = Command::new(env!("CARGO_BIN_EXE_grid"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_grid"))
         .args(["run", "--config", "grid.toml"])
         .current_dir(&fixture.0)
         .env("GRID_TEST_KEY", "FICTIONAL_PROCESS_KEY_SENTINEL")
@@ -387,9 +387,19 @@ fn cli_run_and_strategy_stop_cancels_orders_and_cleans_socket() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let mut guard = ChildGuard(Some(child));
 
-    assert!(wait_until(5_000, || sock.exists() && venue.posts().len() == 2));
+    let ready = wait_until(15_000, || sock.exists() && venue.posts().len() == 2);
+    if !ready {
+        let exited = child.try_wait().unwrap().map(|s| s.code());
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!(
+            "child did not reach Pass 1 ready state within 15s (exited={exited:?}, sock_exists={}, posts={})",
+            sock.exists(),
+            venue.posts().len()
+        );
+    }
+    let mut guard = ChildGuard(Some(child));
 
     let stop_out = Command::new(env!("CARGO_BIN_EXE_grid"))
         .args([
@@ -453,7 +463,7 @@ fn cli_run_sigterm_exits_cleanly_preserving_open_orders_and_unstopped_state() {
     let data_dir = fixture.0.join("d");
     let sock = data_dir.join(CONTROL_SOCKET_FILE);
 
-    let child = Command::new(env!("CARGO_BIN_EXE_grid"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_grid"))
         .args(["run", "--config", "grid.toml"])
         .current_dir(&fixture.0)
         .env("GRID_TEST_KEY", "FICTIONAL_TERM_KEY_SENTINEL")
@@ -463,15 +473,26 @@ fn cli_run_sigterm_exits_cleanly_preserving_open_orders_and_unstopped_state() {
         .spawn()
         .unwrap();
     let pid = child.id();
-    let mut guard = ChildGuard(Some(child));
 
     // Wait for Pass 1 to finish placing orders and persisting state.json.
     let state_file = data_dir.join("binance/primary/state.json");
-    assert!(wait_until(5_000, || {
+    let ready = wait_until(15_000, || {
         sock.exists()
             && venue.posts().len() == 2
             && std::fs::read_to_string(&state_file).is_ok_and(|s| s.contains("\"status\":\"Open\""))
-    }));
+    });
+    if !ready {
+        let exited = child.try_wait().unwrap().map(|s| s.code());
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!(
+            "child did not reach Pass 1 ready state within 15s (exited={exited:?}, sock_exists={}, posts={}, state_exists={})",
+            sock.exists(),
+            venue.posts().len(),
+            state_file.exists()
+        );
+    }
+    let mut guard = ChildGuard(Some(child));
 
     let kill_status = Command::new("kill")
         .args(["-TERM", &pid.to_string()])

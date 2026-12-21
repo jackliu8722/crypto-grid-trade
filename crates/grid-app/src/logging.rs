@@ -44,6 +44,7 @@ pub enum LastErrorCode {
     QueryTimeoutBook,
     QueryRateLimited,
     QueryLocalDeferred,
+    ActionLocalDeferred,
     QueryUnauthorized,
     QueryUnavailable,
     QueryInvalidObservation,
@@ -68,6 +69,7 @@ impl LastErrorCode {
             Self::QueryTimeoutBook => "query_timeout_book",
             Self::QueryRateLimited => "query_rate_limited",
             Self::QueryLocalDeferred => "query_local_deferred",
+            Self::ActionLocalDeferred => "action_local_deferred",
             Self::QueryUnauthorized => "query_unauthorized",
             Self::QueryUnavailable => "query_unavailable",
             Self::QueryInvalidObservation => "query_invalid_observation",
@@ -265,24 +267,29 @@ impl StatusMetaStore {
                         if validate_id(strategy_id).is_err() {
                             continue;
                         }
-                        let already_stopped = pre
+                        let pre_info = pre
                             .strategies
-                            .get(&(account_key.clone(), strategy_id.clone()))
-                            .is_some_and(|s| s.already_stopped);
+                            .get(&(account_key.clone(), strategy_id.clone()));
+                        let already_stopped = pre_info.is_some_and(|s| s.already_stopped);
+                        let was_deferred = pre_info.is_some_and(|s| s.was_deferred);
                         let strat = entry.strategies.entry(strategy_id.clone()).or_default();
                         match execution {
                             PairExecution::NotDue { .. } => {}
                             PairExecution::Executed { .. } => {
                                 if !already_stopped {
-                                    strat.last_query_at = Some(at.0);
                                     strat.last_error = None;
-                                    entry.last_query_at = Some(at.0);
+                                    if !was_deferred {
+                                        strat.last_query_at = Some(at.0);
+                                        entry.last_query_at = Some(at.0);
+                                    }
                                 }
                             }
                             PairExecution::Deferred { .. } => {
-                                strat.last_query_at = Some(at.0);
-                                strat.last_error = Some(LastErrorCode::QueryLocalDeferred);
-                                entry.last_query_at = Some(at.0);
+                                strat.last_error = Some(LastErrorCode::ActionLocalDeferred);
+                                if !was_deferred {
+                                    strat.last_query_at = Some(at.0);
+                                    entry.last_query_at = Some(at.0);
+                                }
                             }
                             PairExecution::QueryFailed(error) => {
                                 strat.last_query_at = Some(at.0);
@@ -298,6 +305,22 @@ impl StatusMetaStore {
             }
         }
         if self.file != before {
+            self.dirty = true;
+        }
+    }
+
+    pub fn record_account_error(&mut self, account_key: &AccountKey, error: AccountRunError) {
+        if validate_id(&account_key.account_id).is_err() {
+            return;
+        }
+        let code = LastErrorCode::from(error);
+        let entry = self
+            .file
+            .accounts
+            .entry(account_key.account_id.clone())
+            .or_default();
+        if entry.last_error != Some(code) {
+            entry.last_error = Some(code);
             self.dirty = true;
         }
     }
@@ -384,6 +407,7 @@ struct BatchPreSnapshot {
 #[derive(Clone)]
 struct StrategyPreSnapshot {
     already_stopped: bool,
+    was_deferred: bool,
     orders: BTreeMap<String, OrderPreSnapshot>,
     batches: BTreeMap<String, BatchPreSnapshot>,
 }
@@ -403,6 +427,7 @@ impl PassSnapshot {
             for (strategy_id, state) in &account_state.strategies {
                 let already_stopped =
                     app.strategy_status(account_key, strategy_id) == Some(StrategyStatus::Stopped);
+                let was_deferred = app.strategy_has_deferred(account_key, strategy_id);
                 let orders = state
                     .orders
                     .iter()
@@ -432,6 +457,7 @@ impl PassSnapshot {
                     (account_key.clone(), strategy_id.clone()),
                     StrategyPreSnapshot {
                         already_stopped,
+                        was_deferred,
                         orders,
                         batches,
                     },

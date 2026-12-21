@@ -496,3 +496,122 @@ async fn signal_shutdown_mid_run_once_lets_current_save_finish_cleanly_without_r
     assert!(reports.values().all(|r| r.result().is_ok()));
     assert!(!app.has_blocked_account());
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bootstrap_failure_never_binds_control_socket_or_creates_logs() {
+    use grid_app::logging::LOGS_DIR_NAME;
+
+    let dir = ShortTempDir::new("bootfail");
+    let data_dir = dir.0.join("d");
+    // Incompatible legacy directory triggers preflight Bootstrap(State) error.
+    std::fs::create_dir_all(data_dir.join("binance/primary/spot")).unwrap();
+
+    let venue = Venue::new();
+    venue.symbol("BTCUSDT", "BTC");
+    let toml = single_pair_config(&data_dir, &venue.http.base_url, 60_000);
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let err = run_configured_controlled(
+        &toml,
+        |_| Some("fictional-cred".into()),
+        Clock::fixed(100_000),
+        |_| std::future::ready(()),
+        shutdown_rx,
+        |_| false,
+    )
+    .await
+    .unwrap_err();
+
+    assert!(matches!(err, RunError::Bootstrap(_)), "{err:?}");
+    assert!(!data_dir.join(CONTROL_SOCKET_FILE).exists());
+    assert!(!data_dir.join(LOGS_DIR_NAME).exists());
+    assert!(venue.requests().is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn control_stop_store_failure_records_account_error_in_status_meta() {
+    use grid_app::view::read_status;
+    use grid_store::state_file::AccountStateLayout;
+
+    let dir = ShortTempDir::new("stoperr");
+    let data_dir = dir.0.join("d");
+    let venue = Arc::new(Venue::new());
+    venue.symbol("BTCUSDT", "BTC");
+
+    let toml = single_pair_config(&data_dir, &venue.http.base_url, 60_000);
+    let now = Arc::new(AtomicU64::new(100_000));
+    let clk = now.clone();
+    let clock = Clock::new(Arc::new(move || clk.load(Ordering::Relaxed)));
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let pass = Arc::new(AtomicUsize::new(0));
+    let pass_ref = pass.clone();
+    let (sleep_tx, mut sleep_rx) = watch::channel(0usize);
+    let sleep_pass = pass.clone();
+    let allow_sleep = Arc::new(Notify::new());
+    let allow_sleep_ref = allow_sleep.clone();
+    let now_sleep = now.clone();
+
+    let handle = tokio::spawn(async move {
+        run_configured_controlled(
+            &toml,
+            |_| Some("fictional-cred".into()),
+            clock,
+            move |d| {
+                let tx = sleep_tx.clone();
+                let current_pass = sleep_pass.clone();
+                let allow = allow_sleep_ref.clone();
+                let clk = now_sleep.clone();
+                async move {
+                    let _ = tx.send(current_pass.load(Ordering::Relaxed));
+                    allow.notified().await;
+                    let ms = u64::try_from(d.as_millis()).unwrap();
+                    clk.fetch_add(ms, Ordering::Relaxed);
+                }
+            },
+            shutdown_rx,
+            move |_| {
+                pass_ref.fetch_add(1, Ordering::Relaxed);
+                false
+            },
+        )
+        .await
+    });
+
+    sleep_rx
+        .wait_for(|&p| p >= 1)
+        .await
+        .expect("loop entered sleep after Pass 1");
+    assert_eq!(venue.posts().len(), 2);
+
+    // Block state saves before sending control stop so request_stop_by_id hits AccountRunError::Store.
+    let layout = AccountStateLayout::new(
+        &data_dir,
+        &AccountIdentity {
+            exchange_id: "binance".into(),
+            account_id: "primary".into(),
+        },
+    )
+    .unwrap();
+    std::fs::create_dir(&layout.temp_path).unwrap();
+
+    let outcome = request_strategy_stop(&data_dir, "btc").await.unwrap();
+    assert_eq!(outcome, StopOutcome::RuntimeError);
+
+    let err = tokio::time::timeout(Duration::from_secs(2), handle)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err, RunError::AllAccountsBlocked);
+
+    std::fs::remove_dir(&layout.temp_path).unwrap();
+    let status_text = read_status(&data_dir).unwrap();
+    assert!(
+        status_text.contains("account=binance/primary")
+            && status_text.contains("last_error=account_store_error"),
+        "{status_text}"
+    );
+}

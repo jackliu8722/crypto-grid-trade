@@ -115,6 +115,10 @@ impl PollingRuntime {
         self.blocked || self.store.is_none()
     }
 
+    pub fn has_deferred(&self, id: &str) -> bool {
+        self.deferred.contains_key(id)
+    }
+
     pub fn next_due_at(
         &self,
         configs: &BTreeMap<String, PairPollingConfig>,

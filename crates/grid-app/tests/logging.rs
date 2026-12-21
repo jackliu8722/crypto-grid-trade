@@ -324,16 +324,21 @@ async fn deferred_rate_limit_action_is_logged_with_local_reason() {
     let clk = now.clone();
     let clock = Clock::new(Arc::new(move || clk.load(Ordering::Relaxed)));
     let now_sleep = now.clone();
+    let defer_dir = data_dir.clone();
     let (_tx, rx) = watch::channel(false);
     let passes = Arc::new(AtomicUsize::new(0));
     let passes_chk = passes.clone();
     let terminal = SharedTerminal::default();
+    let observed_pass1_status = Arc::new(Mutex::new(None));
+    let observed_pass1_slot = observed_pass1_status.clone();
 
     let exit = run_configured_observed(
         &toml,
         |_| Some("FICTIONAL_CRED".into()),
         clock,
         move |d| {
+            let status_snapshot = read_status(&defer_dir).unwrap();
+            *observed_pass1_slot.lock().unwrap() = Some(status_snapshot);
             let ms = u64::try_from(d.as_millis()).unwrap();
             now_sleep.fetch_add(ms, Ordering::Relaxed);
             std::future::ready(())
@@ -345,6 +350,21 @@ async fn deferred_rate_limit_action_is_logged_with_local_reason() {
     .await
     .unwrap();
     assert_eq!(exit, LoopExit::StoppedByCaller);
+
+    let pass1_status = observed_pass1_status.lock().unwrap().take().unwrap();
+    assert!(
+        pass1_status.contains("last_query_at=100000")
+            && pass1_status.contains("last_error=action_local_deferred")
+            && !pass1_status.contains("query_local_deferred"),
+        "unexpected Pass 1 deferred status:\n{pass1_status}"
+    );
+    let pass2_status = read_status(&data_dir).unwrap();
+    assert!(
+        pass2_status.contains("last_query_at=100000")
+            && !pass2_status.contains("last_query_at=110000")
+            && pass2_status.contains("last_error=none"),
+        "deferred resume pass must preserve original last_query_at and clear last_error:\n{pass2_status}"
+    );
 
     let log_text =
         std::fs::read_to_string(data_dir.join(LOGS_DIR_NAME).join(LOG_FILE_NAME)).unwrap();

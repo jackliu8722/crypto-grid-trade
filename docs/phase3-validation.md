@@ -483,6 +483,26 @@ A13 仅验证未知请求沿原 ID 反复查询、NotFound 不重发、后续 Fo
 
 未验证边界与授权说明：本验收完成仅证明本地软件契约与模拟 HTTP 闭环通过，**不授予真实 Binance 账户访问、Testnet 访问、实盘下单、部署、推送、PR 或合并权限**；A13 自动同 ID 重试仍未启用、只读查询超限不跨轮续传、SDK 响应体截断可能丢失 `Retry-After`，且无物理断电、真实网络抖动或远端 CI 检查实验证据。
 
+### 阶段 3 最终复核修复（2026-12-21）
+
+针对阶段 3 复核发现的 4 项 Medium 与 2 项 Low 问题完成收敛修复并补充回归验证（`Cargo.lock` 保持零变更）：
+
+1. **启动顺序延后（`grid-app/src/runner.rs`）**：将 `ControlServer::bind_async`、`BusinessLogger::open` 与 `StatusMetaStore::load_or_empty` 移至 `Application::from_startup` 成功之后，避免预检/初始化失败残留 `logs/grid.log` 或引导期提前暴露不可接收请求的 socket；新增 `tests/control.rs::bootstrap_failure_never_binds_control_socket_or_creates_logs`。
+2. **控制停止写盘失败可观测（`grid-app/src/{runner,logging}.rs`）**：`control.sock` 停止遇到 `AccountRunError::Store` / `ReopenRequired` 时同步调用 `StatusMetaStore::record_account_error` 并刷盘 `status.json`；新增 `tests/control.rs::control_stop_store_failure_records_account_error_in_status_meta`。
+3. **动作限频延后错误码与查询时间语义（`grid-runtime/src/executor.rs`、`grid-app/src/{application,logging}.rs`）**：新增 `LastErrorCode::ActionLocalDeferred`（`action_local_deferred`）区分动作级与查询级延后，并通过 `PassSnapshot` 的 `was_deferred` 保证纯延后动作恢复轮（零新查询）不覆盖真实 `last_query_at`；扩展 `tests/logging.rs::deferred_rate_limit_action_is_logged_with_local_reason`。
+4. **多账户限频引导防连坐（`grid-app/src/application.rs`）**：`prime_rate_limits` 跳过已阻断账户并顺序尝试活跃账户直到 `limiter.is_initialized()` 为真；新增 `tests/application.rs::prime_rate_limits_falls_through_failing_first_account_to_healthy_second_account`。
+5. **控制 socket 绑定权限竞态与阻塞 IO（`grid-app/src/control.rs`）**：在 `<data_dir>/.cs.tmp`（`0700`）内完成 bind 与 `0600` 权限设置后再原子 `rename` 至 `control.sock`，通过 `spawn_blocking` 提供 `bind_async`/`close` 并保留 `Drop` 兜底。
+6. **子进程 CLI 测试高负载等待加固（`grid-app/tests/cli.rs`）**：两项 `cli_run_*` 子进程测试 `wait_until` 护栏调整为 `15_000` ms 并附带脱敏状态诊断。
+
+| 复核后最终命令 | 实际结果 |
+| --- | --- |
+| `cargo test -p grid-app --test control --test logging --test application --test cli --locked` | 退出码 0；`30 passed / 0 failed`（含全部新增回归与 macOS socket rename 实测） |
+| `cargo fmt --all -- --check` | 退出码 0 |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | 退出码 0 |
+| `cargo build --workspace --locked` | 退出码 0 |
+| `cargo +1.89.0 check --workspace --all-targets --locked` | 退出码 0 |
+| `cargo test --workspace --locked` | 退出码 0；`363 passed / 0 failed / 0 ignored` |
+
 ---
 
 ## 旧版历史记录（2026-12-02）

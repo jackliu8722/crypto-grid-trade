@@ -59,6 +59,13 @@ struct LoopTelemetry {
     status: StatusMetaStore,
 }
 
+struct ControlStopReport {
+    strategy_id: String,
+    account: Option<AccountKey>,
+    outcome: StopOutcome,
+    account_error: Option<AccountRunError>,
+}
+
 /// Drive `Application::run_once` at the earliest active pair/defer deadline without
 /// busy polling or burst catch-up after slow passes.
 pub async fn run_loop<F, Fut>(
@@ -109,14 +116,7 @@ where
         if is_shutdown(&shutdown) {
             return LoopExit::SignalShutdown;
         }
-        drain_control(
-            control,
-            &shutdown,
-            app,
-            &clock,
-            telemetry.as_deref_mut().map(|t| &mut t.logger),
-        )
-        .await;
+        drain_control(control, &shutdown, app, &clock, telemetry.as_deref_mut()).await;
         if is_shutdown(&shutdown) {
             return LoopExit::SignalShutdown;
         }
@@ -148,12 +148,10 @@ where
             match outcome {
                 WaitOutcome::Shutdown => return LoopExit::SignalShutdown,
                 WaitOutcome::Control(conn) => {
-                    if let Some((strategy_id, result)) =
-                        handle_control_connection(conn, app, &clock).await
+                    if let Some(report) = handle_control_connection(conn, app, &clock).await
                         && let Some(tel) = telemetry.as_deref_mut()
                     {
-                        tel.logger.log_stop_requested(clock(), &strategy_id, result);
-                        tel.logger.flush().await;
+                        record_control_telemetry(tel, clock(), report).await;
                     }
                     continue;
                 }
@@ -302,17 +300,22 @@ where
         .await
         .map_err(|_| RunError::StateRoot)?
         .map_err(|_| RunError::StateRoot)?;
-    let control = ControlServer::bind(&data_dir).map_err(|_| RunError::ControlSocket)?;
-    let logger = BusinessLogger::open(&data_dir, terminal).await;
-    let status = StatusMetaStore::load_or_empty(&data_dir).await;
-    let mut telemetry = LoopTelemetry { logger, status };
-
     let root = Arc::new(root);
     let boot_clock = clock.clone();
     let mut app =
         Application::from_startup(root, &startup, move || TimestampMillis(boot_clock.now_ms()))
             .await
             .map_err(RunError::Bootstrap)?;
+    let control = match ControlServer::bind_async(data_dir.clone()).await {
+        Ok(control) => control,
+        Err(_) => {
+            drop(app);
+            return Err(RunError::ControlSocket);
+        }
+    };
+    let logger = BusinessLogger::open(&data_dir, terminal).await;
+    let status = StatusMetaStore::load_or_empty(&data_dir).await;
+    let mut telemetry = LoopTelemetry { logger, status };
 
     telemetry.logger.log_started(
         TimestampMillis(clock.now_ms()),
@@ -336,7 +339,7 @@ where
         .logger
         .log_exited(TimestampMillis(clock.now_ms()), exit);
     telemetry.logger.flush().await;
-    drop(control);
+    control.close().await;
     drop(app);
     if exit == LoopExit::AllAccountsBlocked {
         return Err(RunError::AllAccountsBlocked);
@@ -356,7 +359,7 @@ async fn drain_control(
     shutdown: &Option<watch::Receiver<bool>>,
     app: &mut Application,
     clock: &impl Fn() -> TimestampMillis,
-    mut logger: Option<&mut BusinessLogger>,
+    mut telemetry: Option<&mut LoopTelemetry>,
 ) {
     let Some(server) = control else {
         return;
@@ -373,33 +376,67 @@ async fn drain_control(
             },
             _ = std::future::ready(()) => return,
         };
-        if let Some((strategy_id, outcome)) = handle_control_connection(conn, app, clock).await
-            && let Some(log) = logger.as_deref_mut()
+        if let Some(report) = handle_control_connection(conn, app, clock).await
+            && let Some(tel) = telemetry.as_deref_mut()
         {
-            log.log_stop_requested(clock(), &strategy_id, outcome);
-            log.flush().await;
+            record_control_telemetry(tel, clock(), report).await;
         }
     }
+}
+
+async fn record_control_telemetry(
+    tel: &mut LoopTelemetry,
+    at: TimestampMillis,
+    report: ControlStopReport,
+) {
+    tel.logger
+        .log_stop_requested(at, &report.strategy_id, report.outcome);
+    if let (Some(account_key), Some(account_error)) = (report.account, report.account_error) {
+        tel.status.record_account_error(&account_key, account_error);
+        if tel.status.persist().await.is_err() {
+            tel.logger
+                .log_warning(at, "status_meta_write_failed", "io_error");
+        }
+    }
+    tel.logger.flush().await;
 }
 
 async fn handle_control_connection(
     conn: ControlConnection,
     app: &mut Application,
     clock: &impl Fn() -> TimestampMillis,
-) -> Option<(String, StopOutcome)> {
-    conn.handle(|strategy_id| async move {
-        let now = clock();
-        match app.request_stop_by_id(&strategy_id, now).await {
-            Ok(StrategyStatus::Stopped) => StopOutcome::Stopped,
-            Ok(StrategyStatus::Running | StrategyStatus::Stopping) => StopOutcome::Stopping,
-            Err(ApplicationStopError::UnknownStrategy) => StopOutcome::UnknownStrategy,
-            Err(ApplicationStopError::Runtime(AccountRunError::ReopenRequired)) => {
-                StopOutcome::ReopenRequired
+) -> Option<ControlStopReport> {
+    let mut target_account: Option<AccountKey> = None;
+    let mut runtime_error: Option<AccountRunError> = None;
+    let res = conn
+        .handle(|strategy_id| {
+            let found_account = app.find_strategy_account(&strategy_id);
+            let acc_slot = &mut target_account;
+            let err_slot = &mut runtime_error;
+            async move {
+                *acc_slot = found_account;
+                let now = clock();
+                match app.request_stop_by_id(&strategy_id, now).await {
+                    Ok(StrategyStatus::Stopped) => StopOutcome::Stopped,
+                    Ok(StrategyStatus::Running | StrategyStatus::Stopping) => StopOutcome::Stopping,
+                    Err(ApplicationStopError::UnknownStrategy) => StopOutcome::UnknownStrategy,
+                    Err(ApplicationStopError::Runtime(err)) => {
+                        *err_slot = Some(err);
+                        match err {
+                            AccountRunError::ReopenRequired => StopOutcome::ReopenRequired,
+                            _ => StopOutcome::RuntimeError,
+                        }
+                    }
+                }
             }
-            Err(ApplicationStopError::Runtime(_)) => StopOutcome::RuntimeError,
-        }
+        })
+        .await;
+    res.map(|(strategy_id, outcome)| ControlStopReport {
+        strategy_id,
+        account: target_account,
+        outcome,
+        account_error: runtime_error,
     })
-    .await
 }
 
 async fn wait_shutdown(rx: Option<&mut watch::Receiver<bool>>) {

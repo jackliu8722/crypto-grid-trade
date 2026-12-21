@@ -640,3 +640,106 @@ async fn reopened_accounts_with_shared_rate_limiter_bootstrap_rules_before_first
     assert_eq!(venue_b.posts().len(), 2);
     let _ = std::fs::remove_dir_all(&root_path);
 }
+
+#[tokio::test]
+async fn prime_rate_limits_falls_through_failing_first_account_to_healthy_second_account() {
+    static NEXT: AtomicU64 = AtomicU64::new(2000);
+    let root_path = std::env::temp_dir().join(format!(
+        "grid-app-prime-fallthrough-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let venue_a = Venue::new();
+    let venue_b = Venue::new();
+    venue_a.symbol("BTCUSDT", "BTC");
+    venue_b.symbol("ETHUSDT", "ETH");
+
+    let base = common::VALID
+        .replace(
+            "data_dir = \".\"",
+            &format!("data_dir = '{}'", root_path.display()),
+        )
+        .replace("account_id = \"primary\"", "account_id = \"alpha\"")
+        .replace("lower_price = \"100\"", "lower_price = \"900\"")
+        .replace("upper_price = \"200\"", "upper_price = \"960\"")
+        .replace("grid_count = 10", "grid_count = 6")
+        .replace("grid_quote_amount = \"10\"", "grid_quote_amount = \"94\"")
+        .replace("strategy_budget = \"100\"", "strategy_budget = \"200\"")
+        .replace("http://127.0.0.1:1", &venue_a.http.base_url);
+    let second = common::VALID
+        .split_once("[[accounts]]")
+        .unwrap()
+        .1
+        .replace("primary", "beta")
+        .replace("alpha", "beta")
+        .replace("strategy_id = \"btc\"", "strategy_id = \"eth\"")
+        .replace("base_asset = \"BTC\"", "base_asset = \"ETH\"")
+        .replace(
+            "client_order_prefix = \"btc-\"",
+            "client_order_prefix = \"eth-\"",
+        )
+        .replace("lower_price = \"100\"", "lower_price = \"900\"")
+        .replace("upper_price = \"200\"", "upper_price = \"960\"")
+        .replace("grid_count = 10", "grid_count = 6")
+        .replace("grid_quote_amount = \"10\"", "grid_quote_amount = \"94\"")
+        .replace("strategy_budget = \"100\"", "strategy_budget = \"200\"")
+        .replace("http://127.0.0.1:1", &venue_b.http.base_url);
+    let toml = format!("{base}\n[[accounts]]{second}");
+
+    let s1 = grid_app::startup::prepare_startup(
+        &toml,
+        |_| Some("fictional-cred".into()),
+        Clock::fixed(100_000),
+    )
+    .unwrap();
+    let r1_path = root_path.clone();
+    let root1 = Arc::new(
+        tokio::task::spawn_blocking(move || StateRoot::create(r1_path))
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    let app1 = Application::from_startup(root1, &s1, || TimestampMillis(100_000))
+        .await
+        .unwrap();
+    drop(app1);
+
+    // On reopen, first account (alpha) fails /api/v3/exchangeInfo, while second account (beta) succeeds.
+    venue_a.fault(
+        "GET",
+        "/api/v3/exchangeInfo",
+        "BTCUSDT",
+        mock_http::MockResponse::json(503, r#"{"msg":"alpha unavailable"}"#),
+        false,
+    );
+    let s2 = grid_app::startup::prepare_startup(
+        &toml,
+        |_| Some("fictional-cred".into()),
+        Clock::fixed(200_000),
+    )
+    .unwrap();
+    let r2_path = root_path.clone();
+    let root2 = Arc::new(
+        tokio::task::spawn_blocking(move || StateRoot::open(r2_path))
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    let mut app2 = Application::from_startup(root2, &s2, || TimestampMillis(200_000))
+        .await
+        .unwrap();
+    assert!(!s2.rate_limiter.is_initialized());
+
+    let reports = app2.run_once(|| TimestampMillis(200_000)).await;
+    assert!(s2.rate_limiter.is_initialized());
+    let beta_pairs = reports[&s2.config.accounts[1].key]
+        .result()
+        .as_ref()
+        .unwrap();
+    assert!(matches!(
+        &beta_pairs["eth"],
+        PairExecution::Executed { receipts } if receipts.len() == 2
+    ));
+    assert_eq!(venue_b.posts().len(), 2);
+    let _ = std::fs::remove_dir_all(&root_path);
+}

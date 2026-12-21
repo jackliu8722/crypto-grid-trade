@@ -205,6 +205,13 @@ impl Application {
             .strategy_status(id)
     }
 
+    pub fn strategy_has_deferred(&self, key: &AccountKey, id: &str) -> bool {
+        self.accounts
+            .get(key)
+            .and_then(|account| account.boot.as_ref())
+            .is_some_and(|boot| boot.runtime.has_deferred(id))
+    }
+
     /// Persist only the stop intent; success does not mean all orders are terminal.
     /// Later ordinary `run_once` passes query, cancel and save final facts. Unknown
     /// accounts, uninitialized accounts and unsaved strategies perform no IO.
@@ -262,9 +269,9 @@ impl Application {
         reports
     }
 
-    /// Reopened accounts skip `exchangeInfo` during local preflight; serially load rules
-    /// once before the first poll so `openOrders` is never permanently blocked by an
-    /// uninitialized shared rate limiter. Failures are ignored here and retried next pass.
+    /// Reopened accounts skip `exchangeInfo` during local preflight; serially try eligible
+    /// non-blocked accounts before the first poll until `limiter.is_initialized()` becomes true
+    /// so one failing or blocked account cannot starve later healthy accounts.
     async fn prime_rate_limits(&self) {
         let Some(limiter) = &self.rate_limiter else {
             return;
@@ -272,22 +279,25 @@ impl Application {
         if limiter.is_initialized() {
             return;
         }
-        let target = self.accounts.values().find_map(|account| {
-            let boot = account.boot.as_ref()?;
-            let config = boot.configs.iter().find_map(|(id, config)| {
+        for account in self.accounts.values() {
+            if limiter.is_initialized() {
+                break;
+            }
+            let Some(boot) = account.boot.as_ref() else {
+                continue;
+            };
+            if boot.runtime.is_blocked() {
+                continue;
+            }
+            let Some(config) = boot.configs.iter().find_map(|(id, config)| {
                 (boot.runtime.strategy_status(id) != Some(StrategyStatus::Stopped))
                     .then_some(config)
-            })?;
-            Some((
-                account.adapter.as_ref(),
-                &config.instrument,
-                config.request_timeout_ms,
-            ))
-        });
-        if let Some((adapter, instrument, timeout_ms)) = target {
+            }) else {
+                continue;
+            };
             let _ = tokio::time::timeout(
-                Duration::from_millis(timeout_ms),
-                adapter.instrument_rules(instrument),
+                Duration::from_millis(config.request_timeout_ms),
+                account.adapter.instrument_rules(&config.instrument),
             )
             .await;
         }
