@@ -1,6 +1,6 @@
 //! 显式配置：端点、凭证、注入时钟。
 //!
-//! 契约 F1：三个端点必须显式提供，不能使用 SDK 的默认生产端点。
+//! 契约 F1：REST 端点必须显式提供，不能使用 SDK 的默认生产端点。
 //! 契约 F2：凭证只在 Adapter 实例内，`Debug` 输出脱敏。
 
 use std::fmt;
@@ -48,12 +48,10 @@ impl fmt::Debug for Clock {
     }
 }
 
-/// 三个端点，全部显式注入，不设默认值。
+/// REST 端点必须显式注入。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Endpoints {
     pub rest: String,
-    pub ws_streams: String,
-    pub ws_api: String,
 }
 
 /// 凭证；`Debug` 只报告存在性，不输出值。
@@ -85,24 +83,30 @@ pub struct BinanceConfig {
 impl BinanceConfig {
     /// 端点必须非空且带合法 scheme + host；凭证必须存在。
     pub fn validate(&self) -> Result<(), ConfigError> {
-        for (name, url) in [
-            ("rest", &self.endpoints.rest),
-            ("ws_streams", &self.endpoints.ws_streams),
-            ("ws_api", &self.endpoints.ws_api),
-        ] {
-            if url.is_empty() {
-                return Err(ConfigError::MissingEndpoint(name.to_owned()));
-            }
-            let (scheme, rest) = url
-                .split_once("://")
-                .ok_or_else(|| ConfigError::Invalid(format!("{name} is not a valid URL: {url}")))?;
-            if !matches!(scheme, "http" | "https" | "ws" | "wss")
-                || rest.split('/').next().unwrap_or("").is_empty()
-            {
-                return Err(ConfigError::Invalid(format!(
-                    "{name} is not a valid URL: {url}"
-                )));
-            }
+        let name = "rest";
+        let url = &self.endpoints.rest;
+        if url.is_empty() {
+            return Err(ConfigError::MissingEndpoint(name.to_owned()));
+        }
+        if url.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+            || url.contains('?')
+            || url.contains('#')
+        {
+            return Err(ConfigError::Invalid("rest is not a valid HTTP URL".into()));
+        }
+        let (scheme, rest) = url
+            .split_once("://")
+            .ok_or_else(|| ConfigError::Invalid("rest is not a valid URL".into()))?;
+        let authority = rest.split('/').next().unwrap_or("");
+        if !matches!(scheme, "http" | "https")
+            || authority.is_empty()
+            || authority.contains('@')
+            || !valid_host_port(authority)
+        {
+            return Err(ConfigError::Invalid("rest is not a valid HTTP URL".into()));
+        }
+        if self.account.exchange_id.is_empty() || self.account.account_id.is_empty() {
+            return Err(ConfigError::Invalid("account must be present".into()));
         }
         if self.credentials.api_key.is_empty() || self.credentials.api_secret.is_empty() {
             return Err(ConfigError::Invalid(
@@ -110,5 +114,26 @@ impl BinanceConfig {
             ));
         }
         Ok(())
+    }
+}
+
+fn valid_host_port(authority: &str) -> bool {
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some((host, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if host.is_empty() {
+            return false;
+        }
+        if after.is_empty() {
+            return true;
+        }
+        return after
+            .strip_prefix(':')
+            .is_some_and(|port| !port.is_empty() && port.parse::<u16>().is_ok());
+    }
+    match authority.split_once(':') {
+        Some((host, port)) => !host.is_empty() && !port.is_empty() && port.parse::<u16>().is_ok(),
+        None => !authority.is_empty(),
     }
 }

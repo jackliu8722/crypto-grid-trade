@@ -1,8 +1,6 @@
 //! 领域模型导出。
 
 pub mod amount;
-pub mod batch;
-pub mod event;
 pub mod ids;
 pub mod market;
 pub mod order;

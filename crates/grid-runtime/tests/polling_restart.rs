@@ -7,7 +7,7 @@ mod support;
 
 use exchange_api::{AdapterError, QueryObservation, RejectReason, SubmitObservation};
 use grid_core::model::ids::TimestampMillis;
-use grid_core::polling::{PollingState, PollingStatus};
+use grid_core::polling::{PollingState, PollingStatus, RawFee};
 use grid_runtime::executor::{ExecutionError, PollingRuntime};
 use grid_runtime::poller::PairPollingConfig;
 use grid_store::state_file::{AccountState, StateFile};
@@ -283,16 +283,21 @@ fn repeated_not_found_keeps_original_unknown_until_a_later_found_fact() {
         }
 
         a.push_open(Ok(vec![]));
-        a.push_query(Ok(QueryObservation::Found(exchange_api::OrderSnapshot {
-            key: {
-                let mut key = unknown.key.clone();
-                key.exchange_order_id = Some("exchange-grid-1".into());
-                key
+        a.push_query(Ok(QueryObservation::Found(Box::new(
+            exchange_api::OrderSnapshot {
+                original_qty: unknown.qty,
+                side: unknown.side,
+                price: unknown.price.get(),
+                key: {
+                    let mut key = unknown.key.clone();
+                    key.exchange_order_id = Some("exchange-grid-1".into());
+                    key
+                },
+                status: grid_core::model::state::OrderStatus::Filled,
+                filled_qty: unknown.qty,
+                cumulative_quote: quote,
             },
-            status: grid_core::model::state::OrderStatus::Filled,
-            filled_qty: unknown.qty,
-            cumulative_quote: quote,
-        })));
+        ))));
         a.push_fills(Ok(exchange_api::FillPage {
             fills: vec![exchange_api::FillRecord {
                 fill_key: grid_core::model::ids::FillKey::new(
@@ -303,11 +308,9 @@ fn repeated_not_found_keeps_original_unknown_until_a_later_found_fact() {
                 ),
                 qty: unknown.qty,
                 quote,
-                fee: Some(grid_core::fees::ActualFee {
-                    asset: grid_core::fees::FeeAsset::Quote,
+                fee: Some(RawFee {
+                    asset: "USDT".into(),
                     amount: "0.01".parse().unwrap(),
-                    valuation: None,
-                    recovered: true,
                 }),
                 at: TimestampMillis(106000),
             }],
@@ -400,7 +403,7 @@ fn post_timeout_is_persisted_unknown_and_never_clears_intent() {
 }
 
 #[test]
-fn budget_exhaustion_still_executes_sell_from_actual_batch_and_only_one_reserved_buy() {
+fn restart_terminal_buy_preserves_budget_without_automatically_selling() {
     run(async {
         let dir = disk::TestDir::new("budget-sell");
         let first = domain::initial();
@@ -428,22 +431,26 @@ fn budget_exhaustion_still_executes_sell_from_actual_batch_and_only_one_reserved
             StateFile::initialize(dir.path(), disk::identity(), &account(s.clone())).unwrap();
         let mut cfg = configs();
         cfg.get_mut("BTC-USDT").unwrap().strategy.strategy_budget = "200".parse().unwrap();
-        a.push_submit(Err(AdapterError::OutcomeUnknown));
         let mut runtime = PollingRuntime::from_store(file).await.unwrap();
         runtime
             .run_once(&a, || TimestampMillis(100000), &cfg)
             .await
             .unwrap();
-        assert_eq!(post_count(&a), 1);
-        let s = &runtime.state().strategies["BTC-USDT"];
-        assert_eq!(s.orders.len(), 3);
-        assert_eq!(s.orders[2].side, grid_core::model::order::OrderSide::Sell);
-        assert!(grid_core::polling::budget_used(s).unwrap() <= "200".parse().unwrap());
+        assert_eq!(post_count(&a), 0);
+        let after = &runtime.state().strategies["BTC-USDT"];
+        assert_eq!(after.orders.len(), s.orders.len());
+        assert_eq!(after.batches.len(), 1);
+        assert_eq!(after.batches[0].actual_buy_quote, quote.parse().unwrap());
+        assert_eq!(
+            grid_core::polling::budget_used(after).unwrap(),
+            grid_core::polling::budget_used(&s).unwrap()
+        );
+        assert!(grid_core::polling::budget_used(after).unwrap() <= "200".parse().unwrap());
     });
 }
 
 #[test]
-fn sell_rejection_waits_until_next_round_then_uses_new_book_and_same_target() {
+fn restarted_awaiting_sell_stays_manual_across_later_books() {
     run(async {
         let dir = disk::TestDir::new("sell-reprice");
         let mut s = domain::buy_filled().state;
@@ -464,42 +471,31 @@ fn sell_rejection_waits_until_next_round_then_uses_new_book_and_same_target() {
             StateFile::initialize(dir.path(), disk::identity(), &account(s.clone())).unwrap();
         let mut cfg = configs();
         cfg.get_mut("BTC-USDT").unwrap().strategy.strategy_budget = "200".parse().unwrap();
-        a.push_submit(Ok(SubmitObservation::DefinitivelyRejected {
-            reason: RejectReason::MakerWouldTake,
-        }));
         let mut runtime = PollingRuntime::from_store(file).await.unwrap();
         runtime
             .run_once(&a, || TimestampMillis(100000), &cfg)
             .await
             .unwrap();
-        assert_eq!(post_count(&a), 1);
-        let old = runtime.state().strategies["BTC-USDT"]
-            .orders
-            .last()
-            .unwrap()
-            .clone();
+        assert_eq!(post_count(&a), 0);
+        let old = runtime.state().strategies["BTC-USDT"].clone();
         a.push_open(Ok(vec![]));
         a.push_query(Ok(QueryObservation::NotFound));
         a.set_book(domain::book(&s, "945", "950"));
-        a.push_submit(Err(AdapterError::OutcomeUnknown));
         runtime
             .run_once(&a, || TimestampMillis(103000), &cfg)
             .await
             .unwrap();
-        assert_eq!(post_count(&a), 2);
-        let new = runtime.state().strategies["BTC-USDT"]
-            .orders
-            .last()
-            .unwrap();
-        assert_eq!(old.price, "970".parse().unwrap());
-        assert_eq!(new.price, "950".parse().unwrap());
-        assert_eq!(new.target_price, old.target_price);
-        assert_eq!(new.qty, old.qty);
+        assert_eq!(post_count(&a), 0);
+        assert_eq!(runtime.state().strategies["BTC-USDT"], old);
+        assert_eq!(
+            old.cells[4].phase,
+            grid_core::polling::GridPhase::AwaitingSell
+        );
     });
 }
 
 #[test]
-fn cancel_ack_does_not_replace_until_later_terminal_query_with_complete_fills() {
+fn restarted_old_sell_cancel_fact_does_not_automatically_replace_remaining_quantity() {
     run(async {
         let dir = disk::TestDir::new("cancel-replace");
         let mut s = domain::buy_filled().state;
@@ -515,6 +511,12 @@ fn cancel_ack_does_not_replace_until_later_terminal_query_with_complete_fills() 
             .find(|o| o.side == grid_core::model::order::OrderSide::Sell)
             .unwrap()
             .clone();
+        let old_sell = s.orders.iter_mut().find(|o| o.key == sell.key).unwrap();
+        old_sell.status = PollingStatus::PendingCancel;
+        old_sell.cancel_pending = true;
+        old_sell.last_receipt = Some(grid_core::polling::PollingReceipt::CancelConfirmed {
+            filled_qty: "0.02".parse().unwrap(),
+        });
         let a = MockAdapter::new();
         a.set_rules(domain::rules());
         a.set_book(domain::book(&s, "945", "950"));
@@ -523,46 +525,33 @@ fn cancel_ack_does_not_replace_until_later_terminal_query_with_complete_fills() 
             .iter()
             .filter(|o| !o.status.is_terminal())
             .map(|o| exchange_api::OrderSnapshot {
+                original_qty: o.qty,
+                side: o.side,
+                price: o.price.get(),
                 key: o.key.clone(),
                 status: grid_core::model::state::OrderStatus::Open,
                 filled_qty: "0".parse().unwrap(),
                 cumulative_quote: "0".parse().unwrap(),
             })
             .collect();
-        a.push_open(Ok(opens.clone()));
-        a.push_cancel(Ok(exchange_api::CancelObservation::Canceled {
-            key: sell.key.clone(),
-            final_filled_qty: "0.02".parse().unwrap(),
-        }));
         let file =
             StateFile::initialize(dir.path(), disk::identity(), &account(s.clone())).unwrap();
         let mut runtime = PollingRuntime::from_store(file).await.unwrap();
-        runtime
-            .run_once(&a, || TimestampMillis(160001), &configs())
-            .await
-            .unwrap();
-        assert_eq!(post_count(&a), 0);
-        let saved = runtime.state().strategies["BTC-USDT"]
-            .orders
-            .iter()
-            .find(|o| o.key == sell.key)
-            .unwrap();
-        assert_eq!(saved.status, PollingStatus::PendingCancel);
-        assert!(saved.cancel_pending);
-        assert!(matches!(
-            saved.last_receipt,
-            Some(grid_core::polling::PollingReceipt::CancelConfirmed { .. })
-        ));
         a.push_open(Ok(opens
             .into_iter()
             .filter(|o| o.key != sell.key)
             .collect()));
-        a.push_query(Ok(QueryObservation::Found(exchange_api::OrderSnapshot {
-            key: sell.key.clone(),
-            status: grid_core::model::state::OrderStatus::Canceled,
-            filled_qty: "0.02".parse().unwrap(),
-            cumulative_quote: "19.4".parse().unwrap(),
-        })));
+        a.push_query(Ok(QueryObservation::Found(Box::new(
+            exchange_api::OrderSnapshot {
+                original_qty: sell.qty,
+                side: sell.side,
+                price: sell.price.get(),
+                key: sell.key.clone(),
+                status: grid_core::model::state::OrderStatus::Canceled,
+                filled_qty: "0.02".parse().unwrap(),
+                cumulative_quote: "19.4".parse().unwrap(),
+            },
+        ))));
         a.push_fills(Ok(exchange_api::FillPage {
             fills: vec![exchange_api::FillRecord {
                 fill_key: grid_core::model::ids::FillKey::new(
@@ -573,11 +562,9 @@ fn cancel_ack_does_not_replace_until_later_terminal_query_with_complete_fills() 
                 ),
                 qty: "0.02".parse().unwrap(),
                 quote: "19.4".parse().unwrap(),
-                fee: Some(grid_core::fees::ActualFee {
-                    asset: grid_core::fees::FeeAsset::Quote,
+                fee: Some(RawFee {
+                    asset: "USDT".into(),
                     amount: "0.01".parse().unwrap(),
-                    valuation: None,
-                    recovered: false,
                 }),
                 at: TimestampMillis(160001),
             }],
@@ -587,19 +574,19 @@ fn cancel_ack_does_not_replace_until_later_terminal_query_with_complete_fills() 
         let mut b = domain::book(&s, "945", "950");
         b.received_at = TimestampMillis(163001);
         a.set_book(b);
-        a.push_submit(Err(AdapterError::OutcomeUnknown));
         runtime
             .run_once(&a, || TimestampMillis(163001), &configs())
             .await
             .unwrap();
-        assert_eq!(post_count(&a), 1);
-        let new = runtime.state().strategies["BTC-USDT"]
-            .orders
-            .last()
-            .unwrap();
+        assert_eq!(post_count(&a), 0);
+        assert!(!a.calls().iter().any(|c| matches!(c, Call::Cancel)));
+        let after = &runtime.state().strategies["BTC-USDT"];
+        assert_eq!(after.orders.len(), s.orders.len());
+        assert_eq!(after.batches[0].sold_qty, "0.02".parse().unwrap());
+        assert!(!after.batches[0].complete);
         assert_eq!(
-            new.qty,
-            sell.qty.checked_sub("0.02".parse().unwrap()).unwrap()
+            grid_core::polling::budget_used(after).unwrap(),
+            grid_core::polling::budget_used(&s).unwrap()
         );
     });
 }
@@ -691,6 +678,9 @@ fn unknown_cancel_then_fresh_active_order_can_cancel_again_without_replacement()
                 .orders
                 .iter()
                 .map(|o| exchange_api::OrderSnapshot {
+                    original_qty: o.qty,
+                    side: o.side,
+                    price: o.price.get(),
                     key: o.key.clone(),
                     status: grid_core::model::state::OrderStatus::Open,
                     filled_qty: "0".parse().unwrap(),
@@ -735,12 +725,17 @@ fn restart_claims_accepted_orders_by_saved_id_without_second_post() {
         for o in &s.orders {
             let mut key = o.key.clone();
             key.exchange_order_id = Some(format!("exchange-{}", o.key.client_order_id));
-            a.push_query(Ok(QueryObservation::Found(exchange_api::OrderSnapshot {
-                key,
-                status: grid_core::model::state::OrderStatus::Open,
-                filled_qty: "0".parse().unwrap(),
-                cumulative_quote: "0".parse().unwrap(),
-            })));
+            a.push_query(Ok(QueryObservation::Found(Box::new(
+                exchange_api::OrderSnapshot {
+                    original_qty: o.qty,
+                    side: o.side,
+                    price: o.price.get(),
+                    key,
+                    status: grid_core::model::state::OrderStatus::Open,
+                    filled_qty: "0".parse().unwrap(),
+                    cumulative_quote: "0".parse().unwrap(),
+                },
+            ))));
         }
         let mut runtime = PollingRuntime::open(dir.path().to_path_buf(), disk::identity())
             .await
@@ -854,12 +849,15 @@ fn confirmed_cancel_quantity_cannot_be_overwritten_by_smaller_terminal_fact() {
         let a = adapter(&s);
         for o in s.orders.iter().filter(|o| !o.status.is_terminal()) {
             a.push_query(Ok(if o.key == key {
-                QueryObservation::Found(exchange_api::OrderSnapshot {
+                QueryObservation::Found(Box::new(exchange_api::OrderSnapshot {
+                    original_qty: o.qty,
+                    side: o.side,
+                    price: o.price.get(),
                     key: key.clone(),
                     status: grid_core::model::state::OrderStatus::Canceled,
                     filled_qty: "0".parse().unwrap(),
                     cumulative_quote: "0".parse().unwrap(),
-                })
+                }))
             } else {
                 QueryObservation::NotFound
             }));
@@ -912,19 +910,24 @@ fn finer_exchange_step_preserves_existing_batch_sell_plan() {
 }
 
 #[test]
-fn multiple_terminal_buys_submit_only_one_total_deficit_after_all_queries() {
+fn multiple_downtime_terminal_buys_only_submit_total_buy_deficit_after_all_queries() {
     run(async {
         let dir = disk::TestDir::new("total-deficit-execute");
         let s = domain::initial().state;
         let a = adapter(&s);
         for o in &s.orders {
             let quote = grid_core::polling::notional(o.price, o.qty).unwrap();
-            a.push_query(Ok(QueryObservation::Found(exchange_api::OrderSnapshot {
-                key: o.key.clone(),
-                status: grid_core::model::state::OrderStatus::Filled,
-                filled_qty: o.qty,
-                cumulative_quote: quote,
-            })));
+            a.push_query(Ok(QueryObservation::Found(Box::new(
+                exchange_api::OrderSnapshot {
+                    original_qty: o.qty,
+                    side: o.side,
+                    price: o.price.get(),
+                    key: o.key.clone(),
+                    status: grid_core::model::state::OrderStatus::Filled,
+                    filled_qty: o.qty,
+                    cumulative_quote: quote,
+                },
+            ))));
             a.push_fills(Ok(exchange_api::FillPage {
                 fills: vec![exchange_api::FillRecord {
                     fill_key: grid_core::model::ids::FillKey::new(
@@ -935,11 +938,9 @@ fn multiple_terminal_buys_submit_only_one_total_deficit_after_all_queries() {
                     ),
                     qty: o.qty,
                     quote,
-                    fee: Some(grid_core::fees::ActualFee {
-                        asset: grid_core::fees::FeeAsset::Base,
+                    fee: Some(RawFee {
+                        asset: "BTC".into(),
                         amount: "0.0001".parse().unwrap(),
-                        valuation: None,
-                        recovered: false,
                     }),
                     at: TimestampMillis(100000),
                 }],
@@ -953,14 +954,10 @@ fn multiple_terminal_buys_submit_only_one_total_deficit_after_all_queries() {
             let saved: AccountState<PollingState> =
                 serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
             let orders = &saved.strategies["BTC-USDT"].orders;
-            assert_eq!(orders.len(), 6);
+            assert_eq!(orders.len(), 4);
             assert_eq!(
                 orders[2 + index].side,
-                if index < 2 {
-                    grid_core::model::order::OrderSide::Sell
-                } else {
-                    grid_core::model::order::OrderSide::Buy
-                }
+                grid_core::model::order::OrderSide::Buy
             );
             SubmitObservation::Accepted {
                 key: orders[2 + index].key.clone(),
@@ -971,7 +968,7 @@ fn multiple_terminal_buys_submit_only_one_total_deficit_after_all_queries() {
             .run_once(&a, || TimestampMillis(100000), &configs())
             .await
             .unwrap();
-        assert_eq!(post_count(&a), 4);
+        assert_eq!(post_count(&a), 2);
         let calls = a.calls();
         let first = calls.iter().position(|c| matches!(c, Call::Place)).unwrap();
         assert!(calls[first..].iter().all(|c| matches!(c, Call::Place)));
@@ -1005,6 +1002,9 @@ fn cancellation_intent_save_failure_sends_no_delete() {
             .orders
             .iter()
             .map(|o| exchange_api::OrderSnapshot {
+                original_qty: o.qty,
+                side: o.side,
+                price: o.price.get(),
                 key: o.key.clone(),
                 status: grid_core::model::state::OrderStatus::Open,
                 filled_qty: "0".parse().unwrap(),
@@ -1049,6 +1049,9 @@ fn ordinary_restart_retains_valid_old_buys_sells_batches_and_fixed_grid() {
             .iter()
             .filter(|o| !o.status.is_terminal())
             .map(|o| exchange_api::OrderSnapshot {
+                original_qty: o.qty,
+                side: o.side,
+                price: o.price.get(),
                 key: o.key.clone(),
                 status: grid_core::model::state::OrderStatus::Open,
                 filled_qty: "0".parse().unwrap(),
@@ -1072,7 +1075,7 @@ fn ordinary_restart_retains_valid_old_buys_sells_batches_and_fixed_grid() {
 }
 
 #[test]
-fn downtime_terminal_orders_prepare_only_missing_successors_once_across_restarts() {
+fn downtime_terminal_orders_leave_old_successors_manual_across_restarts() {
     run(async {
         for sell_filled in [false, true] {
             let dir = disk::TestDir::new("restart-missing-successors");
@@ -1105,6 +1108,9 @@ fn downtime_terminal_orders_prepare_only_missing_successors_once_across_restarts
                 .iter()
                 .filter(|o| !o.status.is_terminal() && o.key != done.key)
                 .map(|o| exchange_api::OrderSnapshot {
+                    original_qty: o.qty,
+                    side: o.side,
+                    price: o.price.get(),
                     key: o.key.clone(),
                     status: grid_core::model::state::OrderStatus::Open,
                     filled_qty: "0".parse().unwrap(),
@@ -1112,12 +1118,17 @@ fn downtime_terminal_orders_prepare_only_missing_successors_once_across_restarts
                 })
                 .collect()));
             let quote = grid_core::polling::notional(done.price, done.qty).unwrap();
-            a.push_query(Ok(QueryObservation::Found(exchange_api::OrderSnapshot {
-                key: done.key.clone(),
-                status: grid_core::model::state::OrderStatus::Filled,
-                filled_qty: done.qty,
-                cumulative_quote: quote,
-            })));
+            a.push_query(Ok(QueryObservation::Found(Box::new(
+                exchange_api::OrderSnapshot {
+                    original_qty: done.qty,
+                    side: done.side,
+                    price: done.price.get(),
+                    key: done.key.clone(),
+                    status: grid_core::model::state::OrderStatus::Filled,
+                    filled_qty: done.qty,
+                    cumulative_quote: quote,
+                },
+            ))));
             a.push_fills(Ok(exchange_api::FillPage {
                 fills: vec![exchange_api::FillRecord {
                     fill_key: grid_core::model::ids::FillKey::new(
@@ -1128,11 +1139,9 @@ fn downtime_terminal_orders_prepare_only_missing_successors_once_across_restarts
                     ),
                     qty: done.qty,
                     quote,
-                    fee: Some(grid_core::fees::ActualFee {
-                        asset: grid_core::fees::FeeAsset::Quote,
+                    fee: Some(RawFee {
+                        asset: "USDT".into(),
                         amount: "0.01".parse().unwrap(),
-                        valuation: None,
-                        recovered: false,
                     }),
                     at: TimestampMillis(99000),
                 }],
@@ -1152,29 +1161,26 @@ fn downtime_terminal_orders_prepare_only_missing_successors_once_across_restarts
                 .run_once(&a, || TimestampMillis(100000), &configs())
                 .await
                 .unwrap();
-            assert_eq!(post_count(&a), if sell_filled { 1 } else { 2 });
+            assert_eq!(post_count(&a), usize::from(!sell_filled));
             assert!(!a.calls().iter().any(|c| matches!(c, Call::Cancel)));
             let after = runtime.state().strategies["BTC-USDT"].clone();
             assert_eq!(after.prices, s.prices);
             let successors = &after.orders[s.orders.len()..];
             if sell_filled {
-                assert_eq!(successors[0].side, grid_core::model::order::OrderSide::Buy);
-                let bi = s
-                    .batches
-                    .iter()
-                    .position(|b| b.sell_order_ids.contains(&done.key.client_order_id))
-                    .unwrap();
-                let buy = s
-                    .orders
-                    .iter()
-                    .find(|o| o.key.client_order_id == s.batches[bi].buy_order_id)
-                    .unwrap();
-                assert_eq!(successors[0].price, buy.price);
-                assert!(after.batches[bi].complete);
+                assert!(successors.is_empty());
+                assert!(!after.batches[0].complete);
+                assert_eq!(after.batches[0].sold_qty, done.qty);
+                assert_eq!(
+                    grid_core::polling::budget_used(&after).unwrap(),
+                    grid_core::polling::budget_used(&s).unwrap()
+                );
             } else {
-                assert_eq!(successors[0].side, grid_core::model::order::OrderSide::Sell);
-                assert_eq!(successors[1].side, grid_core::model::order::OrderSide::Buy);
-                assert!(successors[1].price < s.orders.iter().map(|o| o.price).min().unwrap());
+                assert_eq!(successors[0].side, grid_core::model::order::OrderSide::Buy);
+                assert!(successors[0].price < s.orders.iter().map(|o| o.price).min().unwrap());
+                assert_eq!(
+                    after.cells[4].phase,
+                    grid_core::polling::GridPhase::AwaitingSell
+                );
                 assert_eq!(after.batches[0].buy_order_id, done.key.client_order_id);
             }
             drop(runtime);
@@ -1189,6 +1195,9 @@ fn downtime_terminal_orders_prepare_only_missing_successors_once_across_restarts
                 .iter()
                 .filter(|o| !o.status.is_terminal())
                 .map(|o| exchange_api::OrderSnapshot {
+                    original_qty: o.qty,
+                    side: o.side,
+                    price: o.price.get(),
                     key: o.key.clone(),
                     status: grid_core::model::state::OrderStatus::Open,
                     filled_qty: "0".parse().unwrap(),

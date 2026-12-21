@@ -13,6 +13,8 @@ pub struct OrderResponse {
     pub order_id: i64,
     #[serde(rename = "clientOrderId")]
     pub client_order_id: Option<String>,
+    #[serde(rename = "origClientOrderId")]
+    pub orig_client_order_id: Option<String>,
     #[serde(rename = "transactTime")]
     pub transact_time: Option<i64>,
     pub price: Option<String>,
@@ -23,6 +25,7 @@ pub struct OrderResponse {
     #[serde(rename = "cummulativeQuoteQty")]
     pub cumulative_quote: Option<String>,
     pub status: Option<String>,
+    pub side: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -35,7 +38,7 @@ pub struct TradeResponse {
     pub qty: String,
     #[serde(rename = "quoteQty")]
     pub quote_qty: String,
-    pub commission: String,
+    pub commission: Option<String>,
     #[serde(rename = "commissionAsset")]
     pub commission_asset: Option<String>,
     pub time: i64,
@@ -55,28 +58,6 @@ pub struct BalanceResponse {
 #[derive(Clone, Debug, Deserialize)]
 pub struct AccountResponse {
     pub balances: Vec<BalanceResponse>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-pub struct CommissionRates {
-    pub maker: String,
-    pub taker: String,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-pub struct CommissionDiscount {
-    #[serde(rename = "enabledForAccount", default)]
-    pub enabled_for_account: bool,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-pub struct CommissionResponse {
-    #[serde(rename = "standardCommission")]
-    pub standard: CommissionRates,
-    #[serde(rename = "taxCommission", default)]
-    pub tax: Option<CommissionRates>,
-    #[serde(default)]
-    pub discount: Option<CommissionDiscount>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -117,11 +98,27 @@ pub struct SymbolInfo {
     pub order_types: Vec<String>,
     #[serde(default)]
     pub permissions: Vec<String>,
+    #[serde(rename = "permissionSets", default)]
+    pub permission_sets: Vec<Vec<String>>,
+    #[serde(rename = "isSpotTradingAllowed")]
+    pub is_spot_trading_allowed: Option<bool>,
     #[serde(default)]
     pub filters: Vec<Filter>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct RateLimitEntry {
+    #[serde(rename = "rateLimitType")]
+    pub rate_limit_type: String,
+    pub interval: String,
+    #[serde(rename = "intervalNum")]
+    pub interval_num: u32,
+    pub limit: u64,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct ExchangeInfoResponse {
+    #[serde(rename = "rateLimits", default)]
+    pub rate_limits: Vec<RateLimitEntry>,
     pub symbols: Vec<SymbolInfo>,
 }

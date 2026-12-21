@@ -6,7 +6,7 @@
 
 ## 1. 项目依据
 
-当前仓库为 Rust 2024 edition 的 Cargo workspace，包含五个 crate：`crates/grid-core`（纯领域状态转换）、`crates/exchange-api`（标准 Adapter 契约、共享事件流及测试内确定性模拟实现）、`crates/grid-store`（本地文件账本：追加日志、原子快照、SHA-256 校验和、文件锁与恢复）、`crates/grid-runtime`（每账户串行协调器、生产提交闸门、确定性定时任务与已知订单恢复）、`crates/adapter-binance`（Binance 现货协议映射：官方 SDK、REST、行情与私有流、统一错误分类）。依赖方向：`grid-runtime` 依赖 `grid-core`/`grid-store`/`exchange-api`，`exchange-api` 依赖 `grid-core`，`grid-store` 不依赖其它 workspace crate，`adapter-binance` 依赖 `exchange-api`/`grid-core`（生产 crate 不反向依赖 Adapter）。`grid-core` 生产路径不含网络、文件 IO、墙上时钟与真实凭证；`grid-store` 只做本地文件 IO；`grid-runtime` 生产路径不读取墙上时钟、不自行接入真实账户；`adapter-binance` 可发起网络请求，但端点必须显式注入、凭证经构造注入，本地验证只使用模拟端点与虚构凭证，真实账户操作另需明确授权。`rust-toolchain.toml` 使用 `stable`，`Cargo.toml` 的 `rust-version = "1.89"` 为最低支持版本（MSRV），不是每日必须使用的编译器。实施进度统一以[开发规划](docs/development-plan.md)为准，规划中尚未实现的模块、命令与运行能力不得描述为已经实现。
+当前仓库为 Rust 2024 edition 的 Cargo workspace，包含六个 crate：`crates/grid-core`（纯领域模型、固定网格、REST 轮询规划与不变量校验）、`crates/exchange-api`（标准 REST-only Adapter 契约与类型）、`crates/grid-store`（单账户 JSON 原子状态文件、共享数据根锁与每账户独占文件锁、权限及旧目录兼容拒绝）、`crates/grid-runtime`（单账户 REST 轮询协调器、先保存意图再执行动作、纯内存延后队列与重开屏障）、`crates/adapter-binance`（Binance 现货 REST 协议映射：官方 SDK、规则/盘口/挂单/成交分页/下单撤单、进程级共享内存限频与统一错误分类）、`crates/grid-app`（TOML 配置校验与业务指纹、共享根锁启动引导、定时轮询主循环、`control.sock` 停止通道、`SIGINT`/`SIGTERM` 退出、只读状态视图、双路脱敏业务日志及 `grid` CLI）。依赖方向：`grid-app` 依赖 `grid-runtime`/`adapter-binance`/`grid-store`/`exchange-api`/`grid-core`，`grid-runtime` 依赖 `grid-core`/`grid-store`/`exchange-api`，`exchange-api` 依赖 `grid-core`，`grid-store` 不依赖其它 workspace crate，`adapter-binance` 依赖 `exchange-api`/`grid-core`（核心、契约、存储与运行时不反向依赖具体 Adapter 或应用层）。`grid-core` 生产路径不含网络、文件 IO、墙上时钟与真实凭证；`grid-store` 只做本地文件 IO；`grid-runtime` 生产路径不读取墙上时钟、不自行接入真实账户；`adapter-binance` 可发起 REST 网络请求，但端点必须显式注入、凭证经构造注入；`grid-app` 只从配置的环境变量名读取凭证，本地验证只使用模拟端点与虚构凭证，真实账户操作另需明确授权。`rust-toolchain.toml` 使用 `stable`，`Cargo.toml` 的 `rust-version = "1.89"` 为最低支持版本（MSRV），不是每日必须使用的编译器。实施进度统一以[开发规划](docs/development-plan.md)为准，规划中尚未实现的模块、命令与运行能力不得描述为已经实现。
 
 | 内容 | 依据 |
 | --- | --- |
@@ -19,10 +19,10 @@
 | 技术设计 | [现货网格技术设计](docs/superpowers/specs/2026-11-30-spot-grid-technical-design.md) |
 | 第一阶段实施计划 | [核心与模拟 Adapter](docs/superpowers/plans/2026-11-30-phase1-core-and-adapter.md)；仅保留实施步骤和验收要求 |
 | 第一阶段验收与实际验证记录 | [阶段验证记录](docs/phase1-validation.md)；仅登记实际执行的命令与结果，不等同于实盘或运行入口验证 |
-| 第二阶段范围与实现契约 | [阶段 2 技术设计补遗](docs/superpowers/specs/2026-12-01-phase2-reliable-runtime-design.md)；契约内容见 §10 |
+| 第二阶段旧版范围与契约（历史参考） | [阶段 2 技术设计补遗](docs/superpowers/specs/2026-12-01-phase2-reliable-runtime-design.md)；历史参考（已被需求 1.0 主技术设计取代） |
 | 第二阶段实施计划 | [可靠运行实施计划](docs/superpowers/plans/2026-12-01-phase2-reliable-runtime.md)；仅保留实施步骤和验收要求 |
 | 第二阶段验收与实际验证记录 | [阶段验证记录](docs/phase2-validation.md)；仅登记实际执行的命令与结果、证据强度与未验证边界 |
-| 第三阶段范围与实现契约 | [阶段 3 技术设计补遗](docs/superpowers/specs/2026-12-02-phase3-binance-adapter-design.md)；契约内容见 §11 |
+| 第三阶段旧版范围与契约（历史参考） | [阶段 3 技术设计补遗](docs/superpowers/specs/2026-12-02-phase3-binance-adapter-design.md)；历史参考（已被需求 1.0 主技术设计取代） |
 | 第三阶段实施计划 | [Binance 接入实施计划](docs/superpowers/plans/2026-12-02-phase3-binance-adapter.md)；仅保留实施步骤和验收要求 |
 | 第三阶段验收与实际验证记录 | [阶段验证记录](docs/phase3-validation.md)；仅登记实际执行的命令、结果与未验证边界 |
 
@@ -89,11 +89,11 @@
 | 数值、订单、资金、风控或恢复 | 上述验证，并覆盖相关不变量、边界值和确定性故障场景 |
 | Adapter 协议变更 | 核验官方接口依据，使用脱敏 fixture 或模拟服务验证映射与错误语义 |
 
-资金和恢复路径按实际影响覆盖：部分成交、重复与乱序事件、断线、拒单、未知下单结果、撤单成交竞态、共享资金竞争，以及日志或快照写入过程中的崩溃恢复。
+资金和恢复路径按实际影响覆盖：部分成交、重复与乱序事件、断线、拒单、未知下单结果、撤单成交竞态、共享资金竞争，以及状态文件原子写入与崩溃恢复。
 
 测试应验证外部可观察行为和资产不变量，不机械复刻实现；纯文档不要求新增程序测试。模拟时间和事件应可控，随机测试记录 seed，不用不稳定的 `sleep` 代替确定性同步。
 
-以下为当前五个 crate 的 workspace 实际验证入口，需结合实际 workspace 与 CI 配置选择适用范围：
+以下为当前六个 crate 的 workspace 实际验证入口，需结合实际 workspace 与 CI 配置选择适用范围：
 
 ```bash
 cargo fmt --all -- --check

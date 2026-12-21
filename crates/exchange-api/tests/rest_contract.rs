@@ -19,6 +19,9 @@ fn key(id: &str) -> OrderKey {
 }
 fn snap(id: &str) -> OrderSnapshot {
     OrderSnapshot {
+        original_qty: "0.1".parse().unwrap(),
+        side: grid_core::model::order::OrderSide::Buy,
+        price: "920".parse().unwrap(),
         key: key(id),
         status: OrderStatus::Open,
         filled_qty: "0".parse().unwrap(),
@@ -49,6 +52,22 @@ fn object_safe_open_orders_preserves_manual_orders_and_query_failure_is_not_abse
 
 #[test]
 fn native_maker_request_is_unchanged_and_submit_outcomes_are_explicit() {
+    let request = PreparedOrder {
+        draft: OrderDraft {
+            instrument: instrument(),
+            side: OrderSide::Sell,
+            price: "950.01".parse().unwrap(),
+            qty: "0.098".parse().unwrap(),
+        },
+        client_order_id: "grid-1".into(),
+        attempt_id: AttemptId::new("grid-1"),
+    };
+    let no_maker = MockAdapter::new(Capabilities::without_maker(), "BTCUSDT");
+    assert!(!no_maker.capabilities().maker_only);
+    assert_eq!(
+        block_on(no_maker.place_maker(&request)),
+        Err(AdapterError::Unsupported)
+    );
     for outcome in [
         SubmitObservation::Accepted { key: key("grid-1") },
         SubmitObservation::DefinitivelyRejected {
@@ -60,18 +79,13 @@ fn native_maker_request_is_unchanged_and_submit_outcomes_are_explicit() {
     ] {
         let mock = MockAdapter::new(Capabilities::all(), "BTC_USDT");
         mock.arrange_submit(Ok(outcome.clone()));
-        let request = PreparedOrder {
-            draft: OrderDraft {
-                instrument: instrument(),
-                side: OrderSide::Sell,
-                price: "950.01".parse().unwrap(),
-                qty: "0.098".parse().unwrap(),
-            },
-            client_order_id: "grid-1".into(),
-            attempt_id: AttemptId::new("grid-1"),
-        };
         assert_eq!(block_on(mock.place_maker(&request)).unwrap(), outcome);
-        assert_eq!(mock.calls(), vec![Call::PlaceMaker { request }]);
+        assert_eq!(
+            mock.calls(),
+            vec![Call::PlaceMaker {
+                request: request.clone()
+            }]
+        );
     }
 }
 #[test]
@@ -166,6 +180,8 @@ fn native_symbol_mapping_does_not_change_polling_decisions() {
         );
         let book = block_on(mock.best_book(&instrument())).unwrap();
         let rules = InstrumentRules {
+            min_price: None,
+            max_price: None,
             price_tick: "0.01".parse().unwrap(),
             qty_step: "0.001".parse().unwrap(),
             min_qty: "0.001".parse().unwrap(),
@@ -193,9 +209,8 @@ fn native_symbol_mapping_does_not_change_polling_decisions() {
 
 #[test]
 fn rest_facts_feed_polling_with_raw_base_and_third_fees_and_complete_pages() {
-    use grid_core::fees::{ActualFee, FeeAsset};
     use grid_core::polling::*;
-    for asset in [FeeAsset::Base, FeeAsset::Third("BNB".into())] {
+    for asset in ["BTC", "BNB"] {
         let mut state = PollingState {
             account: key("grid-1").account,
             strategy_id: StrategyId::new("grid"),
@@ -225,6 +240,9 @@ fn rest_facts_feed_polling_with_raw_base_and_third_fees_and_complete_pages() {
         state.cells[0].phase = GridPhase::BuyOpen;
         state.cells[0].buy_order_id = Some("grid-1".into());
         let snapshot = OrderSnapshot {
+            original_qty: "0.1".parse().unwrap(),
+            side: grid_core::model::order::OrderSide::Buy,
+            price: "900".parse().unwrap(),
             key: key("grid-1"),
             status: OrderStatus::Filled,
             filled_qty: "0.1".parse().unwrap(),
@@ -250,6 +268,8 @@ fn rest_facts_feed_polling_with_raw_base_and_third_fees_and_complete_pages() {
             reprice_wait_ms: 60000,
         };
         let rules = InstrumentRules {
+            min_price: None,
+            max_price: None,
             price_tick: "0.01".parse().unwrap(),
             qty_step: "0.001".parse().unwrap(),
             min_qty: "0.001".parse().unwrap(),
@@ -276,11 +296,9 @@ fn rest_facts_feed_polling_with_raw_base_and_third_fees_and_complete_pages() {
         )
         .unwrap();
         assert!(waiting.actions.is_empty());
-        fill.fee = Some(ActualFee {
-            asset: asset.clone(),
+        fill.fee = Some(RawFee {
+            asset: asset.to_owned(),
             amount: "0.0001".parse().unwrap(),
-            valuation: None,
-            recovered: true,
         });
         page.fills = vec![fill];
         page.next_cursor = None;
@@ -298,18 +316,14 @@ fn rest_facts_feed_polling_with_raw_base_and_third_fees_and_complete_pages() {
         );
         assert_eq!(
             completed.state.batches[0].actual_received,
-            if asset == FeeAsset::Base {
-                "0.0999"
-            } else {
-                "0.1"
-            }
-            .parse()
-            .unwrap()
+            if asset == "BTC" { "0.0999" } else { "0.1" }
+                .parse()
+                .unwrap()
         );
         assert!(completed.actions.iter().any(
             |a| matches!(a, PollingAction::Place { order, .. } if order.side == OrderSide::Sell)
         ));
-        if matches!(asset, FeeAsset::Third(_)) {
+        if asset == "BNB" {
             assert_eq!(
                 completed.state.orders[0].fills[0]
                     .fee

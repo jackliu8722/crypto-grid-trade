@@ -29,6 +29,7 @@ pub enum ErrorClass {
     InsufficientFunds,
     DefinitivelyRejected,
     RateLimited { retry_after_ms: u64 },
+    LocalDeferred { retry_after_ms: u64 },
     Unauthorized,
     Unsupported,
     OutcomeUnknown,
@@ -47,6 +48,9 @@ impl ErrorClass {
             }
             ErrorClass::RateLimited { retry_after_ms } => {
                 AdapterError::RateLimited { retry_after_ms }
+            }
+            ErrorClass::LocalDeferred { retry_after_ms } => {
+                AdapterError::LocalDeferred { retry_after_ms }
             }
             ErrorClass::Unauthorized => AdapterError::Unauthorized,
             ErrorClass::Unsupported => AdapterError::Unsupported,

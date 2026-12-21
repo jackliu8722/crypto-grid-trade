@@ -5,6 +5,8 @@ use grid_core::polling::*;
 
 pub fn rules() -> InstrumentRules {
     InstrumentRules {
+        min_price: None,
+        max_price: None,
         price_tick: "0.01".parse().unwrap(),
         qty_step: "0.001".parse().unwrap(),
         min_qty: "0.001".parse().unwrap(),

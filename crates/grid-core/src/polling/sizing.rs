@@ -60,7 +60,8 @@ pub fn notional(price: Price, qty: BaseQty) -> Result<QuoteAmount, CoreError> {
 }
 pub fn legal_order(price: Price, qty: BaseQty, rules: &InstrumentRules) -> Result<bool, CoreError> {
     let quote = notional(price, qty)?;
-    Ok(qty.get() > Decimal::ZERO
+    Ok(rules.allows_price(price)
+        && qty.get() > Decimal::ZERO
         && qty >= rules.min_qty
         && qty <= rules.max_qty
         && quote >= rules.min_quote_amount

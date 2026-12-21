@@ -1,29 +1,25 @@
-//! 可控模拟 Adapter：显式安排每个接口的返回值与事件，记录全部调用。
+//! 可控模拟 Adapter：显式安排每个接口的返回值，记录全部调用。
 
 #![allow(dead_code)]
 
 use exchange_api::*;
-use grid_core::fees::FeeEstimate;
 use grid_core::model::ids::{InstrumentId, OrderKey};
 use grid_core::model::market::{BookSnapshot, InstrumentRules};
 use std::collections::VecDeque;
 use std::sync::Mutex;
 
-/// 调用记录：请求类型、标识、价格、数量、查询对象及撤单对象。
+/// 调用记录：请求类型、标识及查询/撤单对象。
 /// 只记录测试数据；不含 URL、凭证或生产入口。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Call {
     InstrumentRules { instrument: InstrumentId },
     BestBook { instrument: InstrumentId },
     Balances,
-    EstimateFees { order: OrderDraft },
-    ValidateOrder { order: OrderDraft },
     PlaceMaker { request: PreparedOrder },
     OpenOrders { instrument: InstrumentId },
     QueryOrder { key: OrderKey },
     CancelOrder { key: OrderKey },
     OrderFills { query: OrderFillQuery },
-    Subscribe { request: SubscriptionRequest },
 }
 
 #[derive(Default)]
@@ -31,14 +27,11 @@ struct Queues {
     rules: VecDeque<Result<InstrumentRules, AdapterError>>,
     books: VecDeque<Result<BookSnapshot, AdapterError>>,
     balances: VecDeque<Result<Vec<BalanceSnapshot>, AdapterError>>,
-    fees: VecDeque<Result<FeeEstimate, AdapterError>>,
-    validations: VecDeque<Result<ValidationResult, AdapterError>>,
     submits: VecDeque<Result<SubmitObservation, AdapterError>>,
     open_orders: VecDeque<Result<Vec<OrderSnapshot>, AdapterError>>,
     queries: VecDeque<Result<QueryObservation, AdapterError>>,
     cancels: VecDeque<Result<CancelObservation, AdapterError>>,
     fill_pages: VecDeque<Result<FillPage, AdapterError>>,
-    streams: VecDeque<Result<Vec<AdapterEvent>, AdapterError>>,
 }
 
 #[derive(Default)]
@@ -92,14 +85,6 @@ impl MockAdapter {
         self.state.lock().unwrap().queues.balances.push_back(v);
     }
 
-    pub fn arrange_fees(&self, v: Result<FeeEstimate, AdapterError>) {
-        self.state.lock().unwrap().queues.fees.push_back(v);
-    }
-
-    pub fn arrange_validation(&self, v: Result<ValidationResult, AdapterError>) {
-        self.state.lock().unwrap().queues.validations.push_back(v);
-    }
-
     pub fn arrange_submit(&self, v: Result<SubmitObservation, AdapterError>) {
         self.state.lock().unwrap().queues.submits.push_back(v);
     }
@@ -118,10 +103,6 @@ impl MockAdapter {
 
     pub fn arrange_fills(&self, v: Result<FillPage, AdapterError>) {
         self.state.lock().unwrap().queues.fill_pages.push_back(v);
-    }
-
-    pub fn arrange_stream(&self, v: Result<Vec<AdapterEvent>, AdapterError>) {
-        self.state.lock().unwrap().queues.streams.push_back(v);
     }
 
     fn record(&self, call: Call) {
@@ -173,27 +154,6 @@ impl ExchangeAdapter for MockAdapter {
         Box::pin(async move { result })
     }
 
-    fn estimate_fees<'a>(&'a self, order: &'a OrderDraft) -> AdapterFuture<'a, FeeEstimate> {
-        self.record(Call::EstimateFees {
-            order: order.clone(),
-        });
-        let result = self.pop("estimate_fees", |q| &mut q.fees);
-        Box::pin(async move { result })
-    }
-
-    fn validate_order<'a>(&'a self, order: &'a OrderDraft) -> AdapterFuture<'a, ValidationResult> {
-        self.record(Call::ValidateOrder {
-            order: order.clone(),
-        });
-        if !self.capabilities.maker_only {
-            return Box::pin(async move {
-                Ok(ValidationResult::Rejected(ValidationReason::Unsupported))
-            });
-        }
-        let result = self.pop("validate_order", |q| &mut q.validations);
-        Box::pin(async move { result })
-    }
-
     fn place_maker<'a>(
         &'a self,
         request: &'a PreparedOrder,
@@ -236,16 +196,6 @@ impl ExchangeAdapter for MockAdapter {
             query: query.clone(),
         });
         let result = self.pop("order_fills", |q| &mut q.fill_pages);
-        Box::pin(async move { result })
-    }
-
-    fn subscribe(&self, request: SubscriptionRequest) -> AdapterFuture<'_, AdapterEventStream> {
-        self.record(Call::Subscribe {
-            request: request.clone(),
-        });
-        let result = self
-            .pop("subscribe", |q| &mut q.streams)
-            .map(AdapterEventStream::new);
         Box::pin(async move { result })
     }
 }
