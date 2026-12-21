@@ -25,7 +25,7 @@ base_asset = "BTC"
 quote_asset = "USDT"
 market = "spot"
 enabled = true
-# 同账户内各策略前缀不可重叠（如 "btc-" 与 "btc2-" 会冲突）
+# 同账户内各策略前缀不可互为前缀重叠（如 "btc" 与 "btc-"，或 "btc-" 与 "btc-1-" 会冲突）
 client_order_prefix = "btc-"
 # 以下价格、金额与卖出比例必须写成字符串，按精确十进制解析（超精度不舍入）
 lower_price = "90000"
