@@ -25,6 +25,8 @@
 | 第三阶段旧版范围与契约（历史参考） | [阶段 3 技术设计补遗](docs/superpowers/specs/2026-12-02-phase3-binance-adapter-design.md)；历史参考（已被需求 1.0 主技术设计取代） |
 | 第三阶段实施计划 | [Binance 接入实施计划](docs/superpowers/plans/2026-12-02-phase3-binance-adapter.md)；仅保留实施步骤和验收要求 |
 | 第三阶段验收与实际验证记录 | [阶段验证记录](docs/phase3-validation.md)；仅登记实际执行的命令、结果与未验证边界 |
+| 运行手册与命令说明 | [README](README.md) |
+| 脱敏配置示例 | [grid.example.toml](examples/grid.example.toml) |
 
 - 实现依据是用户已确认的需求和方案。不得把“建议”“待确认”或示例数值悄悄变成默认行为。
 - 已批准的范围和方案无需逐个实现步骤重复确认；发现新的业务、接口、资产或安全影响时，先说明差异并解决歧义。

@@ -355,3 +355,35 @@ fn debug_and_environment_errors_do_not_reveal_config_or_reference_values() {
     let error = prepare_config(&source, |_| false).unwrap_err();
     assert!(!format!("{error:?} {error}").contains("SENSITIVE_SENTINEL"));
 }
+
+#[test]
+fn example_config_file_passes_local_validation() {
+    const EXAMPLE: &str = include_str!("../../../examples/grid.example.toml");
+    for forbidden in [
+        "api.binance.com",
+        "testnet.binance",
+        "X-MBX-APIKEY",
+        "signature=",
+    ] {
+        assert!(!EXAMPLE.contains(forbidden), "unexpected `{forbidden}`");
+    }
+    let missing = prepare_config(EXAMPLE, |_| false).unwrap_err();
+    assert_eq!(
+        missing,
+        grid_app::ConfigError::MissingEnvironment("api_key_env")
+    );
+
+    let config = prepare_config(EXAMPLE, |name| {
+        matches!(
+            name,
+            "BINANCE_PRIMARY_API_KEY" | "BINANCE_PRIMARY_API_SECRET"
+        )
+    })
+    .unwrap();
+    assert_eq!(config.accounts.len(), 1);
+    assert_eq!(config.accounts[0].key.account_id, "primary");
+    assert_eq!(config.strategies.len(), 1);
+    assert_eq!(config.strategies[0].strategy_id, "btc_usdt_grid");
+    assert_eq!(config.strategies[0].polling.poll_interval_ms, 3000);
+    assert_eq!(config.strategies[0].polling.strategy.reprice_wait_ms, 60000);
+}
